@@ -160,6 +160,8 @@ import {
   isInternalNasMetadataIncomplete,
 } from '../lib/tmdbSecondaryMetadataFetcher';
 
+const DE_COLLATOR = new Intl.Collator('de');
+
 export type EntenDpadDirection = SpatialDirection | 'enter';
 
 export interface EntenDpadActivityDetail {
@@ -431,6 +433,7 @@ interface MediaPosterCardProps {
   isTvLayout?: boolean;
   compactTv?: boolean;
   largeDesign3Tv?: boolean;
+  prioritizeImage?: boolean;
   mode: 'default' | 'continue';
   nextUnwatched?: NasSeriesEpisode;
   isRecentlyQueued: boolean;
@@ -463,6 +466,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     isTvLayout = false,
     compactTv = false,
     largeDesign3Tv = false,
+    prioritizeImage = false,
     mode,
     nextUnwatched,
     isRecentlyQueued,
@@ -562,7 +566,8 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               src={resolveEffectiveMediaCoverUrl(item)}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading="lazy"
+              loading={prioritizeImage ? 'eager' : 'lazy'}
+              fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
               onError={(e) => {
                 if (
@@ -1252,6 +1257,8 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                 src={resolveEffectiveMediaCoverUrl(heroEntry.item)}
                 alt={heroEntry.item.title}
                 referrerPolicy="no-referrer"
+                loading="eager"
+                fetchPriority="high"
                 decoding="async"
                 onError={(e) => {
                   if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -1500,6 +1507,8 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       src={resolveEffectiveMediaCoverUrl(heroEntry.item)}
                       alt={heroEntry.item.title}
                       referrerPolicy="no-referrer"
+                      loading="eager"
+                      fetchPriority="high"
                       decoding="async"
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -1736,6 +1745,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
               src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
               alt={currentRecommendedEntry.item.title}
               referrerPolicy="no-referrer"
+              loading="eager"
               decoding="async"
               fetchPriority="high"
               onError={(e) => {
@@ -2015,6 +2025,7 @@ type PersistedLibraryUiState = {
   selectedMusicAlbumKey: string | null;
   selectedMediaId: string | null;
   activeSeason: number;
+  homeSectionsExpanded?: boolean;
 };
 
 let persistedLibraryUiState: PersistedLibraryUiState | null = null;
@@ -2112,6 +2123,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const [tvRowLimits, setTvRowLimits] = useState<Partial<Record<MediaRowKey, number>>>(
     () => initialUi?.tvRowLimits ?? {}
   );
+  const [rowCardsHydrated, setRowCardsHydrated] = useState<boolean>(() =>
+    Boolean(initialUi?.homeSectionsExpanded)
+  );
+  const [mountedHomeSectionCount, setMountedHomeSectionCount] = useState<number>(() =>
+    initialUi?.homeSectionsExpanded ? Number.MAX_SAFE_INTEGER : displayInfo.isTv ? 2 : 4
+  );
+  const mountedHomeSectionCountRef = useRef<number>(mountedHomeSectionCount);
+  mountedHomeSectionCountRef.current = mountedHomeSectionCount;
+  const visibleHomeSectionsCountRef = useRef<number>(0);
+  const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
   const expandTvRowLimit = useCallback(
     (rowKey: MediaRowKey, minNeeded: number) => {
       const baseDefault = displayInfo.isTv ? 12 : 14;
@@ -2203,6 +2224,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       selectedMusicAlbumKey,
       selectedMediaId,
       activeSeason,
+      homeSectionsExpanded:
+        rowCardsHydrated &&
+        mountedHomeSectionCount >= Math.max(1, visibleHomeSectionsCountRef.current),
     };
   }, [
     tvRowLimits,
@@ -2220,6 +2244,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     selectedMusicAlbumKey,
     selectedMediaId,
     activeSeason,
+    rowCardsHydrated,
+    mountedHomeSectionCount,
   ]);
 
   type TvSectionGateKey = 'ask_duck' | 'recommendations' | 'duck_radar';
@@ -3416,6 +3442,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           e.preventDefault();
           return;
         }
+        if (
+          direction === 'down' &&
+          scopeRoot === root &&
+          mountedHomeSectionCountRef.current < visibleHomeSectionsCountRef.current
+        ) {
+          setMountedHomeSectionCount((prev) =>
+            Math.max(prev, visibleHomeSectionsCountRef.current)
+          );
+        }
         const currentInsideScope = activeEl && scopeRoot.contains(activeEl) ? activeEl : null;
         const nextTarget = findNextSpatialElement(currentInsideScope, direction, scopeRoot);
         if (nextTarget) {
@@ -4236,34 +4271,35 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return [...list].sort((a, b) => {
       switch (mode) {
         case 'alpha_asc':
-          return a.title.localeCompare(b.title, 'de');
+          return DE_COLLATOR.compare(a.title, b.title);
         case 'alpha_desc':
-          return b.title.localeCompare(a.title, 'de');
+          return DE_COLLATOR.compare(b.title, a.title);
         case 'year_desc':
-          return b.year - a.year || a.title.localeCompare(b.title, 'de');
+          return b.year - a.year || DE_COLLATOR.compare(a.title, b.title);
         case 'year_asc':
-          return a.year - b.year || a.title.localeCompare(b.title, 'de');
+          return a.year - b.year || DE_COLLATOR.compare(a.title, b.title);
         case 'duration_desc':
           return b.totalDurationMinutes - a.totalDurationMinutes;
         case 'recent_desc': {
           const tsA = getEffectiveItemLastWatchedMs(a);
           const tsB = getEffectiveItemLastWatchedMs(b);
           if (tsA === 0 && tsB === 0) {
-            return a.title.localeCompare(b.title, 'de');
+            return DE_COLLATOR.compare(a.title, b.title);
           }
           if (tsA === 0) return 1;
           if (tsB === 0) return -1;
-          return tsB - tsA || a.title.localeCompare(b.title, 'de');
+          return tsB - tsA || DE_COLLATOR.compare(a.title, b.title);
         }
         case 'added_desc': {
           const aTime = a.addedAt ?? '';
           const bTime = b.addedAt ?? '';
           if (!aTime && !bTime) {
-            return b.year - a.year || a.title.localeCompare(b.title, 'de');
+            return b.year - a.year || DE_COLLATOR.compare(a.title, b.title);
           }
           if (!aTime) return 1;
           if (!bTime) return -1;
-          return bTime.localeCompare(aTime) || a.title.localeCompare(b.title, 'de');
+          if (bTime !== aTime) return bTime > aTime ? 1 : -1;
+          return DE_COLLATOR.compare(a.title, b.title);
         }
       }
     });
@@ -4278,7 +4314,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         .filter(Boolean)
         .forEach((part) => genreSet.add(part));
     });
-    return Array.from(genreSet).sort((a, b) => a.localeCompare(b, 'de'));
+    return Array.from(genreSet).sort((a, b) => DE_COLLATOR.compare(a, b));
   }, [items]);
 
   const searchedItems = useMemo(() => {
@@ -4413,15 +4449,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   );
 
   const recentlyAdded = useMemo(() => {
-    const newest = [...searchedItems]
-      .sort(
-        (a, b) =>
-          (b.addedAt ?? '').localeCompare(a.addedAt ?? '') ||
-          b.year - a.year ||
-          a.title.localeCompare(b.title, 'de')
-      )
-      .slice(0, 10);
-    return sortItems(newest, sortOption === 'alpha_asc' ? 'added_desc' : sortOption);
+    const compareNewest = (a: NasMediaItem, b: NasMediaItem): number => {
+      const aTime = a.addedAt ?? '';
+      const bTime = b.addedAt ?? '';
+      if (bTime !== aTime) return bTime > aTime ? 1 : -1;
+      if (b.year !== a.year) return b.year - a.year;
+      return DE_COLLATOR.compare(a.title, b.title);
+    };
+    const newest: NasMediaItem[] = [];
+    for (let idx = 0; idx < searchedItems.length; idx++) {
+      const candidate = searchedItems[idx];
+      if (newest.length < 10) {
+        newest.push(candidate);
+        newest.sort(compareNewest);
+      } else if (compareNewest(candidate, newest[newest.length - 1]) < 0) {
+        newest[newest.length - 1] = candidate;
+        newest.sort(compareNewest);
+      }
+    }
+    if (sortOption === 'alpha_asc' || sortOption === 'added_desc') {
+      return newest;
+    }
+    return sortItems(newest, sortOption);
   }, [searchedItems, sortOption]);
 
   const images = useMemo(
@@ -4785,7 +4834,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     compactWidth = false,
     mode: 'default' | 'continue' = 'default',
     detailIntent: 'auto' | 'play' | 'episodes' = 'auto',
-    largeDesign3Tv = false
+    largeDesign3Tv = false,
+    prioritizeImage = false
   ) => {
     const nextUnwatched = mode === 'continue' ? getNextUnwatchedEpisode(item) : undefined;
     const queuedKey = nextUnwatched
@@ -4799,6 +4849,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         isTvLayout={displayInfo.isTv}
         compactTv={isCompactTv}
         largeDesign3Tv={largeDesign3Tv}
+        prioritizeImage={prioritizeImage}
         mode={mode}
         nextUnwatched={nextUnwatched}
         isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -4973,6 +5024,136 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       ),
     [normalizedOrder, hiddenSet, displayInfo.isTv, tvSpotlightItem, isDesign3, duckAssistantEnabled]
   );
+  visibleHomeSectionsCountRef.current = visibleHomeSections.length;
+
+  const initialAboveFoldSectionCount = useMemo(() => {
+    if (displayInfo.isTv) return 2;
+    const firstThree = visibleHomeSections.slice(0, 3);
+    const hasHiddenDesktopAskDuck =
+      isDesign3 &&
+      firstThree.includes('ask_duck') &&
+      !showDesign3AskDuckExpanded &&
+      !askDuckResult &&
+      !askDuckLoading &&
+      !askDuckError &&
+      !askDuckActionFeedback;
+    return hasHiddenDesktopAskDuck ? 4 : 3;
+  }, [
+    displayInfo.isTv,
+    visibleHomeSections,
+    isDesign3,
+    showDesign3AskDuckExpanded,
+    askDuckResult,
+    askDuckLoading,
+    askDuckError,
+    askDuckActionFeedback,
+  ]);
+
+  const effectiveMountedSectionCount = Math.max(
+    initialAboveFoldSectionCount,
+    mountedHomeSectionCount
+  );
+
+  const mountedHomeSections = useMemo(
+    () =>
+      effectiveMountedSectionCount >= visibleHomeSections.length
+        ? visibleHomeSections
+        : visibleHomeSections.slice(0, effectiveMountedSectionCount),
+    [visibleHomeSections, effectiveMountedSectionCount]
+  );
+
+  const aboveFoldMediaRowKeys = useMemo(() => {
+    const rowSet = new Set<MediaRowKey>();
+    const topSlice = visibleHomeSections.slice(0, initialAboveFoldSectionCount);
+    for (const key of topSlice) {
+      if (key in rowMap) {
+        rowSet.add(key as MediaRowKey);
+        if (rowSet.size >= 2) break;
+      }
+    }
+    return rowSet;
+  }, [visibleHomeSections, initialAboveFoldSectionCount, rowMap]);
+
+  useEffect(() => {
+    if (loading || selectedCategory !== 'all' || entityFilter || visibleHomeSections.length === 0) {
+      return;
+    }
+    let cancelled = false;
+    let timerId: number | null = null;
+    const rafId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (!rowCardsHydrated) {
+          startTransition(() => {
+            setRowCardsHydrated(true);
+          });
+        }
+        if (effectiveMountedSectionCount < visibleHomeSections.length) {
+          startTransition(() => {
+            setMountedHomeSectionCount((prev) =>
+              Math.min(
+                visibleHomeSections.length,
+                Math.max(initialAboveFoldSectionCount, prev) + (displayInfo.isTv ? 2 : 3)
+              )
+            );
+          });
+        }
+      }, effectiveMountedSectionCount <= initialAboveFoldSectionCount ? 75 : 65);
+    });
+    return () => {
+      cancelled = true;
+      window.cancelAnimationFrame(rafId);
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [
+    loading,
+    selectedCategory,
+    entityFilter,
+    visibleHomeSections.length,
+    effectiveMountedSectionCount,
+    initialAboveFoldSectionCount,
+    rowCardsHydrated,
+    displayInfo.isTv,
+  ]);
+
+  useEffect(() => {
+    if (
+      loading ||
+      selectedCategory !== 'all' ||
+      entityFilter ||
+      effectiveMountedSectionCount >= visibleHomeSections.length
+    ) {
+      return;
+    }
+    const sentinel = homeTailSentinelRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          startTransition(() => {
+            setRowCardsHydrated(true);
+            setMountedHomeSectionCount((prev) =>
+              Math.min(
+                visibleHomeSections.length,
+                Math.max(initialAboveFoldSectionCount, prev) + 4
+              )
+            );
+          });
+        }
+      },
+      { rootMargin: '500px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    loading,
+    selectedCategory,
+    entityFilter,
+    effectiveMountedSectionCount,
+    visibleHomeSections.length,
+    initialAboveFoldSectionCount,
+  ]);
 
   const visibleSelectableIds = useMemo(() => {
     if (!isAdmin || !selectionMode) return [];
@@ -6076,6 +6257,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}
@@ -6160,6 +6343,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}
@@ -6246,6 +6431,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    loading="lazy"
+                    decoding="async"
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}
@@ -7591,7 +7778,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               isCompactTv ? 'space-y-3' : displayInfo.isTv ? 'space-y-4' : 'space-y-8'
             }
           >
-            {visibleHomeSections.map((sectionKey) => {
+            {mountedHomeSections.map((sectionKey) => {
               const isFirstSection = firstVisibleHomeSectionKey === sectionKey;
               if (sectionKey === 'tv_spotlight') {
                 if (!displayInfo.isTv || !tvSpotlightItem) return null;
@@ -7844,7 +8031,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               }
               const row = rowMap[sectionKey];
               const Icon = row.icon;
-              const defaultRowLimit = displayInfo.isTv ? 12 : 14;
+              const isAboveFoldMediaRow = aboveFoldMediaRowKeys.has(row.key);
+              const fullDefaultRowLimit = displayInfo.isTv ? 12 : 14;
+              const defaultRowLimit = rowCardsHydrated
+                ? fullDefaultRowLimit
+                : Math.min(fullDefaultRowLimit, 6);
               const rowLimit = tvRowLimits[row.key] ?? defaultRowLimit;
               const visibleRowItems =
                 row.rowItems.length > rowLimit
@@ -8035,7 +8226,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         }`}
                       >
                         {isContinueLandscape
-                          ? visibleRowItems.map((item) => {
+                          ? visibleRowItems.map((item, cardIdx) => {
+                              const prioritizeThisCard = isAboveFoldMediaRow && cardIdx < 4;
                               const nextUnwatched = getNextUnwatchedEpisode(item);
                               const epTotal = item.episodes?.length ?? item.totalEpisodes ?? 0;
                               const epWatched = item.episodes
@@ -8108,7 +8300,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                         src={thumbSrc}
                                         alt={item.title}
                                         referrerPolicy="no-referrer"
-                                        loading="lazy"
+                                        loading={prioritizeThisCard ? 'eager' : 'lazy'}
+                                        fetchPriority={prioritizeThisCard ? 'high' : undefined}
                                         decoding="async"
                                         onError={(e) => {
                                           if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -8226,7 +8419,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 </article>
                               );
                             })
-                          : visibleRowItems.map((item) =>
+                          : visibleRowItems.map((item, cardIdx) =>
                               renderPosterCard(
                                 item,
                                 true,
@@ -8236,7 +8429,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                   : row.key === 'recent'
                                     ? 'play'
                                     : 'auto',
-                                isD3TvRow
+                                isD3TvRow,
+                                isAboveFoldMediaRow && cardIdx < 6
                               )
                             )}
                       </div>
@@ -8359,7 +8553,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           displayInfo.isTv ? 'py-2 px-1.5 -mx-1.5' : 'pb-3'
                         } ${isCompactTv ? 'gap-3.5' : displayInfo.isTv ? 'gap-5' : 'gap-4'}`}
                       >
-                        {visibleRowItems.map((item) =>
+                        {visibleRowItems.map((item, cardIdx) =>
                           renderPosterCard(
                             item,
                             true,
@@ -8368,7 +8562,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               ? 'episodes'
                               : row.key === 'continue' || row.key === 'recent'
                                 ? 'play'
-                                : 'auto'
+                                : 'auto',
+                            false,
+                            isAboveFoldMediaRow && cardIdx < 6
                           )
                         )}
                       </div>
@@ -8379,7 +8575,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 isFirstSection
               );
             })}
+            {mountedHomeSections.length < visibleHomeSections.length && (
+              <div ref={homeTailSentinelRef} aria-hidden="true" className="h-4 w-full" />
+            )}
             {isDesign3 &&
+              mountedHomeSections.length >= visibleHomeSections.length &&
               wrapTvSectionStage(
                 renderDesign3BottomQuickActions(),
                 'tv-stage-d3-bottom-actions',

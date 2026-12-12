@@ -3329,14 +3329,40 @@ function decodeHeaderParam(raw: string | string[] | undefined): string {
   }
 }
 
-function resolveSafeUploadPath(storedFileName?: string | null): string | null {
+interface UploadLookupContext {
+  uploadsDir: string;
+  customUploadFiles: Set<string>;
+}
+
+function createUploadLookupContext(): UploadLookupContext {
+  const uploadsDir = resolveEffectiveUploadsDir();
+  const customUploadFiles = new Set<string>();
+  try {
+    if (fs.existsSync(uploadsDir)) {
+      for (const name of fs.readdirSync(uploadsDir)) {
+        customUploadFiles.add(name);
+      }
+    }
+  } catch {
+    // Verzeichnislesefehler ignorieren
+  }
+  return { uploadsDir, customUploadFiles };
+}
+
+function resolveSafeUploadPath(
+  storedFileName?: string | null,
+  lookupCtx?: UploadLookupContext
+): string | null {
   if (!storedFileName) return null;
   const cleanName = path.basename(storedFileName);
   if (!cleanName || cleanName === '.' || cleanName === '..') return null;
 
-  const uploadsDir = resolveEffectiveUploadsDir();
+  const uploadsDir = lookupCtx ? lookupCtx.uploadsDir : resolveEffectiveUploadsDir();
   const customCandidate = path.resolve(uploadsDir, cleanName);
-  if (customCandidate.startsWith(uploadsDir + path.sep) && fs.existsSync(customCandidate)) {
+  if (
+    customCandidate.startsWith(uploadsDir + path.sep) &&
+    (lookupCtx ? lookupCtx.customUploadFiles.has(cleanName) : fs.existsSync(customCandidate))
+  ) {
     return customCandidate;
   }
 
@@ -3647,9 +3673,12 @@ function streamWithFfmpegTranscode(options: {
 function buildLibraryClientPayload(
   item: NasLibraryRecord,
   watch?: WatchHistoryEntry,
-  ratingRecord?: MediaRatingRecord
+  ratingRecord?: MediaRatingRecord,
+  lookupCtx?: UploadLookupContext
 ) {
-  const hasFile = Boolean(item.uploadedFileName && resolveSafeUploadPath(item.uploadedFileName));
+  const hasFile = Boolean(
+    item.uploadedFileName && resolveSafeUploadPath(item.uploadedFileName, lookupCtx)
+  );
   const hasScannedNasSource = Boolean(
     !hasFile &&
       item.nasPath &&
@@ -3666,7 +3695,7 @@ function buildLibraryClientPayload(
     item.uploadedMimeType ||
     (hasScannedNasSource && item.nasPath ? inferMimeType(item.nasPath) : undefined);
   const uploadedCoverUrl =
-    item.customCoverFileName && resolveSafeUploadPath(item.customCoverFileName)
+    item.customCoverFileName && resolveSafeUploadPath(item.customCoverFileName, lookupCtx)
       ? `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`
       : hasFile && item.kind === 'image' && item.uploadedFileName
         ? `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`
@@ -6734,13 +6763,14 @@ app.get('/api/nas/library', requireNasAuth, (req: AuthedRequest, res: Response) 
   }
 
   const userFskLimit = getUserFskLimit(username);
+  const uploadLookupCtx = createUploadLookupContext();
   const items = catalog
     .filter((item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit)
     .map((item) => {
       const watch = userHistoryMap.get(item.id);
       const ratingRecord = userRatingsMap.get(item.id);
       return {
-        ...buildLibraryClientPayload(item, watch, ratingRecord),
+        ...buildLibraryClientPayload(item, watch, ratingRecord, uploadLookupCtx),
         inWatchlist: userWatchlistSet.has(item.id),
       };
     });
