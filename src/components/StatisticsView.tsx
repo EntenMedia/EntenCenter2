@@ -41,6 +41,8 @@ import {
 import { StarRatingControl } from './StarRatingControl';
 import { EntenWrappedModal } from './EntenWrappedModal';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
+import { AppSkeleton } from './AppSkeleton';
+import { AppErrorBanner } from './AppErrorBanner';
 
 type HistoryEntryItem = WatchStatistics['historyItems'][number];
 
@@ -57,6 +59,12 @@ interface StatisticsViewProps {
     episode?: { season: number; episode: number }
   ) => void;
   onOpenInLibrary?: (mediaId: string, season?: number) => void;
+  error?: unknown;
+  onRetry?: () => void;
+  retrying?: boolean;
+  autoRetryStatus?: string | null;
+  onReauth?: () => void;
+  reduceMotion?: boolean;
 }
 
 type TimeRange = 'week' | 'month' | 'year';
@@ -133,6 +141,12 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
   onRateMedia,
   onPlayMediaId,
   onOpenInLibrary,
+  error = null,
+  onRetry,
+  retrying = false,
+  autoRetryStatus = null,
+  onReauth,
+  reduceMotion = false,
 }) => {
   const displayInfo = useDeviceDisplay();
   const infoCardLayout = useMemo(
@@ -477,20 +491,25 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
     });
   };
 
-  if (loading || !stats) {
+  if (loading && !stats) {
+    return <AppSkeleton variant="stats" reduceMotion={reduceMotion} />;
+  }
+
+  if (!stats && error) {
     return (
-      <div className="space-y-6">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map((i) => (
-            <div
-              key={i}
-              className="h-24 rounded-xl bg-[#121722] border border-slate-800/80 animate-pulse"
-            />
-          ))}
-        </div>
-        <div className="h-72 rounded-xl bg-[#121722] border border-slate-800/80 animate-pulse" />
-      </div>
+      <AppErrorBanner
+        error={error}
+        contextLabel="Statistiken"
+        onRetry={onRetry}
+        retrying={retrying}
+        autoRetryStatus={autoRetryStatus}
+        onReauth={onReauth}
+      />
     );
+  }
+
+  if (!stats) {
+    return <AppSkeleton variant="stats" reduceMotion={reduceMotion} />;
   }
 
   const seriesData =
@@ -688,6 +707,17 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
 
   return (
     <div className="space-y-8">
+      {Boolean(error) && (
+        <AppErrorBanner
+          compact
+          error={error}
+          contextLabel="Statistiken"
+          onRetry={onRetry}
+          retrying={retrying}
+          autoRetryStatus={autoRetryStatus}
+          onReauth={onReauth}
+        />
+      )}
       {/* Enten Wrapped · Grafischer Wochen-, Monats- und Jahresrückblick */}
       <section
         aria-label="Enten Wrapped Rückblick"

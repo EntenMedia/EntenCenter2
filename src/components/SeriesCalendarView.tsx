@@ -51,6 +51,8 @@ import {
   useCalendarDisplaySettings,
   useSeriesCalendarCategoryFilter,
 } from '../lib/calendarDisplaySettings';
+import { AppSkeleton } from './AppSkeleton';
+import { AppErrorBanner } from './AppErrorBanner';
 
 export interface ManualSeriesInput {
   title: string;
@@ -86,6 +88,13 @@ interface SeriesCalendarViewProps {
   onAddManualSeries: (input: ManualSeriesInput) => Promise<void>;
   onDeleteManualSeries: (releaseId: string) => Promise<void>;
   onPlayNasMediaId: (mediaId: string) => void;
+  loading?: boolean;
+  loadError?: unknown;
+  onRetryLoad?: () => void;
+  retryingLoad?: boolean;
+  autoRetryStatus?: string | null;
+  onReauth?: () => void;
+  reduceMotion?: boolean;
 }
 
 const SCOPE_CHOICE_LABELS: Record<CalendarNotificationScope, string> = {
@@ -126,6 +135,13 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   onAddManualSeries,
   onDeleteManualSeries,
   onPlayNasMediaId,
+  loading = false,
+  loadError = null,
+  onRetryLoad,
+  retryingLoad = false,
+  autoRetryStatus = null,
+  onReauth,
+  reduceMotion = false,
 }) => {
   const displayInfo = useDeviceDisplay();
   const infoCardLayout = useMemo(
@@ -613,7 +629,19 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
         </div>
       )}
 
-      {fetchWarning && (
+      {Boolean(loadError) && (
+        <AppErrorBanner
+          compact={releases.length > 0}
+          error={loadError}
+          contextLabel="Serienkalender"
+          onRetry={onRetryLoad ?? onRefreshFromInternet}
+          retrying={retryingLoad || refreshing}
+          autoRetryStatus={autoRetryStatus}
+          onReauth={onReauth}
+        />
+      )}
+
+      {fetchWarning && !loadError && (
         <div
           role="alert"
           className="px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-400/40 text-xs text-amber-200"
@@ -962,6 +990,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
       )}
 
       {/* Kalender-Liste mit Covern & Klick-Pop-up */}
+      {(loading || refreshing) && releases.length === 0 ? (
+        <AppSkeleton variant="list" count={5} reduceMotion={reduceMotion} />
+      ) : (
       <div className="bg-[#121722] border border-slate-800/80 rounded-xl overflow-hidden divide-y divide-slate-800/80">
         {filtered.length === 0 ? (
           <div className="p-10 text-center">
@@ -1236,6 +1267,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
           })
         )}
       </div>
+      )}
 
       {/* Serien-Detail Pop-up (Cover, Inhalt & Schauspieler) */}
       {selectedRelease && (

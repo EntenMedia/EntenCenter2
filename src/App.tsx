@@ -350,6 +350,22 @@ import type {
   MiniPlayerControlHandle,
   MiniPlayerLiveState,
 } from './components/MediaPlayerModal';
+import { AppSkeleton } from './components/AppSkeleton';
+import { OfflineStatusBanner } from './components/AppErrorBanner';
+import {
+  type ClassifiedNetworkError,
+  classifyNetworkError,
+  fetchWithTimeout,
+  HttpStatusError,
+  retryWithBackoff,
+} from './lib/networkRetry';
+import {
+  type BackupRestoreData,
+  type BackupWatchHistoryEntry,
+  type LocalPreRestoreSnapshot,
+  type ProfileBackupPayload,
+  saveLocalPreRestoreSnapshot,
+} from './lib/googleDriveBackup';
 
 const NasBackendProvisionDialog = lazy(() =>
   import('./components/NasBackendProvisionDialog').then((m) => ({
@@ -508,12 +524,7 @@ const DownloadsView = lazy(() =>
 );
 
 const ViewLoadingFallback: React.FC = () => (
-  <div className="flex items-center justify-center py-20 text-xs text-slate-400">
-    <div className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl bg-[#121722] border border-slate-800">
-      <RefreshCw className="w-4 h-4 text-amber-400 animate-spin" />
-      <span>Ansicht wird geladen…</span>
-    </div>
-  </div>
+  <AppSkeleton variant="library" />
 );
 
 type SectionId =
@@ -646,6 +657,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
     showHomeFilterSearch: parsed.showHomeFilterSearch === true,
     showHeaderDpadIndicator: parsed.showHeaderDpadIndicator === true,
     tvBackLongPressMode: parsed.tvBackLongPressMode === 'fast' ? 'fast' : 'off',
+    reduceAnimations: parsed.reduceAnimations === true,
     audioPlayerMode:
       parsed.audioPlayerMode === 'external' ? 'external' : DEFAULT_USER_PREFERENCES.audioPlayerMode,
     duckAssistantEnabled: parsed.duckAssistantEnabled !== false,
@@ -2293,6 +2305,20 @@ export default function App() {
   const [nasStorage, setNasStorage] = useState<NasStorageStats | null>(null);
   const [storageLoading, setStorageLoading] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
+  const [isDeviceOffline, setIsDeviceOffline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine === false : false
+  );
+  const [libraryError, setLibraryError] = useState<ClassifiedNetworkError | null>(null);
+  const [libraryRetrying, setLibraryRetrying] = useState(false);
+  const [libraryAutoRetryStatus, setLibraryAutoRetryStatus] = useState<string | null>(null);
+  const [calendarLoading, setCalendarLoading] = useState(false);
+  const [calendarError, setCalendarError] = useState<ClassifiedNetworkError | null>(null);
+  const [calendarAutoRetryStatus, setCalendarAutoRetryStatus] = useState<string | null>(null);
+  const [filmStartsError, setFilmStartsError] = useState<ClassifiedNetworkError | null>(null);
+  const [filmStartsAutoRetryStatus, setFilmStartsAutoRetryStatus] = useState<string | null>(null);
+  const [statisticsError, setStatisticsError] = useState<ClassifiedNetworkError | null>(null);
+  const [downloadsLoading, setDownloadsLoading] = useState(false);
+  const [downloadsError, setDownloadsError] = useState<ClassifiedNetworkError | null>(null);
 
   const [syncMode, setSyncMode] = useState<SyncMode>('manual');
   const [lastScanTs, setLastScanTs] = useState<string | null>(null);
@@ -2696,6 +2722,7 @@ export default function App() {
     const root = document.documentElement;
     root.dataset.theme = resolvedTargetTheme;
     root.dataset.designVariant = isDesign3 ? 'design3' : 'default';
+    root.dataset.reduceMotion = preferences.reduceAnimations ? 'true' : 'false';
     const custom = preferences.customTheme;
     if (
       custom &&
@@ -2725,7 +2752,13 @@ export default function App() {
       root.style.removeProperty('--mc-custom-text');
       root.style.removeProperty('--mc-custom-border');
     }
-  }, [resolvedTargetTheme, customActiveForDevice, preferences.customTheme, isDesign3]);
+  }, [
+    resolvedTargetTheme,
+    customActiveForDevice,
+    preferences.customTheme,
+    preferences.reduceAnimations,
+    isDesign3,
+  ]);
 
   // Device display & TV overscan CSS vars are synced automatically via useDeviceDisplay() above.
 
@@ -3621,16 +3654,44 @@ export default function App() {
   const loadFilmStarts = useCallback(
     async (activeToken: string) => {
       setFilmStartsLoading(true);
+      setFilmStartsAutoRetryStatus(null);
       try {
-        const res = await fetch('/api/nas/filmstarts', {
-          headers: { Authorization: `Bearer ${activeToken}` },
-        });
-        if (res.ok) {
-          const data = (await res.json()) as FilmStartsResponse;
-          applyFilmStartsPayload(data);
+        const data = await retryWithBackoff(
+          async () => {
+            const res = await fetchWithTimeout(
+              '/api/nas/filmstarts',
+              { headers: { Authorization: `Bearer ${activeToken}` } },
+              12000
+            );
+            if (!res.ok) {
+              throw new HttpStatusError(
+                res.status,
+                res.status === 401
+                  ? 'Anmeldung abgelaufen (Token ungültig)'
+                  : `Filmstarts HTTP ${res.status}`
+              );
+            }
+            return (await res.json()) as FilmStartsResponse;
+          },
+          {
+            contextLabel: 'Filmstarts DE',
+            onRetryScheduled: (info) => {
+              setFilmStartsAutoRetryStatus(
+                `Automatischer Wiederholungsversuch ${info.attempt}/${info.maxAttempts} in ${Math.round(info.delayMs / 1000)} Sek.…`
+              );
+            },
+          }
+        );
+        setFilmStartsError(null);
+        setFilmStartsAutoRetryStatus(null);
+        applyFilmStartsPayload(data);
+      } catch (err) {
+        const classified = classifyNetworkError(err, 'Filmstarts DE');
+        setFilmStartsError(classified);
+        setFilmStartsAutoRetryStatus(null);
+        if (classified.category === 'offline') {
+          setIsDeviceOffline(true);
         }
-      } catch {
-        // Stiller Fehler beim Hintergrund-Abruf
       } finally {
         setFilmStartsLoading(false);
       }
@@ -3650,6 +3711,12 @@ export default function App() {
     setNasConnStatus('offline');
     setNasLoginRedirectError(reasonMessage);
   }, []);
+
+  const handleReauthFromError = useCallback(() => {
+    abortToNasConfigLogin(
+      'Deine Anmeldung ist abgelaufen (Token ungültig). Bitte melde dich erneut an.'
+    );
+  }, [abortToNasConfigLogin]);
 
   const loadAllNasData = useCallback(
     async (activeToken: string, options?: { silent?: boolean; watchStateOnly?: boolean }) => {
@@ -3758,6 +3825,8 @@ export default function App() {
         setNasMountPath(initialMountPath);
         setSavedCollections(initialCollections);
         setSyncMode(readStoredBridgeSyncMode());
+        setLibraryError(null);
+        setLibraryAutoRetryStatus(null);
         setLoadingData(false);
 
         const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
@@ -4450,10 +4519,6 @@ export default function App() {
       try {
         // Phase 1 (Sofort): Nur kritische Daten für den sichtbaren Bereich laden,
         // damit Katalog, Hero-Empfehlung & Layout und sichtbare Cover nicht durch 10+ Hintergrund-Requests blockiert werden.
-        const libPromise = fetch(`/api/nas/library${!silent ? '?sync=1' : ''}`, {
-          headers,
-          cache: 'no-store',
-        });
         const recPromise = fetch('/api/nas/recommendations', { headers, cache: 'no-store' }).catch(
           () => null
         );
@@ -4463,6 +4528,9 @@ export default function App() {
 
         if (!silent && !recommendationsRef.current) {
           setRecommendationsLoading(true);
+        }
+        if (!silent) {
+          setLibraryAutoRetryStatus(null);
         }
 
         void prefPromise.then(async (prefRes) => {
@@ -4498,16 +4566,42 @@ export default function App() {
             }
           });
 
-        const libRes = await libPromise;
+        const libRes = await retryWithBackoff(
+          async () => {
+            const res = await fetchWithTimeout(
+              `/api/nas/library${!silent ? '?sync=1' : ''}`,
+              { headers, cache: 'no-store' },
+              12000
+            );
+            if (!res.ok) {
+              throw new HttpStatusError(
+                res.status,
+                res.status === 401
+                  ? 'Anmeldung abgelaufen (Token ungültig)'
+                  : `NAS-Mediathek HTTP ${res.status}`
+              );
+            }
+            return res;
+          },
+          {
+            contextLabel: 'Mediathek',
+            shouldRetry: (classified) =>
+              !wasFreshLogin &&
+              classified.retryable &&
+              !classified.requiresReauth &&
+              classified.category !== 'offline',
+            onRetryScheduled: (info) => {
+              if (!silent && isCurrentSession()) {
+                setLibraryAutoRetryStatus(
+                  `Automatischer Wiederholungsversuch ${info.attempt}/${info.maxAttempts} in ${Math.round(info.delayMs / 1000)} Sek.…`
+                );
+              }
+            },
+          }
+        );
 
-        if (wasFreshLogin && !libRes.ok && (libRes.status === 401 || libRes.status >= 500)) {
-          abortToNasConfigLogin(
-            libRes.status === 401
-              ? 'Anmeldung mit den gespeicherten NAS-Daten abgelehnt. Bitte NAS-Daten und Anmeldeinformationen neu eingeben.'
-              : 'Mit den gespeicherten NAS-Daten konnte keine stabile Verbindung zum NAS hergestellt werden. Bitte NAS-Daten und Anmeldeinformationen prüfen.'
-          );
-          return;
-        }
+        setLibraryError(null);
+        setLibraryAutoRetryStatus(null);
 
         const tokenSuffix = `token=${encodeURIComponent(activeToken)}`;
         const withToken = (rawUrl?: string) => {
@@ -4670,12 +4764,25 @@ export default function App() {
           const statusPromise = fetch('/api/nas/status', { headers, cache: 'no-store' }).catch(
             () => null
           );
-          const statPromise = fetch('/api/nas/statistics', { headers, cache: 'no-store' }).catch(
-            () => null
+          if (!watchStateOnly) {
+            setCalendarLoading(true);
+          }
+          const statPromise = fetchWithTimeout('/api/nas/statistics', { headers, cache: 'no-store' }, 12000).catch(
+            (err) => {
+              if (isCurrentSession()) {
+                setStatisticsError(classifyNetworkError(err, 'Statistiken'));
+              }
+              return null;
+            }
           );
           const calPromise = watchStateOnly
             ? Promise.resolve(null)
-            : fetch('/api/nas/calendar', { headers, cache: 'no-store' }).catch(() => null);
+            : fetchWithTimeout('/api/nas/calendar', { headers, cache: 'no-store' }, 12000).catch((err) => {
+                if (isCurrentSession()) {
+                  setCalendarError(classifyNetworkError(err, 'Serienkalender'));
+                }
+                return null;
+              });
           const syncPromise = watchStateOnly
             ? Promise.resolve(null)
             : fetch('/api/nas/sync/settings', { headers, cache: 'no-store' }).catch(() => null);
@@ -4732,38 +4839,59 @@ export default function App() {
             }
           });
 
-          void calPromise.then(async (calRes) => {
-            if (!isCurrentSession() || !calRes || !calRes.ok) return;
-            const calData = (await calRes.json()) as SeriesCalendarResponse;
-            if (!isCurrentSession()) return;
-            applySeriesCalendarPayload(calData);
-            const calAgeMs = calData.lastFetchedAt
-              ? Date.now() - Date.parse(calData.lastFetchedAt)
-              : Number.POSITIVE_INFINITY;
-            const calNeedsExtendedRefresh =
-              calData.releases.length === 0 ||
-              Number.isNaN(calAgeMs) ||
-              calAgeMs > 6 * 60 * 60 * 1000 ||
-              !hasExtendedSeriesCalendarCoverage(calData.releases);
-            if (!watchStateOnly && !batterySaverPauseSyncRef.current && calNeedsExtendedRefresh) {
-              void fetch('/api/nas/calendar/refresh', {
-                method: 'POST',
-                headers,
-              })
-                .then(async (refreshRes) => {
-                  if (!isCurrentSession() || !refreshRes.ok) return;
-                  const freshCal = (await refreshRes.json()) as SeriesCalendarResponse;
-                  if (!isCurrentSession()) return;
-                  applySeriesCalendarPayload(freshCal);
+          void calPromise
+            .then(async (calRes) => {
+              if (!isCurrentSession() || !calRes) return;
+              if (!calRes.ok) {
+                setCalendarError(
+                  classifyNetworkError(new HttpStatusError(calRes.status), 'Serienkalender')
+                );
+                return;
+              }
+              const calData = (await calRes.json()) as SeriesCalendarResponse;
+              if (!isCurrentSession()) return;
+              setCalendarError(null);
+              applySeriesCalendarPayload(calData);
+              const calAgeMs = calData.lastFetchedAt
+                ? Date.now() - Date.parse(calData.lastFetchedAt)
+                : Number.POSITIVE_INFINITY;
+              const calNeedsExtendedRefresh =
+                calData.releases.length === 0 ||
+                Number.isNaN(calAgeMs) ||
+                calAgeMs > 6 * 60 * 60 * 1000 ||
+                !hasExtendedSeriesCalendarCoverage(calData.releases);
+              if (!watchStateOnly && !batterySaverPauseSyncRef.current && calNeedsExtendedRefresh) {
+                void fetch('/api/nas/calendar/refresh', {
+                  method: 'POST',
+                  headers,
                 })
-                .catch(() => null);
-            }
-          });
+                  .then(async (refreshRes) => {
+                    if (!isCurrentSession() || !refreshRes.ok) return;
+                    const freshCal = (await refreshRes.json()) as SeriesCalendarResponse;
+                    if (!isCurrentSession()) return;
+                    setCalendarError(null);
+                    applySeriesCalendarPayload(freshCal);
+                  })
+                  .catch(() => null);
+              }
+            })
+            .finally(() => {
+              if (isCurrentSession()) {
+                setCalendarLoading(false);
+              }
+            });
 
           void statPromise.then(async (statRes) => {
-            if (!isCurrentSession() || !statRes || !statRes.ok) return;
+            if (!isCurrentSession() || !statRes) return;
+            if (!statRes.ok) {
+              setStatisticsError(
+                classifyNetworkError(new HttpStatusError(statRes.status), 'Statistiken')
+              );
+              return;
+            }
             const statData = (await statRes.json()) as WatchStatistics;
             if (!isCurrentSession()) return;
+            setStatisticsError(null);
             const nextStats: WatchStatistics = {
               ...statData,
               historyItems: statData.historyItems.map((entry) => ({
@@ -4887,11 +5015,22 @@ export default function App() {
         } else {
           window.setTimeout(startPhase2BackgroundEndpoints, 90);
         }
-      } catch {
+      } catch (err) {
         if (wasFreshLogin) {
+          const classified = classifyNetworkError(err, 'NAS-Anmeldung');
           abortToNasConfigLogin(
-            'Mit den gespeicherten NAS-Daten konnte keine Verbindung zum NAS hergestellt werden. Bitte NAS-Daten und Anmeldeinformationen überprüfen.'
+            classified.statusCode === 401
+              ? 'Anmeldung mit den gespeicherten NAS-Daten abgelehnt. Bitte NAS-Daten und Anmeldeinformationen neu eingeben.'
+              : 'Mit den gespeicherten NAS-Daten konnte keine Verbindung zum NAS hergestellt werden. Bitte NAS-Daten und Anmeldeinformationen überprüfen.'
           );
+          return;
+        }
+        const classified = classifyNetworkError(err, 'Mediathek');
+        setLibraryError(classified);
+        setLibraryAutoRetryStatus(null);
+        setStatisticsError((prev) => prev ?? classified);
+        if (classified.category === 'offline') {
+          setIsDeviceOffline(true);
         }
       } finally {
         if (!silent) {
@@ -4901,6 +5040,41 @@ export default function App() {
     },
     [abortToNasConfigLogin, loadFilmStarts]
   );
+
+  const handleRetryLibraryLoad = useCallback(async () => {
+    if (!token || libraryRetrying) return;
+    setLibraryRetrying(true);
+    setLibraryAutoRetryStatus(null);
+    try {
+      await loadAllNasData(token);
+    } finally {
+      setLibraryRetrying(false);
+    }
+  }, [libraryRetrying, loadAllNasData, token]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleOnline = () => {
+      setIsDeviceOffline(false);
+      setLibraryError((prev) => (prev?.category === 'offline' ? null : prev));
+      setCalendarError((prev) => (prev?.category === 'offline' ? null : prev));
+      setFilmStartsError((prev) => (prev?.category === 'offline' ? null : prev));
+      setStatisticsError((prev) => (prev?.category === 'offline' ? null : prev));
+      setDownloadsError((prev) => (prev?.category === 'offline' ? null : prev));
+      if (token) {
+        void loadAllNasData(token, { silent: true });
+      }
+    };
+    const handleOffline = () => {
+      setIsDeviceOffline(true);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, [loadAllNasData, token]);
 
   const refreshRecommendationsSilently = useCallback(async () => {
     if (!token) return;
@@ -8855,13 +9029,21 @@ export default function App() {
   }, [storagePermissionPrompt]);
 
   const handleRescanDeviceStorage = useCallback(async () => {
-    const status = await verifyAndSyncAuthorizedDeviceFolder();
-    await refreshOfflineDownloads();
-    setStorageStatusMessage(
-      status.folderName
-        ? `Speicherordner „${status.folderName}“ geprüft (${status.fileCount} Dateien vorhanden).`
-        : 'Gerätespeicher und Offline-Übersicht synchronisiert.'
-    );
+    setDownloadsLoading(true);
+    setDownloadsError(null);
+    try {
+      const status = await verifyAndSyncAuthorizedDeviceFolder();
+      await refreshOfflineDownloads();
+      setStorageStatusMessage(
+        status.folderName
+          ? `Speicherordner „${status.folderName}“ geprüft (${status.fileCount} Dateien vorhanden).`
+          : 'Gerätespeicher und Offline-Übersicht synchronisiert.'
+      );
+    } catch (err) {
+      setDownloadsError(classifyNetworkError(err, 'Offline-Downloads'));
+    } finally {
+      setDownloadsLoading(false);
+    }
   }, [refreshOfflineDownloads]);
 
   const handleRevokeDeviceStorage = useCallback(async () => {
@@ -10006,30 +10188,65 @@ export default function App() {
     if (!token || calendarRefreshing) return;
     setCalendarRefreshing(true);
     setCalendarWarning(null);
+    setCalendarAutoRetryStatus(null);
     try {
       if (isLocalFallbackToken(token)) {
-        const data = await fetchLiveSeriesCalendarBridge(
-          libraryItems,
-          resolveCalendarNotificationSettings(preferences)
+        const data = await retryWithBackoff(
+          () =>
+            fetchLiveSeriesCalendarBridge(
+              libraryItems,
+              resolveCalendarNotificationSettings(preferences)
+            ),
+          {
+            contextLabel: 'Serienkalender',
+            onRetryScheduled: (info) => {
+              setCalendarAutoRetryStatus(
+                `Automatischer Wiederholungsversuch ${info.attempt}/${info.maxAttempts} in ${Math.round(info.delayMs / 1000)} Sek.…`
+              );
+            },
+          }
         );
+        setCalendarError(null);
+        setCalendarAutoRetryStatus(null);
         applySeriesCalendarPayload(data);
         return;
       }
-      const res = await fetch('/api/nas/calendar/refresh', {
-        method: 'POST',
-        headers: authHeaders,
-      });
-      if (res.ok) {
-        const data = (await res.json()) as SeriesCalendarResponse;
-        applySeriesCalendarPayload(data);
-      } else {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
-        setCalendarWarning(
-          errData.error || 'Serienkalender konnte nicht aus dem Internet aktualisiert werden.'
-        );
+      const data = await retryWithBackoff(
+        async () => {
+          const res = await fetchWithTimeout(
+            '/api/nas/calendar/refresh',
+            { method: 'POST', headers: authHeaders },
+            15000
+          );
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new HttpStatusError(
+              res.status,
+              errData.error || `Serienkalender HTTP ${res.status}`
+            );
+          }
+          return (await res.json()) as SeriesCalendarResponse;
+        },
+        {
+          contextLabel: 'Serienkalender',
+          onRetryScheduled: (info) => {
+            setCalendarAutoRetryStatus(
+              `Automatischer Wiederholungsversuch ${info.attempt}/${info.maxAttempts} in ${Math.round(info.delayMs / 1000)} Sek.…`
+            );
+          },
+        }
+      );
+      setCalendarError(null);
+      setCalendarAutoRetryStatus(null);
+      applySeriesCalendarPayload(data);
+    } catch (err) {
+      const classified = classifyNetworkError(err, 'Serienkalender');
+      setCalendarError(classified);
+      setCalendarAutoRetryStatus(null);
+      setCalendarWarning(classified.message);
+      if (classified.category === 'offline') {
+        setIsDeviceOffline(true);
       }
-    } catch {
-      setCalendarWarning('Netzwerkfehler beim Aktualisieren des Serienkalenders.');
     } finally {
       setCalendarRefreshing(false);
     }
@@ -10294,34 +10511,78 @@ export default function App() {
     if (!token || filmStartsRefreshing) return;
     setFilmStartsRefreshing(true);
     setFilmStartsWarning(null);
+    setFilmStartsAutoRetryStatus(null);
     try {
       if (isLocalFallbackToken(token)) {
-        const data = await fetchLiveFilmstartsBridge(
-          libraryItems,
-          preferences.filmNotificationMode ?? 'favorites'
+        const data = await retryWithBackoff(
+          () =>
+            fetchLiveFilmstartsBridge(
+              libraryItems,
+              preferences.filmNotificationMode ?? 'favorites'
+            ),
+          {
+            contextLabel: 'Filmstarts DE',
+            onRetryScheduled: (info) => {
+              setFilmStartsAutoRetryStatus(
+                `Automatischer Wiederholungsversuch ${info.attempt}/${info.maxAttempts} in ${Math.round(info.delayMs / 1000)} Sek.…`
+              );
+            },
+          }
         );
+        setFilmStartsError(null);
+        setFilmStartsAutoRetryStatus(null);
         applyFilmStartsPayload(data);
         return;
       }
-      const res = await fetch('/api/nas/filmstarts/refresh', {
-        method: 'POST',
-        headers: authHeaders,
-      });
-      if (res.ok) {
-        const data = (await res.json()) as FilmStartsResponse;
-        applyFilmStartsPayload(data);
-      } else {
-        const errData = (await res.json().catch(() => ({}))) as { error?: string };
-        setFilmStartsWarning(
-          errData.error || 'Filmstarts konnten nicht aus dem Internet aktualisiert werden.'
-        );
+      const data = await retryWithBackoff(
+        async () => {
+          const res = await fetchWithTimeout(
+            '/api/nas/filmstarts/refresh',
+            { method: 'POST', headers: authHeaders },
+            15000
+          );
+          if (!res.ok) {
+            const errData = (await res.json().catch(() => ({}))) as { error?: string };
+            throw new HttpStatusError(
+              res.status,
+              errData.error || `Filmstarts HTTP ${res.status}`
+            );
+          }
+          return (await res.json()) as FilmStartsResponse;
+        },
+        {
+          contextLabel: 'Filmstarts DE',
+          onRetryScheduled: (info) => {
+            setFilmStartsAutoRetryStatus(
+              `Automatischer Wiederholungsversuch ${info.attempt}/${info.maxAttempts} in ${Math.round(info.delayMs / 1000)} Sek.…`
+            );
+          },
+        }
+      );
+      setFilmStartsError(null);
+      setFilmStartsAutoRetryStatus(null);
+      applyFilmStartsPayload(data);
+    } catch (err) {
+      const classified = classifyNetworkError(err, 'Filmstarts DE');
+      setFilmStartsError(classified);
+      setFilmStartsAutoRetryStatus(null);
+      setFilmStartsWarning(classified.message);
+      if (classified.category === 'offline') {
+        setIsDeviceOffline(true);
       }
-    } catch {
-      setFilmStartsWarning('Netzwerkfehler beim Aktualisieren der Filmstarts.');
     } finally {
       setFilmStartsRefreshing(false);
     }
   };
+
+  const handleRetryFilmStartsLoad = useCallback(() => {
+    if (!token) return;
+    if (isLocalFallbackToken(token)) {
+      void handleRefreshFilmStarts();
+      return;
+    }
+    void loadFilmStarts(token);
+  }, [handleRefreshFilmStarts, loadFilmStarts, token]);
 
   const handleToggleFilmFavorite = async (
     filmTitle: string,
@@ -12135,6 +12396,375 @@ export default function App() {
     [slideshowModalState.open, libraryItems]
   );
 
+  const handleCollectBackupRestoreData = useCallback((): BackupRestoreData => {
+    const watchlistItems = libraryItemsRef.current.filter((it) => it.inWatchlist);
+    const watchlistMediaIds = watchlistItems.map((it) => it.id);
+    const watchlistTitles = watchlistItems.map((it) => it.title);
+    const favoriteSeries = Array.from(
+      new Set(
+        calendarReleases.filter((rel) => rel.favorite?.isFavorite).map((rel) => rel.seriesTitle)
+      )
+    );
+    const favoriteFilms = Array.from(
+      new Set(filmStarts.filter((film) => film.favorite?.isFavorite).map((film) => film.title))
+    );
+    const favoritePhotoIds = normalizeFavoritePhotoIds(preferencesRef.current.favoritePhotoIds);
+
+    const historyByKey = new Map<string, BackupWatchHistoryEntry>();
+    for (const item of libraryItemsRef.current) {
+      const watchedEpKeys = new Set<string>();
+      if (item.episodeWatches) {
+        for (const [k, rec] of Object.entries(item.episodeWatches)) {
+          if (rec && !rec.unwatched && rec.completed) {
+            watchedEpKeys.add(k);
+          }
+        }
+      }
+      if (item.episodes) {
+        for (const ep of item.episodes) {
+          if (ep.watched) {
+            watchedEpKeys.add(formatEpisodeWatchKey(ep.season, ep.episode));
+          }
+        }
+      }
+      const isWatched =
+        item.watchedMinutes > 0 ||
+        Boolean(item.lastWatchedAt) ||
+        Boolean(item.watchedWithoutDate) ||
+        watchedEpKeys.size > 0;
+      if (!isWatched) continue;
+
+      historyByKey.set(item.id, {
+        mediaId: item.id,
+        title: item.title,
+        mediaType: item.kind,
+        watchedMinutes: item.watchedMinutes,
+        episodesWatchedCount: item.episodesWatchedCount ?? watchedEpKeys.size,
+        watchedWithoutDate: Boolean(item.watchedWithoutDate),
+        lastWatchedAt: item.lastWatchedAt ?? null,
+        watchedEpisodeKeys: watchedEpKeys.size > 0 ? Array.from(watchedEpKeys) : undefined,
+      });
+    }
+
+    if (statistics?.historyItems?.length) {
+      for (const h of statistics.historyItems) {
+        const existing = historyByKey.get(h.mediaId);
+        if (!existing) {
+          const epCode =
+            h.isEpisodeEntry && h.seasonNumber !== undefined && h.episodeNumber !== undefined
+              ? formatEpisodeWatchKey(h.seasonNumber, h.episodeNumber)
+              : null;
+          historyByKey.set(h.mediaId, {
+            mediaId: h.mediaId,
+            title: h.title,
+            mediaType: h.mediaType,
+            watchedMinutes: h.watchedMinutes,
+            episodesWatchedCount: h.episodesWatched,
+            watchedWithoutDate: Boolean(h.watchedWithoutDate),
+            lastWatchedAt: h.timestamp ?? null,
+            watchedEpisodeKeys: epCode ? [epCode] : undefined,
+          });
+        } else if (
+          h.isEpisodeEntry &&
+          h.seasonNumber !== undefined &&
+          h.episodeNumber !== undefined
+        ) {
+          const epCode = formatEpisodeWatchKey(h.seasonNumber, h.episodeNumber);
+          const mergedSet = new Set(existing.watchedEpisodeKeys ?? []);
+          mergedSet.add(epCode);
+          existing.watchedEpisodeKeys = Array.from(mergedSet);
+        }
+      }
+    }
+
+    return {
+      watchlistMediaIds,
+      watchlistTitles,
+      favoriteSeries,
+      favoriteFilms,
+      favoritePhotoIds,
+      watchHistory: Array.from(historyByKey.values()),
+    };
+  }, [calendarReleases, filmStarts, statistics?.historyItems]);
+
+  const handleRestoreBackupPayload = useCallback(
+    async (
+      payload: ProfileBackupPayload | LocalPreRestoreSnapshot,
+      options?: {
+        skipPreSnapshot?: boolean;
+        onProgress?: (stepLabel: string, percent: number) => void;
+      }
+    ): Promise<{ restoredCategories: string[]; warning?: string }> => {
+      if (!token) {
+        throw new Error('Keine aktive Sitzung für die Wiederherstellung vorhanden.');
+      }
+
+      const report = (percent: number, label: string) => {
+        options?.onProgress?.(label, percent);
+      };
+
+      const isPreSnapshot = 'savedAt' in payload && !('schemaVersion' in payload);
+      report(5, 'Sichere aktuellen Stand lokal…');
+
+      if (!options?.skipPreSnapshot) {
+        const currentRestoreData = handleCollectBackupRestoreData();
+        saveLocalPreRestoreSnapshot({
+          savedAt: new Date().toISOString(),
+          username: user?.username ?? '',
+          preferences: preferencesRef.current,
+          watchlistMediaIds: currentRestoreData.watchlistMediaIds ?? [],
+          favoriteSeries: currentRestoreData.favoriteSeries ?? [],
+          favoriteFilms: currentRestoreData.favoriteFilms ?? [],
+          favoritePhotoIds: currentRestoreData.favoritePhotoIds ?? [],
+          watchHistory: currentRestoreData.watchHistory ?? [],
+        });
+      }
+
+      const restoredCategories: string[] = [];
+      const notes: string[] = [];
+
+      // 1. Einstellungen wiederherstellen
+      report(25, 'Stelle App-Einstellungen & Designs wieder her…');
+      const incomingFavoritePhotoIds = isPreSnapshot
+        ? payload.favoritePhotoIds
+        : (payload.restoreData?.favoritePhotoIds ?? payload.preferences.favoritePhotoIds ?? []);
+      const mergedPrefs = normalizeUserPreferences({
+        ...payload.preferences,
+        favoritePhotoIds: normalizeFavoritePhotoIds(incomingFavoritePhotoIds),
+        updatedAt: new Date().toISOString(),
+      });
+      await handleUpdateEntenPlayerPreferences(mergedPrefs);
+      restoredCategories.push('Einstellungen');
+
+      // 2. Merkliste (Watchlist) wiederherstellen
+      report(50, 'Stelle Merkliste wieder her…');
+      const currentItems = libraryItemsRef.current;
+      const byId = new Map(currentItems.map((it) => [it.id, it]));
+      const byTitle = new Map(
+        currentItems.map((it) => [it.title.trim().toLowerCase(), it])
+      );
+
+      const rawWatchlistIds = isPreSnapshot
+        ? payload.watchlistMediaIds
+        : (payload.restoreData?.watchlistMediaIds ?? []);
+      const rawWatchlistTitles = isPreSnapshot
+        ? []
+        : (payload.restoreData?.watchlistTitles ?? payload.nasSummary?.watchlistTitles ?? []);
+
+      const targetWatchlistIds = new Set<string>();
+      for (const id of rawWatchlistIds) {
+        if (byId.has(id)) targetWatchlistIds.add(id);
+      }
+      for (const title of rawWatchlistTitles) {
+        const match = byTitle.get(title.trim().toLowerCase());
+        if (match) targetWatchlistIds.add(match.id);
+      }
+
+      const currentWatchlistIds = new Set(
+        currentItems.filter((it) => it.inWatchlist).map((it) => it.id)
+      );
+      const toAdd = Array.from(targetWatchlistIds).filter((id) => !currentWatchlistIds.has(id));
+      const toRemove = Array.from(currentWatchlistIds).filter((id) => !targetWatchlistIds.has(id));
+
+      if (isLocalFallbackToken(token)) {
+        const updatedCatalog = readLocalBridgeCatalog().map((item) => ({
+          ...item,
+          inWatchlist: targetWatchlistIds.has(item.id),
+        }));
+        const cleanCatalog = stripEphemeralMediaUrlForCatalog(updatedCatalog);
+        saveLocalBridgeCatalog(cleanCatalog);
+        setLibraryItems((prev) =>
+          prev.map((item) => ({ ...item, inWatchlist: targetWatchlistIds.has(item.id) }))
+        );
+        if (activeBridgeTarget) {
+          const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
+            /\/+$/,
+            ''
+          );
+          await writeFileToNasBridge({
+            ...activeBridgeTarget,
+            targetPath: `${backendRoot}/config/catalog.json`,
+            content: JSON.stringify(cleanCatalog, null, 2),
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+      } else {
+        if (toAdd.length > 0) {
+          await fetchWithTimeout(
+            '/api/nas/watchlist/batch',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({ mediaIds: toAdd }),
+            },
+            12000
+          );
+        }
+        for (const remId of toRemove) {
+          await fetchWithTimeout(
+            '/api/nas/watchlist',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', ...authHeaders },
+              body: JSON.stringify({ mediaId: remId, action: 'remove' }),
+            },
+            8000
+          ).catch(() => null);
+        }
+        setLibraryItems((prev) =>
+          prev.map((item) => ({ ...item, inWatchlist: targetWatchlistIds.has(item.id) }))
+        );
+      }
+      restoredCategories.push(`Merkliste (${targetWatchlistIds.size} Titel)`);
+
+      // 3. Favoriten (Serienkalender, Filmstarts, Foto-Favoriten) wiederherstellen
+      report(72, 'Stelle Favoriten wieder her…');
+      const targetFavSeries = new Set(
+        (isPreSnapshot
+          ? payload.favoriteSeries
+          : (payload.restoreData?.favoriteSeries ?? payload.nasSummary?.favoriteSeries ?? [])
+        ).map((s) => s.trim())
+      );
+      const targetFavFilms = new Set(
+        (isPreSnapshot
+          ? payload.favoriteFilms
+          : (payload.restoreData?.favoriteFilms ?? [])
+        ).map((s) => s.trim())
+      );
+
+      for (const rel of calendarReleases) {
+        const shouldPin = targetFavSeries.has(rel.seriesTitle.trim());
+        const currentlyPinned = Boolean(rel.favorite?.isFavorite);
+        if (shouldPin && !currentlyPinned) {
+          await handleToggleFavorite(rel.seriesTitle, 'pin').catch(() => null);
+        } else if (!shouldPin && currentlyPinned && rel.favorite?.source === 'manual') {
+          await handleToggleFavorite(rel.seriesTitle, 'auto').catch(() => null);
+        }
+      }
+      for (const title of targetFavSeries) {
+        const alreadyKnown = calendarReleases.some(
+          (r) => r.seriesTitle.trim().toLowerCase() === title.toLowerCase()
+        );
+        if (!alreadyKnown && title) {
+          await handleToggleFavorite(title, 'pin').catch(() => null);
+        }
+      }
+
+      for (const film of filmStarts) {
+        const shouldPin = targetFavFilms.has(film.title.trim());
+        const currentlyPinned = Boolean(film.favorite?.isFavorite);
+        if (shouldPin && !currentlyPinned) {
+          await handleToggleFilmFavorite(film.title, 'pin').catch(() => null);
+        } else if (!shouldPin && currentlyPinned) {
+          await handleToggleFilmFavorite(film.title, 'unpin').catch(() => null);
+        }
+      }
+      for (const title of targetFavFilms) {
+        const alreadyKnown = filmStarts.some(
+          (f) => f.title.trim().toLowerCase() === title.toLowerCase()
+        );
+        if (!alreadyKnown && title) {
+          await handleToggleFilmFavorite(title, 'pin').catch(() => null);
+        }
+      }
+      restoredCategories.push(
+        `Favoriten (${targetFavSeries.size} Serien, ${targetFavFilms.size} Filme, ${mergedPrefs.favoritePhotoIds?.length ?? 0} Fotos)`
+      );
+
+      // 4. Verlauf wiederherstellen
+      report(88, 'Stelle Sehverlauf wieder her…');
+      const targetHistory = isPreSnapshot
+        ? payload.watchHistory
+        : (payload.restoreData?.watchHistory ?? []);
+
+      if (targetHistory.length > 0) {
+        let restoredHistoryCount = 0;
+        let skippedHistoryCount = 0;
+
+        for (const entry of targetHistory) {
+          const matchedItem =
+            (entry.mediaId ? byId.get(entry.mediaId) : undefined) ??
+            byTitle.get(entry.title.trim().toLowerCase());
+          if (!matchedItem) {
+            skippedHistoryCount += 1;
+            continue;
+          }
+
+          if (
+            matchedItem.kind === 'series' &&
+            entry.watchedEpisodeKeys &&
+            entry.watchedEpisodeKeys.length > 0
+          ) {
+            for (const epKey of entry.watchedEpisodeKeys) {
+              const epMatch = epKey.match(/S(\d+)E(\d+)/i);
+              if (!epMatch) continue;
+              const sNum = Number(epMatch[1]);
+              const eNum = Number(epMatch[2]);
+              await handleMarkWatchedState(
+                matchedItem.id,
+                'episode',
+                true,
+                { season: sNum, episode: eNum },
+                {
+                  dateMode: entry.watchedWithoutDate ? 'without_date' : 'custom',
+                  watchedAt: entry.watchedWithoutDate ? null : (entry.lastWatchedAt ?? undefined),
+                }
+              ).catch(() => null);
+            }
+          } else {
+            await handleMarkWatchedState(
+              matchedItem.id,
+              'item',
+              true,
+              undefined,
+              {
+                dateMode: entry.watchedWithoutDate ? 'without_date' : 'custom',
+                watchedAt: entry.watchedWithoutDate ? null : (entry.lastWatchedAt ?? undefined),
+              }
+            ).catch(() => null);
+          }
+          restoredHistoryCount += 1;
+        }
+        restoredCategories.push(`Verlauf (${restoredHistoryCount} Titel)`);
+        if (skippedHistoryCount > 0) {
+          notes.push(
+            `${skippedHistoryCount} Verlaufseinträge wurden übersprungen, da die Titel aktuell nicht auf dem NAS vorhanden sind.`
+          );
+        }
+      } else if (!isPreSnapshot && payload.schemaVersion === '1.0') {
+        notes.push(
+          'Älteres Backup (v1.0): Einstellungen, Merkliste und Serien-Favoriten wurden übernommen; der detaillierte Einzelverlauf liegt erst ab v2.0 vor (aktueller Verlauf blieb erhalten).'
+        );
+      } else {
+        restoredCategories.push('Verlauf (unverändert)');
+      }
+
+      report(96, 'Synchronisiere mit deinem NAS…');
+      await loadAllNasData(token, { silent: true }).catch(() => null);
+      report(100, 'Wiederherstellung abgeschlossen');
+
+      return {
+        restoredCategories,
+        warning: notes.length > 0 ? notes.join(' ') : undefined,
+      };
+    },
+    [
+      activeBridgeTarget,
+      authHeaders,
+      calendarReleases,
+      effectiveSyncedBackendPath,
+      filmStarts,
+      handleCollectBackupRestoreData,
+      handleMarkWatchedState,
+      handleToggleFavorite,
+      handleToggleFilmFavorite,
+      handleUpdateEntenPlayerPreferences,
+      loadAllNasData,
+      token,
+      user?.username,
+    ]
+  );
+
   const handleSidebarAskDuckSubmit = useCallback(
     (e: React.FormEvent) => {
       e.preventDefault();
@@ -13219,6 +13849,12 @@ export default function App() {
           </div>
         </header>
 
+        <OfflineStatusBanner
+          visible={isDeviceOffline}
+          onRetry={() => token && void handleRetryLibraryLoad()}
+          retrying={libraryRetrying || loadingData}
+        />
+
         {/* Benachrichtigungs-Panel */}
         {notificationsOpen && (
           <div className="border-b border-slate-800 bg-[#101520] px-4 sm:px-8 py-4">
@@ -14177,6 +14813,12 @@ export default function App() {
               authToken={token}
               onStartPhotoSlideshow={handleStartPhotoSlideshow}
               onOpenTvQrInput={handleOpenTvQrInput}
+              loadError={libraryError}
+              onRetryLoad={handleRetryLibraryLoad}
+              retryingLoad={libraryRetrying}
+              autoRetryStatus={libraryAutoRetryStatus}
+              onReauth={handleReauthFromError}
+              reduceMotion={preferences.reduceAnimations === true}
             />
           )}
 
@@ -14200,6 +14842,13 @@ export default function App() {
                 onDeleteSeries={(mediaId) => void handleDeleteSeriesOffline(mediaId)}
                 onClearAll={() => void handleClearAllOffline()}
                 onGoToLibrary={() => setSection('library')}
+                loading={downloadsLoading}
+                rescanning={downloadsLoading}
+                error={downloadsError}
+                onRetryError={() => void handleRescanDeviceStorage()}
+                retryingError={downloadsLoading}
+                onReauth={handleReauthFromError}
+                reduceMotion={preferences.reduceAnimations === true}
               />
             )}
 
@@ -14211,6 +14860,7 @@ export default function App() {
                 fetchMethod={calendarFetchMethod}
                 fetchWarning={calendarWarning}
                 refreshing={calendarRefreshing}
+                loading={calendarLoading}
                 userFskLimit={user.fskLimit ?? 18}
                 seriesStartsScope={
                   resolveCalendarNotificationSettings(preferences).seriesStartsScope
@@ -14229,6 +14879,12 @@ export default function App() {
                   const match = libraryItems.find((item) => item.id === mediaId);
                   if (match) handlePlayItem(match);
                 }}
+                loadError={calendarError}
+                onRetryLoad={() => void handleRefreshSeriesCalendar()}
+                retryingLoad={calendarRefreshing}
+                autoRetryStatus={calendarAutoRetryStatus}
+                onReauth={handleReauthFromError}
+                reduceMotion={preferences.reduceAnimations === true}
               />
             )}
 
@@ -14251,6 +14907,12 @@ export default function App() {
                   const match = libraryItems.find((item) => item.id === mediaId);
                   if (match) handlePlayItem(match);
                 }}
+                loadError={filmStartsError}
+                onRetryLoad={handleRetryFilmStartsLoad}
+                retryingLoad={filmStartsLoading || filmStartsRefreshing}
+                autoRetryStatus={filmStartsAutoRetryStatus}
+                onReauth={handleReauthFromError}
+                reduceMotion={preferences.reduceAnimations === true}
               />
             )}
 
@@ -14278,6 +14940,12 @@ export default function App() {
                   setPendingLibraryDetail({ mediaId, season, nonce: Date.now() });
                   setSection('library');
                 }}
+                error={statisticsError ?? libraryError}
+                onRetry={handleRetryLibraryLoad}
+                retrying={libraryRetrying || loadingData}
+                autoRetryStatus={libraryAutoRetryStatus}
+                onReauth={handleReauthFromError}
+                reduceMotion={preferences.reduceAnimations === true}
               />
             )}
 
@@ -14346,6 +15014,8 @@ export default function App() {
                   setSmartHomeState(next);
                 }}
                 batterySaverStatus={batterySaverStatus}
+                onCollectBackupRestoreData={handleCollectBackupRestoreData}
+                onRestoreBackupPayload={handleRestoreBackupPayload}
               />
             )}
 

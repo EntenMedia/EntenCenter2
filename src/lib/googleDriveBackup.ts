@@ -36,9 +36,29 @@ export interface DriveBackupFileInfo {
   webViewLink?: string;
 }
 
+export interface BackupWatchHistoryEntry {
+  mediaId?: string;
+  title: string;
+  mediaType?: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
+  watchedMinutes?: number;
+  episodesWatchedCount?: number;
+  watchedWithoutDate?: boolean;
+  lastWatchedAt?: string | null;
+  watchedEpisodeKeys?: string[];
+}
+
+export interface BackupRestoreData {
+  watchlistMediaIds?: string[];
+  watchlistTitles?: string[];
+  favoriteSeries?: string[];
+  favoriteFilms?: string[];
+  favoritePhotoIds?: string[];
+  watchHistory?: BackupWatchHistoryEntry[];
+}
+
 export interface ProfileBackupPayload {
-  schemaVersion: '1.0';
-  app: 'EntenCenter NAS Mediacenter';
+  schemaVersion: '1.0' | '2.0';
+  app: string;
   exportedAt: string;
   profile: {
     id: string;
@@ -57,6 +77,67 @@ export interface ProfileBackupPayload {
     favoriteSeries: string[];
     watchedTitlesCount: number;
   };
+  restoreData?: BackupRestoreData;
+}
+
+export interface LocalPreRestoreSnapshot {
+  savedAt: string;
+  username: string;
+  preferences: UserPreferences;
+  watchlistMediaIds: string[];
+  favoriteSeries: string[];
+  favoriteFilms: string[];
+  favoritePhotoIds: string[];
+  watchHistory: BackupWatchHistoryEntry[];
+}
+
+const PRE_RESTORE_SNAPSHOT_STORAGE_KEY = 'entencenter_pre_restore_snapshot';
+
+export function saveLocalPreRestoreSnapshot(snapshot: LocalPreRestoreSnapshot): boolean {
+  try {
+    window.localStorage.setItem(PRE_RESTORE_SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readLocalPreRestoreSnapshot(username?: string): LocalPreRestoreSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(PRE_RESTORE_SNAPSHOT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalPreRestoreSnapshot>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.preferences || !parsed.savedAt) {
+      return null;
+    }
+    if (
+      username &&
+      parsed.username &&
+      parsed.username.toLowerCase() !== username.toLowerCase()
+    ) {
+      return null;
+    }
+    return {
+      savedAt: parsed.savedAt,
+      username: parsed.username || username || '',
+      preferences: parsed.preferences,
+      watchlistMediaIds: Array.isArray(parsed.watchlistMediaIds) ? parsed.watchlistMediaIds : [],
+      favoriteSeries: Array.isArray(parsed.favoriteSeries) ? parsed.favoriteSeries : [],
+      favoriteFilms: Array.isArray(parsed.favoriteFilms) ? parsed.favoriteFilms : [],
+      favoritePhotoIds: Array.isArray(parsed.favoritePhotoIds) ? parsed.favoritePhotoIds : [],
+      watchHistory: Array.isArray(parsed.watchHistory) ? parsed.watchHistory : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearLocalPreRestoreSnapshot(): void {
+  try {
+    window.localStorage.removeItem(PRE_RESTORE_SNAPSHOT_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function getInMemoryDriveToken(): string | null {
@@ -123,6 +204,16 @@ export function getProfileBackupFileName(username: string): string {
   return `entencenter-profil-${safeUsername}.json`;
 }
 
+export function formatBackupFileSize(sizeStr?: string | number): string {
+  const bytes = typeof sizeStr === 'number' ? sizeStr : Number(sizeStr ?? 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) return 'Unbekannte Größe';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1).replace('.', ',')} KB`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(2).replace('.', ',')} MB`;
+}
+
 function escapeDriveQueryLiteral(value: string): string {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
@@ -170,6 +261,247 @@ export async function findProfileBackupFile(
 
   const data = (await res.json()) as { files?: DriveBackupFileInfo[] };
   return data.files?.[0] ?? null;
+}
+
+export async function listProfileBackupFiles(
+  accessToken: string,
+  username?: string
+): Promise<DriveBackupFileInfo[]> {
+  const safePrefix = username
+    ? getProfileBackupFileName(username).replace(/\.json$/i, '')
+    : 'entencenter-profil-';
+  const query = `((name contains '${escapeDriveQueryLiteral(safePrefix)}' or name contains 'entencenter-profil-' or name contains 'marcente-profil-') and trashed = false)`;
+  const params = new URLSearchParams({
+    q: query,
+    spaces: 'drive',
+    fields: 'files(id,name,modifiedTime,size,webViewLink)',
+    orderBy: 'modifiedTime desc',
+    pageSize: '20',
+  });
+
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params.toString()}`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+    },
+  });
+
+  if (!res.ok) {
+    await parseDriveError(res);
+  }
+
+  const data = (await res.json()) as { files?: DriveBackupFileInfo[] };
+  const files = data.files ?? [];
+  return files.filter((f) => f.name.toLowerCase().endsWith('.json'));
+}
+
+export async function downloadProfileBackupFile(
+  accessToken: string,
+  fileId: string
+): Promise<unknown> {
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`,
+    {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }
+  );
+
+  if (!res.ok) {
+    await parseDriveError(res);
+  }
+
+  const text = await res.text();
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    throw new Error(
+      'Die Backup-Datei enthält kein gültiges JSON-Format und kann nicht wiederhergestellt werden.'
+    );
+  }
+}
+
+export interface ParsedBackupSummary {
+  version: string;
+  isLegacyV1: boolean;
+  exportedAt: string | null;
+  username: string | null;
+  hasPreferences: boolean;
+  watchlistCount: number;
+  favoritesCount: number;
+  historyCount: number;
+}
+
+export type ParseBackupOutcome =
+  | {
+      ok: true;
+      payload: ProfileBackupPayload;
+      summary: ParsedBackupSummary;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export function parseAndValidateProfileBackup(raw: unknown): ParseBackupOutcome {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ok: false,
+      error:
+        'Ungültiges Backup-Format: Die ausgewählte Datei ist kein gültiges EntenCenter-Backup.',
+    };
+  }
+
+  const record = raw as Record<string, unknown>;
+  const appName = typeof record.app === 'string' ? record.app.trim() : '';
+  const rawVersion = typeof record.schemaVersion === 'string' ? record.schemaVersion.trim() : '';
+
+  if (
+    rawVersion &&
+    rawVersion !== '1.0' &&
+    rawVersion !== '2.0'
+  ) {
+    return {
+      ok: false,
+      error: `Dieses Backup verwendet eine nicht unterstützte Schema-Version („${rawVersion}“). Unterstützt werden Version 1.0 und 2.0.`,
+    };
+  }
+
+  if (
+    appName &&
+    !/entencenter|marcente/i.test(appName)
+  ) {
+    return {
+      ok: false,
+      error: `Die ausgewählte Datei gehört zu einer fremden Anwendung („${appName}“) und kann hier nicht eingespielt werden.`,
+    };
+  }
+
+  const prefs = record.preferences;
+  if (!prefs || typeof prefs !== 'object' || Array.isArray(prefs)) {
+    return {
+      ok: false,
+      error:
+        'Das Backup ist unvollständig: Es fehlen die gespeicherten App-Einstellungen.',
+    };
+  }
+
+  const rawProfile =
+    record.profile && typeof record.profile === 'object' && !Array.isArray(record.profile)
+      ? (record.profile as Record<string, unknown>)
+      : {};
+  const rawNasSummary =
+    record.nasSummary && typeof record.nasSummary === 'object' && !Array.isArray(record.nasSummary)
+      ? (record.nasSummary as Record<string, unknown>)
+      : {};
+  const rawRestoreData =
+    record.restoreData && typeof record.restoreData === 'object' && !Array.isArray(record.restoreData)
+      ? (record.restoreData as Record<string, unknown>)
+      : null;
+
+  const isLegacyV1 = rawVersion === '1.0' || !rawVersion;
+  const watchlistTitlesFromSummary = Array.isArray(rawNasSummary.watchlistTitles)
+    ? rawNasSummary.watchlistTitles.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : [];
+  const favoriteSeriesFromSummary = Array.isArray(rawNasSummary.favoriteSeries)
+    ? rawNasSummary.favoriteSeries.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : [];
+
+  const restoreWatchlistIds = Array.isArray(rawRestoreData?.watchlistMediaIds)
+    ? rawRestoreData.watchlistMediaIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  const restoreWatchlistTitles = Array.isArray(rawRestoreData?.watchlistTitles)
+    ? rawRestoreData.watchlistTitles.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : watchlistTitlesFromSummary;
+  const restoreFavSeries = Array.isArray(rawRestoreData?.favoriteSeries)
+    ? rawRestoreData.favoriteSeries.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : favoriteSeriesFromSummary;
+  const restoreFavFilms = Array.isArray(rawRestoreData?.favoriteFilms)
+    ? rawRestoreData.favoriteFilms.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : [];
+  const restoreFavPhotos = Array.isArray(rawRestoreData?.favoritePhotoIds)
+    ? rawRestoreData.favoritePhotoIds.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    : Array.isArray((prefs as Record<string, unknown>).favoritePhotoIds)
+      ? ((prefs as Record<string, unknown>).favoritePhotoIds as unknown[]).filter(
+          (t): t is string => typeof t === 'string' && t.trim().length > 0
+        )
+      : [];
+  const restoreHistory = Array.isArray(rawRestoreData?.watchHistory)
+    ? rawRestoreData.watchHistory.filter(
+        (h): h is BackupWatchHistoryEntry =>
+          Boolean(h && typeof h === 'object' && typeof (h as BackupWatchHistoryEntry).title === 'string')
+      )
+    : [];
+
+  const normalizedPayload: ProfileBackupPayload = {
+    schemaVersion: rawVersion === '2.0' ? '2.0' : '1.0',
+    app: appName || 'EntenCenter NAS Mediacenter',
+    exportedAt:
+      typeof record.exportedAt === 'string' && record.exportedAt.trim()
+        ? record.exportedAt
+        : new Date().toISOString(),
+    profile: {
+      id: typeof rawProfile.id === 'string' ? rawProfile.id : 'legacy-profile',
+      username: typeof rawProfile.username === 'string' ? rawProfile.username : '',
+      displayName: typeof rawProfile.displayName === 'string' ? rawProfile.displayName : '',
+      role: rawProfile.role === 'admin' ? 'admin' : 'family',
+      createdAt:
+        typeof rawProfile.createdAt === 'string'
+          ? rawProfile.createdAt
+          : new Date().toISOString(),
+      avatarColor: typeof rawProfile.avatarColor === 'string' ? rawProfile.avatarColor : '#FBBF24',
+      hasProfilePicture: Boolean(rawProfile.hasProfilePicture),
+      avatarUrl: typeof rawProfile.avatarUrl === 'string' ? rawProfile.avatarUrl : null,
+    },
+    preferences: prefs as UserPreferences,
+    nasSummary: {
+      watchlistCount:
+        typeof rawNasSummary.watchlistCount === 'number'
+          ? rawNasSummary.watchlistCount
+          : Math.max(restoreWatchlistIds.length, restoreWatchlistTitles.length),
+      watchlistTitles: restoreWatchlistTitles,
+      favoriteSeries: restoreFavSeries,
+      watchedTitlesCount:
+        typeof rawNasSummary.watchedTitlesCount === 'number'
+          ? rawNasSummary.watchedTitlesCount
+          : restoreHistory.length,
+    },
+    restoreData: {
+      watchlistMediaIds: restoreWatchlistIds,
+      watchlistTitles: restoreWatchlistTitles,
+      favoriteSeries: restoreFavSeries,
+      favoriteFilms: restoreFavFilms,
+      favoritePhotoIds: restoreFavPhotos,
+      watchHistory: restoreHistory,
+    },
+  };
+
+  const watchlistCount = Math.max(
+    restoreWatchlistIds.length,
+    restoreWatchlistTitles.length,
+    normalizedPayload.nasSummary.watchlistCount
+  );
+  const favoritesCount =
+    restoreFavSeries.length + restoreFavFilms.length + restoreFavPhotos.length;
+  const historyCount = Math.max(
+    restoreHistory.length,
+    normalizedPayload.nasSummary.watchedTitlesCount
+  );
+
+  return {
+    ok: true,
+    payload: normalizedPayload,
+    summary: {
+      version: rawVersion || '1.0',
+      isLegacyV1,
+      exportedAt: typeof record.exportedAt === 'string' ? record.exportedAt : null,
+      username: normalizedPayload.profile.username || null,
+      hasPreferences: true,
+      watchlistCount,
+      favoritesCount,
+      historyCount,
+    },
+  };
 }
 
 export async function uploadProfileBackupFile(
@@ -222,10 +554,11 @@ export async function uploadProfileBackupFile(
 export function buildProfileBackupPayload(
   user: NasUser,
   preferences: UserPreferences,
-  nasSummary: ProfileBackupPayload['nasSummary']
+  nasSummary: ProfileBackupPayload['nasSummary'],
+  restoreData?: BackupRestoreData
 ): ProfileBackupPayload {
   return {
-    schemaVersion: '1.0',
+    schemaVersion: '2.0',
     app: 'EntenCenter NAS Mediacenter',
     exportedAt: new Date().toISOString(),
     profile: {
@@ -240,6 +573,7 @@ export function buildProfileBackupPayload(
     },
     preferences,
     nasSummary,
+    ...(restoreData ? { restoreData } : {}),
   };
 }
 

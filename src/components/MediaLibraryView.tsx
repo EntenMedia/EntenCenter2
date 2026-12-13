@@ -160,6 +160,8 @@ import {
   fetchSecondaryTmdbMetadataForItem,
   isInternalNasMetadataIncomplete,
 } from '../lib/tmdbSecondaryMetadataFetcher';
+import { AppSkeleton } from './AppSkeleton';
+import { AppErrorBanner } from './AppErrorBanner';
 
 const DE_COLLATOR = new Intl.Collator('de');
 
@@ -360,6 +362,12 @@ interface MediaLibraryViewProps {
     onText: (text: string) => void;
     onSubmit?: () => void;
   }) => void;
+  loadError?: unknown;
+  onRetryLoad?: () => void;
+  retryingLoad?: boolean;
+  autoRetryStatus?: string | null;
+  onReauth?: () => void;
+  reduceMotion?: boolean;
 }
 
 type MediaRowKey = Exclude<
@@ -2110,6 +2118,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   onStartPhotoSlideshow,
   authToken = null,
   onOpenTvQrInput,
+  loadError = null,
+  onRetryLoad,
+  retryingLoad = false,
+  autoRetryStatus = null,
+  onReauth,
+  reduceMotion = false,
 }) => {
   const resolvedDesign3CategoryColors = useMemo(
     () => normalizeDesign3CategoryColors(design3CategoryColors),
@@ -5166,19 +5180,26 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [tvSpotlightItem, movies, series, items]
   );
 
-  if (loading) {
+  if (loading && items.length === 0) {
     return (
-      <div className="space-y-6">
-        <div className="h-72 rounded-2xl bg-[#121722] border border-slate-800/80 animate-pulse" />
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-          {[1, 2, 3, 4].map((idx) => (
-            <div
-              key={idx}
-              className="h-80 rounded-xl bg-[#121722] border border-slate-800/80 animate-pulse"
-            />
-          ))}
-        </div>
-      </div>
+      <AppSkeleton
+        variant="library"
+        isTv={displayInfo.isTv}
+        reduceMotion={reduceMotion}
+      />
+    );
+  }
+
+  if (loadError && items.length === 0) {
+    return (
+      <AppErrorBanner
+        error={loadError}
+        contextLabel="EntenTheke"
+        onRetry={onRetryLoad}
+        retrying={retryingLoad}
+        autoRetryStatus={autoRetryStatus}
+        onReauth={onReauth}
+      />
     );
   }
 
@@ -5655,14 +5676,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         )}
 
         {askDuckLoading && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {[1, 2].map((n) => (
-              <div
-                key={n}
-                className="h-28 rounded-xl bg-[#0B0E14] border border-slate-800/80 animate-pulse"
-              />
-            ))}
-          </div>
+          <AppSkeleton variant="list" count={2} reduceMotion={reduceMotion} />
         )}
 
         {!askDuckLoading && askDuckResult && (
@@ -7390,6 +7404,18 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       data-ententheke-root="true"
       className={isCompactTv ? 'space-y-4' : displayInfo.isTv ? 'space-y-5' : 'space-y-8'}
     >
+      {Boolean(loadError) && items.length > 0 && (
+        <AppErrorBanner
+          compact
+          error={loadError}
+          contextLabel="EntenTheke"
+          onRetry={onRetryLoad}
+          retrying={retryingLoad}
+          autoRetryStatus={autoRetryStatus}
+          onReauth={onReauth}
+        />
+      )}
+
       {userFskLimit < 18 && (
         <div
           role="status"
@@ -11382,10 +11408,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   </div>
 
                   {missingSeasonsLoading && missingSeasons.length === 0 ? (
-                    <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] p-4 flex items-center gap-2.5 text-xs text-slate-400">
-                      <Loader2 className="w-4 h-4 animate-spin text-amber-400 shrink-0" />
-                      <span>Suche bereits erschienene Staffeln &amp; Folgen …</span>
-                    </div>
+                    <AppSkeleton variant="list" count={2} reduceMotion={reduceMotion} />
                   ) : missingSeasons.length === 0 ? (
                     <div className="rounded-xl border border-slate-800/80 bg-[#0B0E14] px-4 py-3 text-xs text-slate-400">
                       Alle bereits erschienenen Staffeln und Folgen dieser Serie sind auf dem NAS vorhanden oder es liegen keine weiteren Release-Daten vor.
@@ -12048,10 +12071,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
             <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-4">
               {trailerLoading ? (
-                <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-300">
-                  <Loader2 className="w-7 h-7 animate-spin text-amber-400" />
-                  <p className="text-xs sm:text-sm">Suche offiziellen Trailer über TMDB…</p>
-                </div>
+                <AppSkeleton variant="hero" reduceMotion={reduceMotion} className="aspect-video min-h-0" />
               ) : trailerError ? (
                 <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 p-6 flex flex-col items-center justify-center text-center gap-3">
                   <Film className="w-8 h-8 text-slate-500" />

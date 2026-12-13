@@ -992,7 +992,54 @@ html[data-is-tv='true'] aside[data-app-sidebar] button.bg-amber-400:focus-visibl
   animation-play-state: paused !important;
 }
 
+/* ============================================================
+   Skeleton-Shimmer (App-Farben) & Animationen reduzieren
+   ============================================================ */
+
+@keyframes mc-skeleton-shimmer-anim {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.mc-skeleton-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    #141925 0%,
+    #1b2334 38%,
+    rgba(251, 191, 36, 0.08) 50%,
+    #1b2334 62%,
+    #141925 100%
+  );
+  background-size: 200% 100%;
+  animation: mc-skeleton-shimmer-anim 1.65s ease-in-out infinite;
+}
+
+html[data-is-tv='true'] .mc-skeleton-shimmer,
+html[data-reduce-motion='true'] .mc-skeleton-shimmer,
+html[data-reduce-motion='true'] .animate-pulse {
+  animation: none !important;
+  background-image: none !important;
+}
+
+html[data-reduce-motion='true'] *,
+html[data-reduce-motion='true'] *::before,
+html[data-reduce-motion='true'] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .mc-skeleton-shimmer,
+  .animate-pulse {
+    animation: none !important;
+    background-image: none !important;
+  }
   .mc-ss-enter-fade,
   .mc-ss-exit-fade,
   .mc-ss-enter-slide-next,

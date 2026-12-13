@@ -44,6 +44,8 @@ import {
   type MediaTrailerOption,
 } from '../lib/internetMediaService';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
+import { AppSkeleton } from './AppSkeleton';
+import { AppErrorBanner } from './AppErrorBanner';
 
 interface FilmStartsViewProps {
   releases: FilmStartRelease[];
@@ -60,6 +62,12 @@ interface FilmStartsViewProps {
   onToggleFavorite: (filmTitle: string, action: 'pin' | 'unpin' | 'mute') => Promise<void>;
   onSimulateReleaseNow: (filmId: string) => Promise<void>;
   onPlayNasMediaId: (mediaId: string) => void;
+  loadError?: unknown;
+  onRetryLoad?: () => void;
+  retryingLoad?: boolean;
+  autoRetryStatus?: string | null;
+  onReauth?: () => void;
+  reduceMotion?: boolean;
 }
 
 const FILM_NOTIFICATION_OPTIONS: Array<{
@@ -132,6 +140,12 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
   onToggleFavorite,
   onSimulateReleaseNow,
   onPlayNasMediaId,
+  loadError = null,
+  onRetryLoad,
+  retryingLoad = false,
+  autoRetryStatus = null,
+  onReauth,
+  reduceMotion = false,
 }) => {
   const displayInfo = useDeviceDisplay();
   const infoCardLayout = useMemo(
@@ -612,7 +626,19 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
         </div>
       )}
 
-      {fetchWarning && (
+      {Boolean(loadError) && (
+        <AppErrorBanner
+          compact={releases.length > 0}
+          error={loadError}
+          contextLabel="Filmstarts"
+          onRetry={onRetryLoad ?? onRefreshFromInternet}
+          retrying={retryingLoad || refreshing}
+          autoRetryStatus={autoRetryStatus}
+          onReauth={onReauth}
+        />
+      )}
+
+      {fetchWarning && !loadError && (
         <div
           role="alert"
           className="px-4 py-3 rounded-xl bg-amber-500/10 border border-amber-400/40 text-xs text-amber-200"
@@ -748,16 +774,8 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
       </div>
 
       {/* Ladezustand oder leere Ansicht */}
-      {loading && releases.length === 0 ? (
-        <div className="p-10 bg-[#121722] border border-slate-800/80 rounded-xl text-center space-y-2">
-          <RefreshCw className="w-6 h-6 text-amber-400 animate-spin mx-auto" />
-          <p className="text-sm font-medium text-white">
-            Filmstarts für Deutschland und Österreich werden aus dem Internet geladen...
-          </p>
-          <p className="text-xs text-slate-400">
-            Anschließend wird jeder Titel automatisch mit deinem NAS-Katalog abgeglichen.
-          </p>
-        </div>
+      {(loading || refreshing) && releases.length === 0 ? (
+        <AppSkeleton variant="list" count={4} reduceMotion={reduceMotion} />
       ) : filtered.length === 0 ? (
         <div className="p-8 bg-[#121722] border border-slate-800/80 rounded-xl text-center space-y-2">
           <Clapperboard className="w-6 h-6 text-slate-400 mx-auto" />
@@ -1131,10 +1149,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     {selectedFilm.synopsis}
                   </p>
                 ) : detailEnrichLoading ? (
-                  <p className="text-xs text-amber-300 flex items-center gap-2 py-1">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                    <span>Suche Handlung &amp; Trailer…</span>
-                  </p>
+                  <AppSkeleton variant="row" reduceMotion={reduceMotion} />
                 ) : (
                   <p className="text-xs text-slate-400 italic">
                     Für diesen Filmstart liegt aktuell noch keine Handlung vor.
@@ -1319,10 +1334,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
 
             <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-4">
               {trailerLoading ? (
-                <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 flex flex-col items-center justify-center gap-3 text-slate-300">
-                  <Loader2 className="w-7 h-7 animate-spin text-amber-400" />
-                  <p className="text-xs sm:text-sm">Suche Filmstart-Trailer…</p>
-                </div>
+                <AppSkeleton variant="hero" reduceMotion={reduceMotion} className="aspect-video min-h-0" />
               ) : trailerError ? (
                 <div className="aspect-video w-full rounded-xl bg-[#0B0E14] border border-slate-800 p-6 flex flex-col items-center justify-center text-center gap-3">
                   <Film className="w-8 h-8 text-slate-500" />

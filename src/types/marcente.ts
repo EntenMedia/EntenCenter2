@@ -1241,6 +1241,7 @@ export interface UserPreferences {
   showHomeFilterSearch?: boolean;
   showHeaderDpadIndicator?: boolean;
   tvBackLongPressMode?: 'off' | 'fast';
+  reduceAnimations?: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
   duckAssistantToneStyle?: DuckAssistantToneStyle;
@@ -1402,6 +1403,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   showHomeFilterSearch: false,
   showHeaderDpadIndicator: false,
   tvBackLongPressMode: 'off',
+  reduceAnimations: false,
   audioPlayerMode: 'internal',
   duckAssistantEnabled: true,
   duckAssistantToneStyle: DEFAULT_DUCK_ASSISTANT_TONE_STYLE,

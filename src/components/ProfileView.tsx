@@ -63,6 +63,7 @@ import {
   Smile,
   Heart,
   MessageSquare,
+  Download,
 } from 'lucide-react';
 import {
   ALL_NAS_PROTOCOLS,
@@ -158,18 +159,27 @@ import {
 } from './EntenPlayerSettingsPanel';
 import { SmartHomeSection } from './SmartHomeSection';
 import {
+  BackupRestoreData,
   buildProfileBackupPayload,
   clearInMemoryDriveToken,
+  downloadProfileBackupFile,
   DriveBackupFileInfo,
   findProfileBackupFile,
+  formatBackupFileSize,
   getProfileBackupFileName,
   GoogleDriveAuthExpiredError,
+  listProfileBackupFiles,
+  LocalPreRestoreSnapshot,
+  parseAndValidateProfileBackup,
+  ParsedBackupSummary,
   ProfileBackupPayload,
+  readLocalPreRestoreSnapshot,
   signInWithGoogleForDrive,
   signOutGoogleForDrive,
   subscribeGoogleAuth,
   uploadProfileBackupFile,
 } from '../lib/googleDriveBackup';
+import { AppErrorBanner } from './AppErrorBanner';
 
 async function resizeImageToAvatarDataUrl(file: File): Promise<string> {
   if (!file.type.startsWith('image/')) {
@@ -238,6 +248,14 @@ interface ProfileViewProps {
   smartHomeState?: SmartHomeRemoteState | null;
   onSmartHomeStateChange?: (next: SmartHomeRemoteState) => void;
   batterySaverStatus?: BatterySaverStatus;
+  onCollectBackupRestoreData?: () => Promise<BackupRestoreData> | BackupRestoreData;
+  onRestoreBackupPayload?: (
+    payload: ProfileBackupPayload | LocalPreRestoreSnapshot,
+    options?: {
+      skipPreSnapshot?: boolean;
+      onProgress?: (stepLabel: string, percent: number) => void;
+    }
+  ) => Promise<{ restoredCategories: string[]; warning?: string | null }>;
 }
 
 const THEME_OPTIONS: Array<{
@@ -549,6 +567,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   smartHomeState = null,
   onSmartHomeStateChange,
   batterySaverStatus,
+  onCollectBackupRestoreData,
+  onRestoreBackupPayload,
 }) => {
   const runtimeBatterySaver = useBatterySaverRuntime();
   const effectiveBatterySaver = batterySaverStatus ?? runtimeBatterySaver;
@@ -590,6 +610,28 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     existingFile: DriveBackupFileInfo;
     payload: ProfileBackupPayload;
   } | null>(null);
+  const [driveBackupFiles, setDriveBackupFiles] = useState<DriveBackupFileInfo[]>([]);
+  const [drivePreparingRestoreId, setDrivePreparingRestoreId] = useState<string | null>(null);
+  const [driveRestoring, setDriveRestoring] = useState(false);
+  const [driveRestoreProgress, setDriveRestoreProgress] = useState<{
+    label: string;
+    percent: number;
+  } | null>(null);
+  const [driveRestoreError, setDriveRestoreError] = useState<unknown>(null);
+  const [driveRestoreNotice, setDriveRestoreNotice] = useState<string | null>(null);
+  const [driveRestoreRetryTarget, setDriveRestoreRetryTarget] = useState<
+    | { kind: 'inspect'; file: DriveBackupFileInfo }
+    | { kind: 'apply_drive'; payload: ProfileBackupPayload; summary: ParsedBackupSummary }
+    | { kind: 'apply_local'; snapshot: LocalPreRestoreSnapshot }
+    | null
+  >(null);
+  const [pendingRestoreConfirm, setPendingRestoreConfirm] = useState<{
+    file: DriveBackupFileInfo;
+    payload: ProfileBackupPayload;
+    summary: ParsedBackupSummary;
+  } | null>(null);
+  const [localPreRestoreSnapshot, setLocalPreRestoreSnapshot] =
+    useState<LocalPreRestoreSnapshot | null>(() => readLocalPreRestoreSnapshot(user.username));
 
   type NasSubSectionKey = 'storage' | 'scan' | 'auth' | 'security';
   const [nasSubOpen, setNasSubOpen] = useState<Record<NasSubSectionKey, boolean>>({
@@ -1694,12 +1736,18 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setDriveChecking(true);
       setDriveError(null);
       try {
-        const found = await findProfileBackupFile(accessToken, user.username);
+        const [found, allFiles] = await Promise.all([
+          findProfileBackupFile(accessToken, user.username),
+          listProfileBackupFiles(accessToken, user.username).catch(() => [] as DriveBackupFileInfo[]),
+        ]);
         setDriveExistingFile(found);
+        const merged = allFiles.length > 0 ? allFiles : found ? [found] : [];
+        setDriveBackupFiles(merged);
       } catch (err) {
         if (err instanceof GoogleDriveAuthExpiredError) {
           setGoogleAccessToken(null);
           setDriveExistingFile(null);
+          setDriveBackupFiles([]);
           setDriveError(err.message);
         } else {
           setDriveError(
@@ -1716,8 +1764,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   );
 
   useEffect(() => {
+    setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshot(user.username));
+  }, [user.username]);
+
+  useEffect(() => {
     if (googleAccessToken) {
       void refreshDriveFileStatus(googleAccessToken);
+    } else {
+      setDriveBackupFiles([]);
     }
   }, [googleAccessToken, refreshDriveFileStatus]);
 
@@ -1955,11 +2009,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setDriveNotice(null);
 
     try {
-      const [nasSummary, existingFile] = await Promise.all([
+      const [nasSummary, restoreData, existingFile] = await Promise.all([
         collectNasSummaryForBackup(),
+        onCollectBackupRestoreData ? Promise.resolve(onCollectBackupRestoreData()) : Promise.resolve(undefined),
         findProfileBackupFile(googleAccessToken, user.username),
       ]);
-      const payload = buildProfileBackupPayload(user, preferences, nasSummary);
+      const payload = buildProfileBackupPayload(user, preferences, nasSummary, restoreData);
 
       if (existingFile) {
         setDriveExistingFile(existingFile);
@@ -1973,6 +2028,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setDriveNotice(
         `Profilinformationen als „${created.name}“ erfolgreich auf Google Drive gespeichert.`
       );
+      void refreshDriveFileStatus(googleAccessToken);
     } catch (err) {
       if (err instanceof GoogleDriveAuthExpiredError) {
         clearInMemoryDriveToken();
@@ -2009,6 +2065,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       setDriveNotice(
         `Bestehende Datei „${updated.name}“ erfolgreich auf Google Drive aktualisiert.`
       );
+      void refreshDriveFileStatus(googleAccessToken);
     } catch (err) {
       setPendingOverwrite(null);
       if (err instanceof GoogleDriveAuthExpiredError) {
@@ -2023,6 +2080,134 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       );
     } finally {
       setDriveSaving(false);
+    }
+  };
+
+  const handleInspectDriveBackupForRestore = async (file: DriveBackupFileInfo) => {
+    if (!googleAccessToken) {
+      setDriveRestoreError(new GoogleDriveAuthExpiredError());
+      return;
+    }
+    setDrivePreparingRestoreId(file.id);
+    setDriveRestoreError(null);
+    setDriveRestoreNotice(null);
+    setDriveRestoreRetryTarget({ kind: 'inspect', file });
+    try {
+      const rawJson = await downloadProfileBackupFile(googleAccessToken, file.id);
+      const parsed = parseAndValidateProfileBackup(rawJson);
+      if (!parsed.ok) {
+        setDriveRestoreError(new Error(parsed.error));
+        return;
+      }
+      setDriveRestoreRetryTarget(null);
+      setPendingRestoreConfirm({
+        file,
+        payload: parsed.payload,
+        summary: parsed.summary,
+      });
+    } catch (err) {
+      if (err instanceof GoogleDriveAuthExpiredError) {
+        clearInMemoryDriveToken();
+        setGoogleAccessToken(null);
+        setDriveExistingFile(null);
+        setDriveBackupFiles([]);
+      }
+      setDriveRestoreError(err);
+    } finally {
+      setDrivePreparingRestoreId(null);
+    }
+  };
+
+  const handleConfirmRestoreDriveBackup = async () => {
+    if (!pendingRestoreConfirm || !onRestoreBackupPayload) return;
+    const { payload, summary, file } = pendingRestoreConfirm;
+    setDriveRestoring(true);
+    setDriveRestoreError(null);
+    setDriveRestoreNotice(null);
+    setDriveRestoreRetryTarget({ kind: 'apply_drive', payload, summary });
+    setDriveRestoreProgress({
+      label: 'Aktuellen Stand lokal zwischensichern…',
+      percent: 15,
+    });
+    try {
+      const result = await onRestoreBackupPayload(payload, {
+        skipPreSnapshot: false,
+        onProgress: (stepLabel, percent) => {
+          setDriveRestoreProgress({ label: stepLabel, percent });
+        },
+      });
+      setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshot(user.username));
+      setPendingRestoreConfirm(null);
+      setDriveRestoreRetryTarget(null);
+      setDriveRestoreProgress(null);
+      const catText =
+        result.restoredCategories.length > 0
+          ? result.restoredCategories.join(', ')
+          : 'Einstellungen';
+      setDriveRestoreNotice(
+        `Backup „${file.name}“ erfolgreich wiederhergestellt (${catText}).${
+          result.warning ? ` Hinweis: ${result.warning}` : ''
+        }`
+      );
+    } catch (err) {
+      setDriveRestoreProgress(null);
+      setDriveRestoreError(err);
+    } finally {
+      setDriveRestoring(false);
+    }
+  };
+
+  const handleRestoreLocalPreSnapshot = async () => {
+    const snap = readLocalPreRestoreSnapshot(user.username);
+    if (!snap || !onRestoreBackupPayload) return;
+    setDriveRestoring(true);
+    setDriveRestoreError(null);
+    setDriveRestoreNotice(null);
+    setDriveRestoreRetryTarget({ kind: 'apply_local', snapshot: snap });
+    setDriveRestoreProgress({
+      label: 'Vorherigen lokalen Sicherungsstand einspielen…',
+      percent: 25,
+    });
+    try {
+      const result = await onRestoreBackupPayload(snap, {
+        skipPreSnapshot: true,
+        onProgress: (stepLabel, percent) => {
+          setDriveRestoreProgress({ label: stepLabel, percent });
+        },
+      });
+      setDriveRestoreRetryTarget(null);
+      setDriveRestoreProgress(null);
+      setDriveRestoreNotice(
+        `Vorheriger lokaler Stand vom ${new Date(snap.savedAt).toLocaleString('de-DE')} erfolgreich wiederhergestellt (${result.restoredCategories.join(', ')}).`
+      );
+    } catch (err) {
+      setDriveRestoreProgress(null);
+      setDriveRestoreError(err);
+    } finally {
+      setDriveRestoring(false);
+    }
+  };
+
+  const handleRetryDriveRestore = async () => {
+    if (!driveRestoreRetryTarget) return;
+    if (driveRestoreRetryTarget.kind === 'inspect') {
+      await handleInspectDriveBackupForRestore(driveRestoreRetryTarget.file);
+    } else if (driveRestoreRetryTarget.kind === 'apply_drive') {
+      if (onRestoreBackupPayload) {
+        setPendingRestoreConfirm({
+          file:
+            driveBackupFiles.find((f) => f.name.includes(driveRestoreRetryTarget.payload.profile.username)) ??
+            driveBackupFiles[0] ?? {
+              id: 'retry',
+              name: getProfileBackupFileName(driveRestoreRetryTarget.payload.profile.username || user.username),
+            },
+          payload: driveRestoreRetryTarget.payload,
+          summary: driveRestoreRetryTarget.summary,
+        });
+        await handleConfirmRestoreDriveBackup();
+      }
+    } else if (driveRestoreRetryTarget.kind === 'apply_local') {
+      await handleRestoreLocalPreSnapshot();
     }
   };
 
@@ -5439,6 +5624,39 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 )}
               </div>
             </div>
+
+            {/* Animationen reduzieren */}
+            <div className="rounded-xl bg-[#0B0E14]/60 border border-slate-800/80 p-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="space-y-1 min-w-0 flex-1">
+                <h4 className="font-display text-xs sm:text-sm font-semibold text-white">
+                  Animationen reduzieren
+                </h4>
+                <p className="text-[11px] text-slate-400">
+                  Schaltet Shimmer-Effekte bei Lade-Platzhaltern (Skeleton-Loadern) und weiche Übergänge ab.
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={Boolean(preferences.reduceAnimations)}
+                onClick={() => {
+                  const next = !Boolean(preferences.reduceAnimations);
+                  void persistPreferences(
+                    { ...preferences, reduceAnimations: next },
+                    next
+                      ? 'Animationen reduzieren aktiviert (Shimmer deaktiviert).'
+                      : 'Standard-Animationen wieder aktiviert.'
+                  );
+                }}
+                className={`px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  preferences.reduceAnimations
+                    ? 'bg-amber-400 border-amber-300 text-slate-950'
+                    : 'bg-[#121722] border-slate-700 text-slate-200 hover:border-amber-400/60'
+                }`}
+              >
+                {preferences.reduceAnimations ? 'Aktiv' : 'Ausgeschaltet'}
+              </button>
+            </div>
           </div>
         )}
       </section>
@@ -6528,38 +6746,185 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </div>
                 </div>
 
-                <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-wrap items-center justify-between gap-4">
-                  <div className="space-y-1 min-w-0">
-                    <p className="text-xs font-semibold text-white">
-                      {driveChecking
-                        ? 'Suche vorhandene Profil-Sicherung auf Google Drive...'
-                        : driveExistingFile
-                          ? `Vorhandene Sicherung: ${driveExistingFile.name}`
-                          : 'Noch keine Profil-Sicherung auf Google Drive vorhanden'}
-                    </p>
-                    <p className="text-[11px] text-slate-400 tabular-nums">
-                      {driveExistingFile?.modifiedTime
-                        ? `Zuletzt gesichert am ${new Date(
-                            driveExistingFile.modifiedTime
-                          ).toLocaleString('de-DE')}`
-                        : `Ziel-Dateiname: ${getProfileBackupFileName(user.username)}`}
-                    </p>
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  {/* Bereich 1: Backup erstellen */}
+                  <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-col justify-between gap-4">
+                    <div className="space-y-1.5 min-w-0">
+                      <p className="text-xs font-semibold text-amber-300 uppercase tracking-wider">
+                        Backup erstellen
+                      </p>
+                      <p className="text-xs font-semibold text-white">
+                        {driveChecking
+                          ? 'Suche vorhandene Profil-Sicherung auf Google Drive...'
+                          : driveExistingFile
+                            ? `Vorhandene Sicherung: ${driveExistingFile.name}`
+                            : 'Noch keine Profil-Sicherung auf Google Drive vorhanden'}
+                      </p>
+                      <p className="text-[11px] text-slate-400 tabular-nums">
+                        {driveExistingFile?.modifiedTime
+                          ? `Zuletzt gesichert am ${new Date(
+                              driveExistingFile.modifiedTime
+                            ).toLocaleString('de-DE')}${
+                              driveExistingFile.size
+                                ? ` · ${formatBackupFileSize(driveExistingFile.size)}`
+                                : ''
+                            }`
+                          : `Ziel-Dateiname: ${getProfileBackupFileName(user.username)}`}
+                      </p>
+                      <p className="text-[11px] text-slate-400 leading-relaxed">
+                        Sichert Einstellungen, Merkliste, Favoriten und deinen Sehverlauf als JSON auf Google Drive.
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleManualDriveBackup()}
+                      disabled={driveSaving || driveChecking || driveRestoring}
+                      className="px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                    >
+                      <CloudUpload className="w-4 h-4 shrink-0" />
+                      <span>
+                        {driveSaving
+                          ? 'Speichere auf Google Drive...'
+                          : 'Backup jetzt auf Google Drive erstellen'}
+                      </span>
+                    </button>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => void handleManualDriveBackup()}
-                    disabled={driveSaving || driveChecking}
-                    className="px-4 py-2.5 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <CloudUpload className="w-4 h-4" />
-                    <span>
-                      {driveSaving
-                        ? 'Speichere auf Google Drive...'
-                        : 'Profilinformationen auf Google Drive speichern'}
-                    </span>
-                  </button>
+                  {/* Bereich 2: Backup wiederherstellen */}
+                  <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800/80 flex flex-col justify-between gap-4">
+                    <div className="space-y-2.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-xs font-semibold text-amber-300 uppercase tracking-wider">
+                          Backup wiederherstellen
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => void refreshDriveFileStatus(googleAccessToken)}
+                          disabled={driveChecking || driveRestoring}
+                          className="text-[11px] text-slate-400 hover:text-amber-300 flex items-center gap-1 transition-colors"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${driveChecking ? 'animate-spin text-amber-400' : ''}`} />
+                          <span>Liste aktualisieren</span>
+                        </button>
+                      </div>
+
+                      {driveChecking && driveBackupFiles.length === 0 ? (
+                        <p className="text-xs text-slate-400">Lade Sicherungen aus Google Drive…</p>
+                      ) : driveBackupFiles.length === 0 ? (
+                        <p className="text-xs text-slate-400">
+                          Keine gespeicherten Profil-Backups auf Google Drive gefunden.
+                        </p>
+                      ) : (
+                        <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                          {driveBackupFiles.map((file) => {
+                            const isInspecting = drivePreparingRestoreId === file.id;
+                            return (
+                              <div
+                                key={file.id}
+                                className="p-3 rounded-lg bg-[#121722] border border-slate-800/90 flex flex-wrap items-center justify-between gap-2.5"
+                              >
+                                <div className="min-w-0 flex-1 space-y-0.5">
+                                  <p className="text-xs font-medium text-white truncate">
+                                    {file.name}
+                                  </p>
+                                  <p className="text-[11px] text-slate-400 tabular-nums truncate">
+                                    {file.modifiedTime
+                                      ? new Date(file.modifiedTime).toLocaleString('de-DE')
+                                      : 'Datum unbekannt'}
+                                    {' · '}
+                                    {formatBackupFileSize(file.size)}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={isInspecting || driveRestoring || !onRestoreBackupPayload}
+                                  onClick={() => void handleInspectDriveBackupForRestore(file)}
+                                  className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-amber-400 hover:text-slate-950 disabled:opacity-60 border border-amber-400/50 text-xs font-semibold text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                                >
+                                  {isInspecting ? (
+                                    <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{isInspecting ? 'Prüfe…' : 'Wiederherstellen'}</span>
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+
+                    {localPreRestoreSnapshot && (
+                      <div className="pt-2.5 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[11px] text-slate-400 tabular-nums">
+                          Automatische Zwischensicherung vom{' '}
+                          {new Date(localPreRestoreSnapshot.savedAt).toLocaleString('de-DE')}
+                        </p>
+                        <button
+                          type="button"
+                          disabled={driveRestoring || !onRestoreBackupPayload}
+                          onClick={() => void handleRestoreLocalPreSnapshot()}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 border border-slate-700 text-[11px] font-medium text-slate-200 hover:text-amber-300 flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <RotateCcw className="w-3 h-3 text-amber-400" />
+                          <span>Vorherigen Stand zurückholen</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                {driveRestoreProgress && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="p-4 rounded-xl bg-[#0B0E14] border border-amber-400/40 space-y-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="font-medium text-amber-200 flex items-center gap-2">
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                        <span>{driveRestoreProgress.label}</span>
+                      </span>
+                      <span className="font-mono text-amber-300 tabular-nums">
+                        {Math.min(100, Math.max(0, Math.round(driveRestoreProgress.percent)))}%
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-amber-400 transition-all duration-300"
+                        style={{ width: `${Math.min(100, Math.max(4, driveRestoreProgress.percent))}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {Boolean(driveRestoreError) && (
+                  <AppErrorBanner
+                    compact
+                    error={driveRestoreError}
+                    contextLabel="Backup-Wiederherstellung"
+                    onRetry={
+                      driveRestoreRetryTarget
+                        ? () => void handleRetryDriveRestore()
+                        : undefined
+                    }
+                    retrying={driveRestoring || drivePreparingRestoreId !== null}
+                    onReauth={() => void handleGoogleConnect()}
+                    reauthLabel="Mit Google neu anmelden"
+                  />
+                )}
+
+                {driveRestoreNotice && (
+                  <div
+                    role="status"
+                    className="p-3.5 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2.5"
+                  >
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>{driveRestoreNotice}</span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -8118,6 +8483,91 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
               >
                 {driveSaving ? 'Überschreibe...' : 'Jetzt überschreiben'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Sicherheitsabfrage vor Wiederherstellung eines Google-Drive-Backups */}
+      {pendingRestoreConfirm && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center px-2 sm:px-4 pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="drive-restore-confirm-title"
+        >
+          <div className="w-full max-w-[min(32rem,calc(100vw-1rem))] max-h-[calc(100dvh-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] overflow-y-auto overscroll-contain bg-[#121722] border border-slate-700 rounded-2xl p-5 sm:p-6 space-y-4 shadow-2xl">
+            <div className="flex items-start gap-3">
+              <span className="w-9 h-9 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                <Download className="w-4 h-4" />
+              </span>
+              <div className="min-w-0">
+                <h3
+                  id="drive-restore-confirm-title"
+                  className="font-display text-base font-semibold text-white"
+                >
+                  Backup wiederherstellen und aktuelle Daten ersetzen?
+                </h3>
+                <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                  Datei <span className="font-mono text-slate-200">{pendingRestoreConfirm.file.name}</span>
+                  {pendingRestoreConfirm.summary.exportedAt
+                    ? ` · Stand: ${new Date(pendingRestoreConfirm.summary.exportedAt).toLocaleString('de-DE')}`
+                    : ''}
+                  {` · Format v${pendingRestoreConfirm.summary.version}`}
+                  {pendingRestoreConfirm.summary.isLegacyV1
+                    ? ' (älteres Sicherungsformat kompatibel geladen)'
+                    : ''}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-2 text-xs">
+              <p className="font-semibold text-slate-200">
+                Folgende Bereiche werden durch das Backup ersetzt:
+              </p>
+              <ul className="space-y-1 text-slate-300">
+                <li>
+                  • <strong className="text-white">Einstellungen:</strong> Design, Startbildschirm, Player &amp; Barrierefreiheit
+                </li>
+                <li>
+                  • <strong className="text-white">Merkliste:</strong>{' '}
+                  {pendingRestoreConfirm.summary.watchlistCount}{' '}
+                  {pendingRestoreConfirm.summary.watchlistCount === 1 ? 'Eintrag' : 'Einträge'}
+                </li>
+                <li>
+                  • <strong className="text-white">Favoriten:</strong>{' '}
+                  {pendingRestoreConfirm.summary.favoritesCount}{' '}
+                  {pendingRestoreConfirm.summary.favoritesCount === 1 ? 'Eintrag' : 'Einträge'}
+                </li>
+                <li>
+                  • <strong className="text-white">Verlauf:</strong>{' '}
+                  {pendingRestoreConfirm.summary.historyCount}{' '}
+                  {pendingRestoreConfirm.summary.historyCount === 1 ? 'gesehener Titel' : 'gesehene Titel'}
+                </li>
+              </ul>
+            </div>
+
+            <div className="p-3 rounded-lg bg-emerald-950/30 border border-emerald-500/30 text-[11px] text-emerald-200 leading-relaxed">
+              Dein aktueller Stand wird vor dem Überschreiben automatisch lokal auf diesem Gerät zwischengesichert, damit du bei Bedarf jederzeit zurückkehren kannst.
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setPendingRestoreConfirm(null)}
+                disabled={driveRestoring}
+                className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs font-medium text-slate-300 hover:text-white transition-colors whitespace-nowrap shrink-0"
+              >
+                Abbrechen
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmRestoreDriveBackup()}
+                disabled={driveRestoring}
+                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap shrink-0"
+              >
+                {driveRestoring ? 'Stelle wieder her…' : 'Jetzt wiederherstellen'}
               </button>
             </div>
           </div>

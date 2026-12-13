@@ -31,6 +31,8 @@ import {
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
+import { AppSkeleton } from './AppSkeleton';
+import { AppErrorBanner } from './AppErrorBanner';
 
 interface DownloadsViewProps {
   downloads: OfflineDownloadEntry[];
@@ -48,6 +50,13 @@ interface DownloadsViewProps {
   onDeleteSeries: (mediaId: string) => void;
   onClearAll: () => void;
   onGoToLibrary: () => void;
+  loading?: boolean;
+  rescanning?: boolean;
+  error?: unknown;
+  onRetryError?: () => void;
+  retryingError?: boolean;
+  onReauth?: () => void;
+  reduceMotion?: boolean;
 }
 
 type DownloadCategoryFilter = 'all' | MediaKind;
@@ -127,6 +136,13 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
   onDeleteSeries,
   onClearAll,
   onGoToLibrary,
+  loading = false,
+  rescanning = false,
+  error = null,
+  onRetryError,
+  retryingError = false,
+  onReauth,
+  reduceMotion = false,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<DownloadCategoryFilter>('all');
   const [watchedFilter, setWatchedFilter] = useState<WatchedFilter>('all');
@@ -553,8 +569,22 @@ export const DownloadsView: React.FC<DownloadsViewProps> = ({
             </div>
           </div>
 
-          {/* Leerer Zustand */}
-          {downloads.length === 0 ? (
+          {/* Fehlerhinweis (bereits vorhandene Downloads bleiben sichtbar) */}
+          {Boolean(error) && (
+            <AppErrorBanner
+              compact={downloads.length > 0}
+              error={error}
+              contextLabel="Offline-Downloads"
+              onRetry={onRetryError ?? onRescanStorage}
+              retrying={retryingError || rescanning}
+              onReauth={onReauth}
+            />
+          )}
+
+          {/* Ladezustand oder leerer Zustand */}
+          {loading || (rescanning && downloads.length === 0) ? (
+            <AppSkeleton variant="list" count={4} reduceMotion={reduceMotion} />
+          ) : downloads.length === 0 ? (
             <div className="rounded-2xl bg-[#121722] border border-slate-800/80 p-10 text-center space-y-3">
               <div className="w-12 h-12 rounded-2xl bg-slate-800/80 border border-slate-700 text-amber-400 flex items-center justify-center mx-auto">
                 <HardDrive className="w-6 h-6" />
