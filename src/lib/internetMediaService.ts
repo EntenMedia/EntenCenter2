@@ -63,6 +63,7 @@ const BRIDGE_FILM_PREFS_KEY = 'entencenter_bridge_film_prefs_v1';
 const BRIDGE_SERIES_CACHE_KEY = 'entencenter_bridge_series_calendar_v1';
 const BRIDGE_SERIES_MANUAL_KEY = 'entencenter_bridge_manual_series_v1';
 const BRIDGE_SERIES_PREFS_KEY = 'entencenter_bridge_series_prefs_v1';
+const BRIDGE_FAVORITES_UPDATED_AT_KEY = 'entencenter_bridge_favorites_updated_at_v1';
 const BRIDGE_NOTIFICATIONS_KEY = 'entencenter_bridge_notifications_v1';
 const BRIDGE_ADMIN_BROADCASTS_KEY = 'entencenter_bridge_admin_broadcasts_v1';
 const BRIDGE_DISMISSED_BROADCASTS_KEY = 'entencenter_bridge_dismissed_broadcasts_v1';
@@ -71,6 +72,38 @@ const BRIDGE_ADMIN_ERROR_REPORTS_KEY = 'entencenter_bridge_admin_error_reports_v
 interface FavoritePrefsStore {
   pinned: string[];
   muted: string[];
+}
+
+export interface BridgeSyncedFavoritesSnapshot {
+  seriesPinned: string[];
+  seriesMuted: string[];
+  filmPinned: string[];
+  filmMuted: string[];
+  manualSeries: CalendarRelease[];
+  updatedAt: string;
+}
+
+export function readBridgeFavoritesUpdatedAt(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(BRIDGE_FAVORITES_UPDATED_AT_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBridgeFavoritesUpdatedAt(updatedAt: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (updatedAt && updatedAt.trim()) {
+      window.localStorage.setItem(BRIDGE_FAVORITES_UPDATED_AT_KEY, updatedAt.trim());
+    } else {
+      window.localStorage.removeItem(BRIDGE_FAVORITES_UPDATED_AT_KEY);
+    }
+  } catch {
+    // ignore
+  }
 }
 
 function readFavoritePrefs(key: string): FavoritePrefsStore {
@@ -2276,6 +2309,7 @@ export function toggleFilmFavoriteBridge(
     pinned: Array.from(pinned),
     muted: Array.from(muted),
   });
+  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
 
   const cached = readCachedFilmstartsBridge(libraryItems, notificationMode);
   if (cached) {
@@ -3027,6 +3061,7 @@ export function addManualSeriesBridge(
 
   const manualList = readManualSeriesBridge();
   saveManualSeriesBridge([entry, ...manualList]);
+  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
   return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
@@ -3036,6 +3071,7 @@ export function deleteManualSeriesBridge(
   modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
   saveManualSeriesBridge(readManualSeriesBridge().filter((r) => r.id !== releaseId));
+  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
   return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
@@ -3063,7 +3099,103 @@ export function toggleSeriesFavoriteBridge(
     pinned: Array.from(pinned),
     muted: Array.from(muted),
   });
+  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
   return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
+}
+
+export function readBridgeFavoritesSnapshot(): BridgeSyncedFavoritesSnapshot {
+  const seriesPrefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
+  const filmPrefs = readFavoritePrefs(BRIDGE_FILM_PREFS_KEY);
+  const manualSeries = readManualSeriesBridge();
+  return {
+    seriesPinned: seriesPrefs.pinned,
+    seriesMuted: seriesPrefs.muted,
+    filmPinned: filmPrefs.pinned,
+    filmMuted: filmPrefs.muted,
+    manualSeries,
+    updatedAt: readBridgeFavoritesUpdatedAt() ?? new Date().toISOString(),
+  };
+}
+
+export function mergeBridgeFavoritesSnapshot(
+  remote: Partial<BridgeSyncedFavoritesSnapshot> | null | undefined,
+  libraryItems: NasMediaItem[],
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode,
+  filmNotificationMode: FilmNotificationMode
+): {
+  applied: boolean;
+  calendar: { releases: CalendarRelease[]; alerts: NasNotification[] };
+  filmStarts: FilmStartsResponse | null;
+} {
+  if (!remote || typeof remote !== 'object') {
+    return {
+      applied: false,
+      calendar: readCachedSeriesCalendarBridge(libraryItems, modeOrSettings),
+      filmStarts: readCachedFilmstartsBridge(libraryItems, filmNotificationMode),
+    };
+  }
+  const remoteTsStr =
+    typeof remote.updatedAt === 'string' && remote.updatedAt.trim()
+      ? remote.updatedAt.trim()
+      : null;
+  const remoteTsMs = remoteTsStr ? Date.parse(remoteTsStr) : NaN;
+  const localTsStr = readBridgeFavoritesUpdatedAt();
+  const localTsMs = localTsStr ? Date.parse(localTsStr) : NaN;
+
+  const hasRemoteContent =
+    (Array.isArray(remote.seriesPinned) && remote.seriesPinned.length > 0) ||
+    (Array.isArray(remote.seriesMuted) && remote.seriesMuted.length > 0) ||
+    (Array.isArray(remote.filmPinned) && remote.filmPinned.length > 0) ||
+    (Array.isArray(remote.filmMuted) && remote.filmMuted.length > 0) ||
+    (Array.isArray(remote.manualSeries) && remote.manualSeries.length > 0);
+
+  const shouldApply =
+    (Number.isFinite(remoteTsMs) && (!Number.isFinite(localTsMs) || remoteTsMs > localTsMs)) ||
+    (!Number.isFinite(localTsMs) && hasRemoteContent);
+
+  if (!shouldApply) {
+    return {
+      applied: false,
+      calendar: readCachedSeriesCalendarBridge(libraryItems, modeOrSettings),
+      filmStarts: readCachedFilmstartsBridge(libraryItems, filmNotificationMode),
+    };
+  }
+
+  const normalizeKeyList = (arr: unknown): string[] =>
+    Array.isArray(arr)
+      ? Array.from(
+          new Set(
+            arr
+              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+              .map((v) => v.trim())
+          )
+        )
+      : [];
+
+  saveFavoritePrefs(BRIDGE_SERIES_PREFS_KEY, {
+    pinned: normalizeKeyList(remote.seriesPinned),
+    muted: normalizeKeyList(remote.seriesMuted),
+  });
+  saveFavoritePrefs(BRIDGE_FILM_PREFS_KEY, {
+    pinned: normalizeKeyList(remote.filmPinned),
+    muted: normalizeKeyList(remote.filmMuted),
+  });
+  if (Array.isArray(remote.manualSeries)) {
+    const validManual = remote.manualSeries.filter(
+      (entry): entry is CalendarRelease =>
+        Boolean(entry && typeof entry === 'object' && typeof entry.id === 'string' && typeof entry.seriesTitle === 'string')
+    );
+    saveManualSeriesBridge(validManual);
+  }
+  saveBridgeFavoritesUpdatedAt(remoteTsStr ?? new Date().toISOString());
+
+  const calendar = readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
+  const filmStarts = readCachedFilmstartsBridge(libraryItems, filmNotificationMode);
+  return {
+    applied: true,
+    calendar,
+    filmStarts,
+  };
 }
 
 export function simulateSeriesReleaseBridge(

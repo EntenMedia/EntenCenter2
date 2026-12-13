@@ -50,6 +50,7 @@ import {
   matchesSeriesCalendarCategoryDisplay,
   useCalendarDisplaySettings,
   useSeriesCalendarCategoryFilter,
+  type CalendarCategoryDisplaySettings,
 } from '../lib/calendarDisplaySettings';
 import { AppSkeleton } from './AppSkeleton';
 import { AppErrorBanner } from './AppErrorBanner';
@@ -81,6 +82,7 @@ interface SeriesCalendarViewProps {
   seriesStartsScope: CalendarNotificationScope;
   newEpisodesScope: CalendarNotificationScope;
   onUpdateNotificationScopes: (settings: CalendarNotificationSettings) => Promise<void>;
+  onUpdateDisplaySettings?: (settings: CalendarCategoryDisplaySettings) => void | Promise<unknown>;
   onRefreshFromInternet?: () => Promise<void>;
   onToggleFavorite: (seriesTitle: string, action: 'pin' | 'mute' | 'auto') => Promise<void>;
   onSimulateReleaseNow: (releaseId: string) => Promise<void>;
@@ -128,6 +130,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
   seriesStartsScope,
   newEpisodesScope,
   onUpdateNotificationScopes,
+  onUpdateDisplaySettings,
   onRefreshFromInternet,
   onToggleFavorite,
   onSimulateReleaseNow,
@@ -788,7 +791,13 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                             type="button"
                             role="radio"
                             aria-checked={active}
-                            onClick={() => updateCategoryDisplayScope(category.key, option.value)}
+                            onClick={() => {
+                              const nextDisplaySettings = updateCategoryDisplayScope(
+                                category.key,
+                                option.value
+                              );
+                              void onUpdateDisplaySettings?.(nextDisplaySettings);
+                            }}
                             className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
                               active
                                 ? 'bg-amber-400 text-slate-950 font-semibold'

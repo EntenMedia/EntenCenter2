@@ -8746,7 +8746,11 @@ export interface BridgeWatchWalEvent {
 
 export interface BridgeSyncRelayClientEvent {
   id: string;
-  type: 'bridge:watch_updated' | 'bridge:catalog_updated' | 'bridge:preferences_updated';
+  type:
+    | 'bridge:watch_updated'
+    | 'bridge:catalog_updated'
+    | 'bridge:preferences_updated'
+    | 'bridge:favorites_updated';
   roomKey: string;
   senderDeviceId: string;
   mediaId?: string;

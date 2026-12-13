@@ -655,6 +655,8 @@ interface UserPreferencesRecord {
   showHomeCategoryTabs: boolean;
   showHomeFilterSearch: boolean;
   showHeaderDpadIndicator: boolean;
+  tvBackLongPressMode?: 'off' | 'fast';
+  reduceAnimations?: boolean;
   audioPlayerMode: AudioPlayerMode;
   duckAssistantEnabled: boolean;
   duckAssistantToneStyle?: DuckAssistantToneStyle;
@@ -662,6 +664,8 @@ interface UserPreferencesRecord {
   playerControlsTimeoutSec: number;
   playerSeekBackwardSec: number;
   playerSeekForwardSec: number;
+  playerSuspendHomeDuringPlayback?: boolean;
+  playerTvPerformanceMode?: boolean;
   playerTvUpscalingEnabled?: boolean;
   playerTvUpscalingFilter?: 'sharpen' | 'smooth' | 'fallback';
   playerMobileEnhanceEnabled?: boolean;
@@ -686,6 +690,11 @@ interface UserPreferencesRecord {
   calendarSeriesStartsScope: CalendarNotificationScope;
   calendarNewEpisodesScope: CalendarNotificationScope;
   calendarNotificationMode: CalendarNotificationMode;
+  calendarDisplaySettings?: {
+    newSeries: 'all' | 'favorites';
+    newSeasons: 'all' | 'favorites';
+    newEpisodes: 'all' | 'favorites';
+  };
   filmNotificationMode: FilmNotificationMode;
   batterySaver?: BatterySaverConfigRecord;
   photoSlideshow?: {
@@ -1075,6 +1084,39 @@ function normalizeHiddenHomeSections(
   return hiddenHomeSections;
 }
 
+function resolveCaseInsensitiveUserKey<T>(
+  map: Record<string, T> | undefined,
+  username: string
+): string | null {
+  if (!map || !username) return null;
+  if (Object.prototype.hasOwnProperty.call(map, username)) return username;
+  const target = username.trim().toLowerCase();
+  for (const key of Object.keys(map)) {
+    if (key.trim().toLowerCase() === target) {
+      return key;
+    }
+  }
+  return null;
+}
+
+function sanitizeCalendarDisplaySettings(
+  raw?: Partial<{
+    newSeries: 'all' | 'favorites';
+    newSeasons: 'all' | 'favorites';
+    newEpisodes: 'all' | 'favorites';
+  }> | null
+): {
+  newSeries: 'all' | 'favorites';
+  newSeasons: 'all' | 'favorites';
+  newEpisodes: 'all' | 'favorites';
+} {
+  return {
+    newSeries: raw?.newSeries === 'favorites' ? 'favorites' : 'all',
+    newSeasons: raw?.newSeasons === 'favorites' ? 'favorites' : 'all',
+    newEpisodes: raw?.newEpisodes === 'favorites' ? 'favorites' : 'all',
+  };
+}
+
 function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): UserPreferencesRecord {
   const theme: ThemePresetId =
     input?.theme && VALID_THEMES.has(input.theme) ? input.theme : 'cinema-amber';
@@ -1098,6 +1140,11 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
   const showHomeCategoryTabs = input?.showHomeCategoryTabs === true;
   const showHomeFilterSearch = input?.showHomeFilterSearch === true;
   const showHeaderDpadIndicator = input?.showHeaderDpadIndicator === true;
+  const tvBackLongPressMode: 'off' | 'fast' =
+    input?.tvBackLongPressMode === 'fast' ? 'fast' : 'off';
+  const reduceAnimations = input?.reduceAnimations === true;
+  const playerSuspendHomeDuringPlayback = input?.playerSuspendHomeDuringPlayback !== false;
+  const playerTvPerformanceMode = input?.playerTvPerformanceMode !== false;
 
   const rawTimeout = Number(input?.playerControlsTimeoutSec);
   const playerControlsTimeoutSec =
@@ -1233,6 +1280,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     showHomeCategoryTabs,
     showHomeFilterSearch,
     showHeaderDpadIndicator,
+    tvBackLongPressMode,
+    reduceAnimations,
     audioPlayerMode,
     duckAssistantEnabled,
     duckAssistantToneStyle,
@@ -1240,6 +1289,8 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     playerControlsTimeoutSec,
     playerSeekBackwardSec,
     playerSeekForwardSec,
+    playerSuspendHomeDuringPlayback,
+    playerTvPerformanceMode,
     playerTvUpscalingEnabled,
     playerTvUpscalingFilter,
     playerMobileEnhanceEnabled,
@@ -1264,6 +1315,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     calendarSeriesStartsScope,
     calendarNewEpisodesScope,
     calendarNotificationMode,
+    calendarDisplaySettings: sanitizeCalendarDisplaySettings(input?.calendarDisplaySettings),
     filmNotificationMode,
     batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
     photoSlideshow: sanitizePhotoSlideshowOptions(input?.photoSlideshow),
@@ -3947,11 +3999,12 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
   const dismissedSet = new Set(notificationsStore.dismissedIds?.[username] ?? []);
 
   let favsChanged = false;
-  if (!favs.users[username]) {
-    favs.users[username] = { auto: [], manual: [], muted: [] };
+  const favUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
+  if (!favs.users[favUserKey]) {
+    favs.users[favUserKey] = { auto: [], manual: [], muted: [] };
     favsChanged = true;
   }
-  const userFavs = favs.users[username];
+  const userFavs = favs.users[favUserKey];
 
   // Auto-sync series watched on NAS (>= 1 watch entry) into auto favorites unless muted
   const calendarUserKey = username.trim().toLowerCase();
@@ -6233,7 +6286,8 @@ app.post('/api/nas/profile-folder/ensure', requireNasAuth, (req: AuthedRequest, 
 app.get('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
   const store = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
-  const prefs = sanitizePreferences(store.users[username]);
+  const userKey = resolveCaseInsensitiveUserKey(store.users, username) ?? username;
+  const prefs = sanitizePreferences(store.users[userKey]);
   res.json(prefs);
 });
 
@@ -6241,7 +6295,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   const username = req.nasUsername!;
   const body = req.body as Partial<UserPreferencesRecord>;
   const store = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
-  const existing = store.users[username];
+  const prefUserKey = resolveCaseInsensitiveUserKey(store.users, username) ?? username;
+  const existing = store.users[prefUserKey];
   const nowIso = new Date().toISOString();
   const merged = sanitizePreferences({
     theme: body.theme ?? existing?.theme,
@@ -6282,6 +6337,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.showHeaderDpadIndicator !== undefined
         ? body.showHeaderDpadIndicator
         : existing?.showHeaderDpadIndicator,
+    tvBackLongPressMode:
+      body.tvBackLongPressMode !== undefined
+        ? body.tvBackLongPressMode
+        : existing?.tvBackLongPressMode,
+    reduceAnimations:
+      body.reduceAnimations !== undefined
+        ? body.reduceAnimations
+        : existing?.reduceAnimations,
     audioPlayerMode: body.audioPlayerMode ?? existing?.audioPlayerMode,
     duckAssistantEnabled:
       body.duckAssistantEnabled !== undefined
@@ -6307,6 +6370,14 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.playerSeekForwardSec !== undefined
         ? body.playerSeekForwardSec
         : existing?.playerSeekForwardSec,
+    playerSuspendHomeDuringPlayback:
+      body.playerSuspendHomeDuringPlayback !== undefined
+        ? body.playerSuspendHomeDuringPlayback
+        : existing?.playerSuspendHomeDuringPlayback,
+    playerTvPerformanceMode:
+      body.playerTvPerformanceMode !== undefined
+        ? body.playerTvPerformanceMode
+        : existing?.playerTvPerformanceMode,
     playerTvUpscalingEnabled:
       body.playerTvUpscalingEnabled !== undefined
         ? body.playerTvUpscalingEnabled
@@ -6399,6 +6470,10 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.calendarNotificationMode !== undefined
         ? body.calendarNotificationMode
         : existing?.calendarNotificationMode,
+    calendarDisplaySettings:
+      body.calendarDisplaySettings !== undefined
+        ? body.calendarDisplaySettings
+        : existing?.calendarDisplaySettings,
     filmNotificationMode:
       body.filmNotificationMode !== undefined
         ? body.filmNotificationMode
@@ -6413,7 +6488,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
         : existing?.googleTvSelectedChannels,
     updatedAt: nowIso,
   });
-  store.users[username] = merged;
+  store.users[prefUserKey] = merged;
   writeJsonAtomic('preferences.json', store);
   syncUserProfileDataSnapshot(username);
   bumpNasSyncRevision('preferences', username);
@@ -10607,10 +10682,11 @@ app.post('/api/nas/calendar/favorite', requireNasAuth, (req: AuthedRequest, res:
   };
 
   const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
-  if (!favs.users[username]) {
-    favs.users[username] = { auto: [], manual: [], muted: [] };
+  const favUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
+  if (!favs.users[favUserKey]) {
+    favs.users[favUserKey] = { auto: [], manual: [], muted: [] };
   }
-  const u = favs.users[username];
+  const u = favs.users[favUserKey];
 
   u.manual = u.manual.filter((t) => t !== seriesTitle);
   u.muted = u.muted.filter((t) => t !== seriesTitle);
@@ -10623,9 +10699,11 @@ app.post('/api/nas/calendar/favorite', requireNasAuth, (req: AuthedRequest, res:
 
   writeJsonAtomic('favorites.json', favs);
   syncUserProfileDataSnapshot(username);
+  bumpNasSyncRevision('favorites', username);
   appendWal('FAVORITE_RULE_UPDATED', username, { seriesTitle, action });
 
   const result = syncCalendarAndAlerts(username);
+  broadcastNasStatus('nas:favorites_updated', username);
   res.json(result);
 });
 
@@ -13503,10 +13581,11 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
 
   if (pinAsFavorite) {
     const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
-    if (!favs.users[username]) {
-      favs.users[username] = { auto: [], manual: [], muted: [] };
+    const favUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
+    if (!favs.users[favUserKey]) {
+      favs.users[favUserKey] = { auto: [], manual: [], muted: [] };
     }
-    const u = favs.users[username];
+    const u = favs.users[favUserKey];
     u.muted = u.muted.filter((t) => t !== cleanTitle);
     if (!u.manual.includes(cleanTitle)) {
       u.manual.push(cleanTitle);
@@ -13514,6 +13593,7 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
     writeJsonAtomic('favorites.json', favs);
   }
 
+  bumpNasSyncRevision('favorites');
   appendWal('MANUAL_SERIES_ADDED', username, {
     title: cleanTitle,
     season: seasonNum,
@@ -13524,6 +13604,7 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
   });
 
   const result = syncCalendarAndAlerts(username);
+  broadcastNasStatus('nas:favorites_updated');
   res.status(201).json(result);
 });
 
@@ -13550,8 +13631,10 @@ app.delete(
     }
 
     writeJsonAtomic('calendar.json', calendar, { allowShrink: true });
+    bumpNasSyncRevision('favorites');
     appendWal('MANUAL_SERIES_DELETED', username, { releaseId });
     const result = syncCalendarAndAlerts(username);
+    broadcastNasStatus('nas:favorites_updated');
     res.json(result);
   }
 );
@@ -15130,10 +15213,11 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
   );
 
   const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
-  if (!favs.users[username]) {
-    favs.users[username] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
+  const favUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
+  if (!favs.users[favUserKey]) {
+    favs.users[favUserKey] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
   }
-  const userFavs = favs.users[username];
+  const userFavs = favs.users[favUserKey];
   const filmManual = userFavs.filmManual ?? [];
   const filmMuted = userFavs.filmMuted ?? [];
 
@@ -15147,7 +15231,8 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
   let notificationsChanged = false;
 
   const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
-  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const prefUserKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+  const userPrefs = sanitizePreferences(prefsStore.users[prefUserKey]);
   const filmNotifMode = userPrefs.filmNotificationMode;
 
   const allowedReleases = store.releases
@@ -15408,10 +15493,11 @@ app.post('/api/nas/filmstarts/favorite', requireNasAuth, (req: AuthedRequest, re
   }
 
   const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
-  if (!favs.users[username]) {
-    favs.users[username] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
+  const favUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
+  if (!favs.users[favUserKey]) {
+    favs.users[favUserKey] = { auto: [], manual: [], muted: [], filmManual: [], filmMuted: [] };
   }
-  const u = favs.users[username];
+  const u = favs.users[favUserKey];
   u.filmManual = (u.filmManual ?? []).filter((t) => t !== cleanTitle);
   u.filmMuted = (u.filmMuted ?? []).filter((t) => t !== cleanTitle);
 
@@ -15423,9 +15509,11 @@ app.post('/api/nas/filmstarts/favorite', requireNasAuth, (req: AuthedRequest, re
 
   writeJsonAtomic('favorites.json', favs);
   syncUserProfileDataSnapshot(username);
+  bumpNasSyncRevision('favorites', username);
   appendWal('FILMSTART_FAVORITE_UPDATED', username, { filmTitle: cleanTitle, action });
 
   const result = syncFilmStartAlerts(username);
+  broadcastNasStatus('nas:favorites_updated', username);
   res.json(result);
 });
 
@@ -19232,6 +19320,8 @@ function broadcastToUserSockets(
 let serverCatalogUpdatedAt = new Date().toISOString();
 const serverHistoryUpdatedAtByUser = new Map<string, string | null>();
 const serverPreferencesUpdatedAtByUser = new Map<string, string | null>();
+const serverFavoritesUpdatedAtByUser = new Map<string, string | null>();
+let serverGlobalFavoritesUpdatedAt: string | null = null;
 
 function getServerHistoryUpdatedAt(username?: string): string | null {
   if (!username) return null;
@@ -19272,7 +19362,21 @@ function getServerPreferencesUpdatedAt(username?: string): string | null {
   return initialTs;
 }
 
-function bumpNasSyncRevision(kind: 'catalog' | 'history' | 'preferences', username?: string): void {
+function getServerFavoritesUpdatedAt(username?: string): string | null {
+  const userKey = username?.trim().toLowerCase();
+  const userTs = userKey ? (serverFavoritesUpdatedAtByUser.get(userKey) ?? null) : null;
+  if (userTs && serverGlobalFavoritesUpdatedAt) {
+    return Date.parse(userTs) >= Date.parse(serverGlobalFavoritesUpdatedAt)
+      ? userTs
+      : serverGlobalFavoritesUpdatedAt;
+  }
+  return userTs ?? serverGlobalFavoritesUpdatedAt;
+}
+
+function bumpNasSyncRevision(
+  kind: 'catalog' | 'history' | 'preferences' | 'favorites',
+  username?: string
+): void {
   const nowIso = new Date().toISOString();
   if (kind === 'catalog') {
     serverCatalogUpdatedAt = nowIso;
@@ -19280,6 +19384,12 @@ function bumpNasSyncRevision(kind: 'catalog' | 'history' | 'preferences', userna
     serverHistoryUpdatedAtByUser.set(username.trim().toLowerCase(), nowIso);
   } else if (kind === 'preferences' && username) {
     serverPreferencesUpdatedAtByUser.set(username.trim().toLowerCase(), nowIso);
+  } else if (kind === 'favorites') {
+    if (username) {
+      serverFavoritesUpdatedAtByUser.set(username.trim().toLowerCase(), nowIso);
+    } else {
+      serverGlobalFavoritesUpdatedAt = nowIso;
+    }
   }
 }
 
@@ -19299,6 +19409,7 @@ function buildNasStatusPayload(username?: string) {
     catalogUpdatedAt: serverCatalogUpdatedAt,
     historyUpdatedAt: getServerHistoryUpdatedAt(username),
     preferencesUpdatedAt: getServerPreferencesUpdatedAt(username),
+    favoritesUpdatedAt: getServerFavoritesUpdatedAt(username),
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,
     userDataStorageMode: settings.userDataStorage?.mode ?? 'nas',
@@ -25183,7 +25294,11 @@ async function syncPhysicalNasToServerIfConfigured(
 
 interface BridgeSyncRelayEvent {
   id: string;
-  type: 'bridge:watch_updated' | 'bridge:catalog_updated' | 'bridge:preferences_updated';
+  type:
+    | 'bridge:watch_updated'
+    | 'bridge:catalog_updated'
+    | 'bridge:preferences_updated'
+    | 'bridge:favorites_updated';
   roomKey: string;
   senderDeviceId: string;
   mediaId?: string;
@@ -25257,7 +25372,9 @@ app.post('/api/nas/bridge-sync/notify', (req: Request, res: Response) => {
     return;
   }
   const eventType =
-    body.event.type === 'bridge:catalog_updated' || body.event.type === 'bridge:preferences_updated'
+    body.event.type === 'bridge:catalog_updated' ||
+    body.event.type === 'bridge:preferences_updated' ||
+    body.event.type === 'bridge:favorites_updated'
       ? body.event.type
       : 'bridge:watch_updated';
   const deliveredCount = publishBridgeSyncEvent({
@@ -30324,7 +30441,8 @@ async function startServer() {
           if (!roomKey) return;
           const eventType =
             msg.event.type === 'bridge:catalog_updated' ||
-            msg.event.type === 'bridge:preferences_updated'
+            msg.event.type === 'bridge:preferences_updated' ||
+            msg.event.type === 'bridge:favorites_updated'
               ? msg.event.type
               : 'bridge:watch_updated';
           publishBridgeSyncEvent({

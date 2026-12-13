@@ -1048,6 +1048,14 @@ export interface CalendarNotificationSettings {
 
 export type FilmNotificationMode = 'favorites' | 'all';
 
+export type CalendarDisplayScope = 'all' | 'favorites';
+
+export interface CalendarCategoryDisplaySettings {
+  newSeries: CalendarDisplayScope;
+  newSeasons: CalendarDisplayScope;
+  newEpisodes: CalendarDisplayScope;
+}
+
 export type BatterySaverMode = 'auto' | 'always' | 'off';
 
 export interface BatterySaverConfig {
@@ -1275,6 +1283,7 @@ export interface UserPreferences {
   calendarSeriesStartsScope?: CalendarNotificationScope;
   calendarNewEpisodesScope?: CalendarNotificationScope;
   calendarNotificationMode?: CalendarNotificationMode;
+  calendarDisplaySettings?: CalendarCategoryDisplaySettings;
   filmNotificationMode?: FilmNotificationMode;
   batterySaver?: BatterySaverConfig;
   photoSlideshow?: PhotoSlideshowOptions;
@@ -1438,6 +1447,11 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   calendarSeriesStartsScope: 'favorites',
   calendarNewEpisodesScope: 'favorites',
   calendarNotificationMode: 'favorites_all',
+  calendarDisplaySettings: {
+    newSeries: 'all',
+    newSeasons: 'all',
+    newEpisodes: 'all',
+  },
   filmNotificationMode: 'favorites',
   batterySaver: DEFAULT_BATTERY_SAVER_CONFIG,
   photoSlideshow: {

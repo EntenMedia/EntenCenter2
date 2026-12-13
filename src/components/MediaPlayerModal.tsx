@@ -824,6 +824,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   isPlayingRef.current = isPlaying;
   const [currentMin, setCurrentMin] = useState(initialStartMin);
   const [simulatedSec, setSimulatedSec] = useState(initialStartMin * 60);
+  const simulatedSecRef = useRef(simulatedSec);
+  simulatedSecRef.current = simulatedSec;
   const [selectedAudio, setSelectedAudio] = useState(item.audioTracks[0] ?? 'Standard');
   const [selectedAudioTrackIndex, setSelectedAudioTrackIndex] = useState(0);
   const [htmlAudioTracks, setHtmlAudioTracks] = useState<HtmlAudioTrackOption[]>([]);
@@ -1085,6 +1087,9 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const isMountedRef = useRef(true);
   const lastReportedSecRef = useRef<number>(-1);
   const lastReportedMinRef = useRef<number>(-1);
+  const lastPlaybackClockSampleAtMsRef = useRef<number>(0);
+  const lastSeekCommittedAtMsRef = useRef<number>(0);
+  const lastSeekTargetSecRef = useRef<number>(0);
   const lastNativeTracksKeyRef = useRef<string>('');
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -1220,6 +1225,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     (absSecRaw: number) => {
       const absSec = Math.max(0, Math.floor(absSecRaw));
       const secChanged = lastReportedSecRef.current !== absSec;
+      lastPlaybackClockSampleAtMsRef.current = Date.now();
       const nextMin = Math.floor(absSec / 60);
       const hudVisible =
         controlsVisibleRef.current || activeSheetStateRef.current !== 'none' || minimizedRef.current;
@@ -1942,10 +1948,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setNativeVideoTracks({ audio: [], subtitle: [] });
     setIsPlaying(!initialStartPausedRef.current);
     lastReportedSecRef.current = startAtSec;
+    lastPlaybackClockSampleAtMsRef.current = Date.now();
+    lastSeekCommittedAtMsRef.current = 0;
+    lastSeekTargetSecRef.current = startAtSec;
     lastReportedMinRef.current = startAtRoundedMin;
     lastNativeTracksKeyRef.current = '';
     setCurrentMin(startAtRoundedMin);
     setSimulatedSec(startAtSec);
+    simulatedSecRef.current = startAtSec;
     setRealMediaSec(startAtSec);
     setRealMediaDurationSec(
       startsWithTranscode && item.totalDurationMinutes > 0 ? item.totalDurationMinutes * 60 : 0
@@ -2930,6 +2940,8 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     (targetSec: number, commitTranscode = true) => {
       const maxSec = realMediaDurationSec > 0 ? realMediaDurationSec : totalSimulatedSec;
       const clampedSec = Math.max(0, Math.min(maxSec, Math.round(targetSec)));
+      lastSeekCommittedAtMsRef.current = Date.now();
+      lastSeekTargetSecRef.current = clampedSec;
       updatePlaybackClock(clampedSec);
 
       const activeWt = wtRoomRef.current;
@@ -3426,7 +3438,14 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         );
       }
       if (Number.isFinite(detail.currentSec) && detail.currentSec >= 0) {
-        updatePlaybackClock(detail.currentSec);
+        const recentSeekAgeMs = Date.now() - lastSeekCommittedAtMsRef.current;
+        const stalePreSeekNativeSample =
+          recentSeekAgeMs >= 0 &&
+          recentSeekAgeMs < 1400 &&
+          Math.abs(detail.currentSec - lastSeekTargetSecRef.current) > 2;
+        if (!stalePreSeekNativeSample) {
+          updatePlaybackClock(detail.currentSec);
+        }
       }
       if (Array.isArray(detail.audioTracks) || Array.isArray(detail.subtitleTracks)) {
         const nextAudio = detail.audioTracks || [];
@@ -3486,12 +3505,34 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       let resolvedTargetSec = 0;
       if (hasRealTimeMedia) {
         const mediaEl = isUploadedVideo ? videoElRef.current : audioElRef.current;
-        const baseSec =
-          isLocalStoppedForCast || nativeVideoActiveRef.current
-            ? realMediaSec
-            : mediaEl
-              ? transcodeStartSec + mediaEl.currentTime
-              : realMediaSec;
+        let baseSec = 0;
+        if (isLocalStoppedForCast || nativeVideoActiveRef.current) {
+          const reported = Math.max(
+            0,
+            lastReportedSecRef.current >= 0 ? lastReportedSecRef.current : realMediaSecRef.current
+          );
+          const elapsedSinceSampleSec =
+            nativeVideoActiveRef.current &&
+            isPlayingRef.current &&
+            lastPlaybackClockSampleAtMsRef.current > 0
+              ? Math.max(
+                  0,
+                  Math.min(
+                    3.2,
+                    ((Date.now() - lastPlaybackClockSampleAtMsRef.current) / 1000) *
+                      (smartPlaybackRateRef.current || 1)
+                  )
+                )
+              : 0;
+          baseSec = reported + elapsedSinceSampleSec;
+        } else if (mediaEl && Number.isFinite(mediaEl.currentTime)) {
+          baseSec = transcodeStartSec + mediaEl.currentTime;
+        } else {
+          baseSec = Math.max(
+            0,
+            lastReportedSecRef.current >= 0 ? lastReportedSecRef.current : realMediaSecRef.current
+          );
+        }
         const nextSec = handleSeekAbsolute(baseSec + deltaSeconds, true);
         resolvedTargetSec = nextSec;
         if (isCastConnected) {
@@ -3499,8 +3540,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         }
         void handleSaveProgress(Math.floor(nextSec / 60), false, true);
       } else {
-        const nextSec = Math.max(0, Math.min(totalSimulatedSec, simulatedSec + deltaSeconds));
+        const baseSimSec = Math.max(0, simulatedSecRef.current);
+        const nextSec = Math.max(0, Math.min(totalSimulatedSec, baseSimSec + deltaSeconds));
         resolvedTargetSec = nextSec;
+        simulatedSecRef.current = nextSec;
         setSimulatedSec(nextSec);
         const nextMin = Math.floor(nextSec / 60);
         setCurrentMin(nextMin);
@@ -3521,8 +3564,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       isCastConnected,
       isLocalStoppedForCast,
       transcodeStartSec,
-      realMediaSec,
-      simulatedSec,
       totalSimulatedSec,
       handleSeekAbsolute,
       handleSaveProgress,
@@ -3740,11 +3781,53 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       if (minimizedRef.current) return;
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      const isTvRemoteMode = deviceMode === 'tv' || playerDeviceState.isTv;
+      const isTvRemoteMode =
+        deviceMode === 'tv' ||
+        playerDeviceState.isTv ||
+        document.documentElement.dataset.isTv === 'true';
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const targetTag = activeEl?.tagName?.toLowerCase();
       const direction = KEY_TO_DIRECTION[e.key];
       const isOkKey = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
+      const isEditingActiveTvText = Boolean(
+        activeEl &&
+          isTvTextInputControl(activeEl) &&
+          activeEl.dataset.tvInputActive === 'true'
+      );
+      const dialogRoot = playerDialogRef.current;
+
+      // Android TV / Google TV when HUD is hidden: ArrowLeft/ArrowRight MUST seek directly
+      // without revealing the player menu, even if a hidden HUD slider/control still held focus.
+      if (
+        isTvRemoteMode &&
+        dialogRoot &&
+        !controlsVisibleRef.current &&
+        activeSheetStateRef.current === 'none' &&
+        !isEditingActiveTvText
+      ) {
+        if (
+          (direction === 'left' || direction === 'right') &&
+          itemRef.current.kind !== 'image' &&
+          itemRef.current.kind !== 'other'
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSeekRelativeRef.current(
+            direction === 'right' ? seekForwardSecRef.current : -seekBackwardSecRef.current,
+            false
+          );
+          return;
+        }
+        if (direction === 'up' || direction === 'down' || isOkKey) {
+          e.preventDefault();
+          e.stopPropagation();
+          wakeControlsRef.current(true);
+          if (playPauseBtnRef.current) {
+            focusSpatialElement(playPauseBtnRef.current, true);
+          }
+          return;
+        }
+      }
 
       if (targetTag === 'select' || targetTag === 'input' || targetTag === 'textarea') {
         if (e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack') {
@@ -3778,12 +3861,13 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
             isRangeSlider &&
             activeSheetStateRef.current === 'none' &&
             (direction === 'left' || direction === 'right') &&
-            itemRef.current.kind !== 'image'
+            itemRef.current.kind !== 'image' &&
+            itemRef.current.kind !== 'other'
           ) {
             e.preventDefault();
             handleSeekRelativeRef.current(
               direction === 'right' ? seekForwardSecRef.current : -seekBackwardSecRef.current,
-              true
+              controlsVisibleRef.current
             );
             return;
           }
@@ -3832,7 +3916,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
-      if (e.key === 'MediaFastForward' && itemRef.current.kind !== 'image') {
+      if (
+        e.key === 'MediaFastForward' &&
+        itemRef.current.kind !== 'image' &&
+        itemRef.current.kind !== 'other'
+      ) {
         e.preventDefault();
         handleSeekRelativeRef.current(
           seekForwardSecRef.current,
@@ -3841,7 +3929,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
-      if (e.key === 'MediaRewind' && itemRef.current.kind !== 'image') {
+      if (
+        e.key === 'MediaRewind' &&
+        itemRef.current.kind !== 'image' &&
+        itemRef.current.kind !== 'other'
+      ) {
         e.preventDefault();
         handleSeekRelativeRef.current(
           -seekBackwardSecRef.current,
@@ -3883,15 +3975,18 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
         return;
       }
 
-      const dialogRoot = playerDialogRef.current;
-
       // Android TV / Google TV D-Pad two-mode behavior:
       // 1) Controls hidden: Left/Right seek directly without revealing HUD; OK / Up / Down reveal controls.
       // 2) Controls visible: Direct seek/shortcut overrides are disabled so all HUD elements can be navigated freely.
       if (isTvRemoteMode && dialogRoot) {
         if (!controlsVisibleRef.current) {
-          if ((direction === 'left' || direction === 'right') && itemRef.current.kind !== 'image') {
+          if (
+            (direction === 'left' || direction === 'right') &&
+            itemRef.current.kind !== 'image' &&
+            itemRef.current.kind !== 'other'
+          ) {
             e.preventDefault();
+            e.stopPropagation();
             handleSeekRelativeRef.current(
               direction === 'right' ? seekForwardSecRef.current : -seekBackwardSecRef.current,
               false
@@ -3900,6 +3995,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
           }
           if (direction === 'up' || direction === 'down' || isOkKey) {
             e.preventDefault();
+            e.stopPropagation();
             wakeControlsRef.current(true);
             if (playPauseBtnRef.current) {
               focusSpatialElement(playPauseBtnRef.current, true);
@@ -4084,26 +4180,47 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       const detail = (ev as CustomEvent<{ action?: string }>).detail;
       const action = detail?.action;
       if (!action) return;
-      wakeControlsRef.current();
+      const isTvRemoteMode =
+        deviceMode === 'tv' ||
+        playerDeviceState.isTv ||
+        document.documentElement.dataset.isTv === 'true';
       if (action === 'play_pause') {
+        wakeControlsRef.current();
         handleTogglePlayPauseRef.current();
       } else if (action === 'play' && !isPlayingRef.current) {
+        wakeControlsRef.current();
         handleTogglePlayPauseRef.current();
       } else if (action === 'pause' && isPlayingRef.current) {
+        wakeControlsRef.current();
         handleTogglePlayPauseRef.current();
-      } else if (action === 'fast_forward' && itemRef.current.kind !== 'image') {
-        handleSeekRelativeRef.current(seekForwardSecRef.current);
-      } else if (action === 'rewind' && itemRef.current.kind !== 'image') {
-        handleSeekRelativeRef.current(-seekBackwardSecRef.current);
+      } else if (
+        action === 'fast_forward' &&
+        itemRef.current.kind !== 'image' &&
+        itemRef.current.kind !== 'other'
+      ) {
+        handleSeekRelativeRef.current(
+          seekForwardSecRef.current,
+          !isTvRemoteMode || controlsVisibleRef.current
+        );
+      } else if (
+        action === 'rewind' &&
+        itemRef.current.kind !== 'image' &&
+        itemRef.current.kind !== 'other'
+      ) {
+        handleSeekRelativeRef.current(
+          -seekBackwardSecRef.current,
+          !isTvRemoteMode || controlsVisibleRef.current
+        );
       } else if (action === 'next' && canAdvanceToNextRef.current) {
+        wakeControlsRef.current();
         void handleAdvanceToNextRef.current();
       }
     };
 
-    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keydown', handleKeyDown, { capture: true });
     window.addEventListener('entencenter-media-key', handleNativeMediaKey);
     return () => {
-      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keydown', handleKeyDown, { capture: true });
       window.removeEventListener('entencenter-media-key', handleNativeMediaKey);
     };
   }, [deviceMode, playerDeviceState.isTv]);

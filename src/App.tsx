@@ -91,6 +91,8 @@ import {
   DEFAULT_AUTO_THEME_CONFIG,
   DEFAULT_BATTERY_SAVER_CONFIG,
   DEFAULT_CUSTOM_THEME_SETTINGS,
+  DEFAULT_HOME_ROW_ORDER,
+  DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
   DeviceStorageConsentState,
   DuckAssistantToneStyle,
@@ -107,6 +109,7 @@ import {
   GoogleTvStateResponse,
   HOME_ROW_TEXT_META,
   HomeRowKey,
+  HomeToggleKey,
   HouseholdDevicePresence,
   MarkWatchedDateOptions,
   MEDIA_ERROR_REASON_OPTIONS,
@@ -280,14 +283,17 @@ import {
   hasExtendedSeriesCalendarCoverage,
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
+  mergeBridgeFavoritesSnapshot,
   notifyBridgeNewNasItems,
   readBridgeAdminBroadcasts,
   readBridgeAdminErrorReports,
+  readBridgeFavoritesSnapshot,
   readBridgeNotifications,
   readCachedFilmstartsBridge,
   readCachedSeriesCalendarBridge,
   saveBridgeAdminBroadcasts,
   saveBridgeAdminErrorReports,
+  saveBridgeFavoritesUpdatedAt,
   searchSeriesOnlineBridge,
   setMetadataSearchAuthToken,
   simulateFilmReleaseBridge,
@@ -296,6 +302,11 @@ import {
   toggleSeriesFavoriteBridge,
   updateBridgeAdminErrorReportStatus,
 } from './lib/internetMediaService';
+import {
+  normalizeCalendarDisplaySettings,
+  readStoredCalendarDisplaySettings,
+  saveStoredCalendarDisplaySettings,
+} from './lib/calendarDisplaySettings';
 import {
   isInternalNasMetadataIncomplete,
   runSecondaryTmdbMetadataBatch,
@@ -762,6 +773,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
     calendarNotificationMode: toLegacyCalendarNotificationMode(
       resolveCalendarNotificationSettings(parsed)
     ),
+    calendarDisplaySettings: normalizeCalendarDisplaySettings(parsed.calendarDisplaySettings),
     filmNotificationMode:
       parsed.filmNotificationMode ?? DEFAULT_USER_PREFERENCES.filmNotificationMode,
     batterySaver: normalizeBatterySaverConfig(
@@ -782,16 +794,56 @@ function buildPreferencesSignature(prefs: UserPreferences): string {
   return JSON.stringify(rest);
 }
 
+function resolveTopVisibleHomeSections(
+  prefs: UserPreferences,
+  isTv: boolean,
+  maxCount = 6
+): HomeRowKey[] {
+  const baseOrder = isTv
+    ? prefs.tvHomeSectionOrder && prefs.tvHomeSectionOrder.length > 0
+      ? prefs.tvHomeSectionOrder
+      : DEFAULT_TV_HOME_ROW_ORDER
+    : prefs.homeSectionOrder && prefs.homeSectionOrder.length > 0
+      ? prefs.homeSectionOrder
+      : DEFAULT_HOME_ROW_ORDER;
+  const hiddenList = isTv
+    ? (prefs.tvHiddenHomeSections ?? prefs.hiddenHomeSections ?? [])
+    : (prefs.hiddenHomeSections ?? []);
+  const hiddenSet = new Set<HomeToggleKey>(hiddenList);
+  const assistantOn = prefs.duckAssistantEnabled !== false;
+  const visible: HomeRowKey[] = [];
+  for (const key of baseOrder) {
+    if (hiddenSet.has(key as HomeToggleKey)) continue;
+    if (key === 'tv_spotlight' && !isTv) continue;
+    if (!assistantOn && (key === 'ask_duck' || key === 'recommendations')) continue;
+    visible.push(key);
+    if (visible.length >= maxCount) break;
+  }
+  return visible;
+}
+
 function readStoredPreferences(): UserPreferences {
+  const storedDisplay = readStoredCalendarDisplaySettings();
   try {
     const raw =
       window.localStorage.getItem(PREFS_STORAGE_KEY) ??
       window.localStorage.getItem(LEGACY_PREFS_STORAGE_KEY);
-    if (!raw) return DEFAULT_USER_PREFERENCES;
+    if (!raw) {
+      return {
+        ...DEFAULT_USER_PREFERENCES,
+        calendarDisplaySettings: storedDisplay,
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<UserPreferences>;
-    return normalizeUserPreferences(parsed);
+    return normalizeUserPreferences({
+      ...parsed,
+      calendarDisplaySettings: parsed.calendarDisplaySettings ?? storedDisplay,
+    });
   } catch {
-    return DEFAULT_USER_PREFERENCES;
+    return {
+      ...DEFAULT_USER_PREFERENCES,
+      calendarDisplaySettings: storedDisplay,
+    };
   }
 }
 
@@ -1681,6 +1733,8 @@ interface ServerViewSnapshotPayload {
   items: NasMediaItem[];
   recommendations: DuckRecommendationData | null;
   savedCollections: NasSavedCollection[];
+  calendarReleases?: CalendarRelease[];
+  filmStarts?: FilmStartRelease[];
 }
 
 function clearAllServerViewSnapshots(): void {
@@ -1759,6 +1813,19 @@ function readServerViewSnapshot(
       items: refreshSnapshotItemsForToken(parsed.items, activeToken),
       recommendations: parsed.recommendations ?? null,
       savedCollections: Array.isArray(parsed.savedCollections) ? parsed.savedCollections : [],
+      calendarReleases: Array.isArray(parsed.calendarReleases)
+        ? parsed.calendarReleases.map((rel) => ({
+            ...rel,
+            coverUrl: rewriteApiNasUrlToken(rel.coverUrl, activeToken) ?? rel.coverUrl,
+          }))
+        : undefined,
+      filmStarts: Array.isArray(parsed.filmStarts)
+        ? parsed.filmStarts.map((rel) => ({
+            ...rel,
+            coverUrl: rewriteApiNasUrlToken(rel.coverUrl, activeToken) ?? rel.coverUrl,
+            posterUrl: rewriteApiNasUrlToken(rel.posterUrl, activeToken) ?? rel.posterUrl,
+          }))
+        : undefined,
     };
   } catch {
     return null;
@@ -1771,6 +1838,8 @@ function writeServerViewSnapshot(
     items: NasMediaItem[];
     recommendations: DuckRecommendationData | null;
     savedCollections: NasSavedCollection[];
+    calendarReleases?: CalendarRelease[];
+    filmStarts?: FilmStartRelease[];
   }
 ): void {
   const cleanUser = (username ?? '').trim().toLowerCase();
@@ -1778,11 +1847,31 @@ function writeServerViewSnapshot(
   const key = `${SERVER_VIEW_SNAPSHOT_PREFIX}${cleanUser}`;
   try {
     const compact = compactItemsForServerSnapshot(payload.items);
+    const compactCal = payload.calendarReleases
+      ?.slice(0, 60)
+      .map((rel) => ({
+        ...rel,
+        synopsis:
+          rel.synopsis && rel.synopsis.length > 180
+            ? `${rel.synopsis.slice(0, 177)}...`
+            : rel.synopsis,
+      }));
+    const compactFilms = payload.filmStarts
+      ?.slice(0, 60)
+      .map((rel) => ({
+        ...rel,
+        synopsis:
+          rel.synopsis && rel.synopsis.length > 180
+            ? `${rel.synopsis.slice(0, 177)}...`
+            : rel.synopsis,
+      }));
     const fullBody: ServerViewSnapshotPayload = {
       savedAt: new Date().toISOString(),
       items: compact,
       recommendations: payload.recommendations,
       savedCollections: payload.savedCollections,
+      ...(compactCal && compactCal.length > 0 ? { calendarReleases: compactCal } : {}),
+      ...(compactFilms && compactFilms.length > 0 ? { filmStarts: compactFilms } : {}),
     };
     const serialized = JSON.stringify(fullBody);
     if (serialized.length <= 1_600_000) {
@@ -2291,14 +2380,22 @@ export default function App() {
   const libraryItemsRef = useRef<NasMediaItem[]>(libraryItems);
   libraryItemsRef.current = libraryItems;
   const inFlightWatchSyncPromisesRef = useRef<Set<Promise<void>>>(new Set());
-  const [calendarReleases, setCalendarReleases] = useState<CalendarRelease[]>([]);
+  const [calendarReleases, setCalendarReleases] = useState<CalendarRelease[]>(
+    () => initialServerSnapshot?.calendarReleases ?? []
+  );
+  const calendarReleasesRef = useRef<CalendarRelease[]>(calendarReleases);
+  calendarReleasesRef.current = calendarReleases;
   const [calendarSources, setCalendarSources] = useState<FilmGroundSource[]>([]);
   const [calendarLastFetchedAt, setCalendarLastFetchedAt] = useState<string | null>(null);
   const [calendarFetchMethod, setCalendarFetchMethod] =
     useState<NonNullable<SeriesCalendarResponse['fetchMethod']>>('cache');
   const [calendarWarning, setCalendarWarning] = useState<string | null>(null);
   const [calendarRefreshing, setCalendarRefreshing] = useState(false);
-  const [filmStarts, setFilmStarts] = useState<FilmStartRelease[]>([]);
+  const [filmStarts, setFilmStarts] = useState<FilmStartRelease[]>(
+    () => initialServerSnapshot?.filmStarts ?? []
+  );
+  const filmStartsRef = useRef<FilmStartRelease[]>(filmStarts);
+  filmStartsRef.current = filmStarts;
   const [filmStartSources, setFilmStartSources] = useState<FilmGroundSource[]>([]);
   const [filmStartsLastFetchedAt, setFilmStartsLastFetchedAt] = useState<string | null>(null);
   const [filmStartsFetchMethod, setFilmStartsFetchMethod] =
@@ -2348,9 +2445,12 @@ export default function App() {
   const lastKnownCatalogUpdatedAtRef = useRef<string | null>(null);
   const lastKnownHistoryUpdatedAtRef = useRef<string | null>(null);
   const lastKnownPreferencesUpdatedAtRef = useRef<string | null>(null);
+  const lastKnownFavoritesUpdatedAtRef = useRef<string | null>(null);
   const hasLoadedInitialServerDataRef = useRef(false);
   const lastLocalPreferencesWriteMsRef = useRef<number>(0);
+  const lastLocalFavoritesWriteMsRef = useRef<number>(0);
   const serverPrefsRefreshInFlightRef = useRef(false);
+  const serverFavoritesRefreshInFlightRef = useRef(false);
   const silentServerRefreshInFlightRef = useRef(false);
   const silentServerRefreshQueuedRef = useRef(false);
   const silentServerRefreshQueuedWatchOnlyRef = useRef(true);
@@ -2367,6 +2467,7 @@ export default function App() {
   const lastBridgeHistoryRawRef = useRef<string | null>(null);
   const lastBridgeWalRawRef = useRef<string | null>(null);
   const lastBridgePrefsRawRef = useRef<string | null>(null);
+  const lastBridgeFavoritesRawRef = useRef<string | null>(null);
   const bridgeSyncWsRef = useRef<WebSocket | null>(null);
   const bridgeSyncRoomKeyRef = useRef<string | null>(null);
   const lastBridgeRelayEventTsRef = useRef<string>(new Date(Date.now() - 120000).toISOString());
@@ -2550,6 +2651,16 @@ export default function App() {
           normalizeDuckAssistantOpeningWord(normalized.duckAssistantOpeningWord);
       preferencesSignatureRef.current = nextSig;
       persistStoredPreferences(normalized);
+      if (normalized.calendarDisplaySettings) {
+        const curDisplay = readStoredCalendarDisplaySettings();
+        if (
+          curDisplay.newSeries !== normalized.calendarDisplaySettings.newSeries ||
+          curDisplay.newSeasons !== normalized.calendarDisplaySettings.newSeasons ||
+          curDisplay.newEpisodes !== normalized.calendarDisplaySettings.newEpisodes
+        ) {
+          saveStoredCalendarDisplaySettings(normalized.calendarDisplaySettings);
+        }
+      }
       setPreferences(normalized);
       if (assistantStyleChanged) {
         void refreshRecommendationsSilentlyRef.current?.();
@@ -3637,7 +3748,9 @@ export default function App() {
 
   const applySeriesCalendarPayload = useCallback(
     (data: SeriesCalendarResponse) => {
-      setCalendarReleases(mapCalendarReleases(data.releases ?? []));
+      const nextReleases = mapCalendarReleases(data.releases ?? []);
+      calendarReleasesRef.current = nextReleases;
+      setCalendarReleases(nextReleases);
       if (Array.isArray(data.alerts)) {
         setNotifications(data.alerts);
       }
@@ -3658,17 +3771,17 @@ export default function App() {
   );
 
   const applyFilmStartsPayload = useCallback((data: FilmStartsResponse) => {
-    setFilmStarts(
-      (data.releases ?? []).map((rel) => ({
-        ...rel,
-        coverUrl: resolveEffectiveMediaCoverUrl({
-          id: rel.id,
-          kind: 'movie',
-          coverUrl: rel.coverUrl ?? rel.posterUrl,
-          coverKey: rel.coverKey,
-        }),
-      }))
-    );
+    const nextFilms = (data.releases ?? []).map((rel) => ({
+      ...rel,
+      coverUrl: resolveEffectiveMediaCoverUrl({
+        id: rel.id,
+        kind: 'movie',
+        coverUrl: rel.coverUrl ?? rel.posterUrl,
+        coverKey: rel.coverKey,
+      }),
+    }));
+    filmStartsRef.current = nextFilms;
+    setFilmStarts(nextFilms);
     setFilmStartSources(data.sources ?? []);
     setFilmStartsLastFetchedAt(data.lastFetchedAt ?? null);
     setFilmStartsFetchMethod(data.fetchMethod ?? 'cache');
@@ -3843,22 +3956,10 @@ export default function App() {
           '/EntenCenter-Backend';
         const initialCollections = readLocalBridgeCollections();
         const cachedBridgeRecs = readBridgeRecommendationsCache(currentBridgeUsername);
-        libraryItemsRef.current = initialBridgeItems;
-        setLibraryItems(initialBridgeItems);
-        if (cachedBridgeRecs && !recommendationsRef.current) {
-          setRecommendations(cachedBridgeRecs);
-        }
-        setNasCatalogCount(initialBridgeItems.length);
-        setNasMountPath(initialMountPath);
-        setSavedCollections(initialCollections);
-        setSyncMode(readStoredBridgeSyncMode());
-        setLibraryError(null);
-        setLibraryAutoRetryStatus(null);
-        setLoadingData(false);
-
-        const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
-        const isBridgeAdmin = currentBridgeRole === 'admin';
-        const prefsNow = readStoredPreferences();
+        const prefsNow = preferencesRef.current ?? readStoredPreferences();
+        const isTvRuntime =
+          typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+        const topVisibleSections = resolveTopVisibleHomeSections(prefsNow, isTvRuntime, 6);
         const calScopes = resolveCalendarNotificationSettings(prefsNow);
         const filmMode = prefsNow.filmNotificationMode ?? 'favorites';
 
@@ -3885,7 +3986,77 @@ export default function App() {
           writeBridgeRecommendationsCache(currentBridgeUsername, computed);
         };
 
-        // Sekundäre Berechnungen (Statistiken, Enten-Empfehlungen, Verlaufssync, Cache-Kalender)
+        libraryItemsRef.current = initialBridgeItems;
+        setLibraryItems(initialBridgeItems);
+        if (cachedBridgeRecs && !recommendationsRef.current) {
+          setRecommendations(cachedBridgeRecs);
+        } else if (
+          (!recommendationsRef.current || !cachedBridgeRecs) &&
+          topVisibleSections.includes('recommendations')
+        ) {
+          computeAndApplyBridgeRecs(
+            initialBridgeItems,
+            initialCollections,
+            existingLocalBridgeHistory
+          );
+        }
+
+        // Sichtbare Kalender/Filmstarts-Daten (z. B. Enten-Radar ganz oben) sofort synchron aus Cache hydrieren
+        const cachedCalImmediate = readCachedSeriesCalendarBridge(initialBridgeItems, calScopes);
+        if (cachedCalImmediate.releases.length > 0) {
+          applySeriesCalendarPayload(cachedCalImmediate);
+        }
+        const cachedFilmsImmediate = readCachedFilmstartsBridge(initialBridgeItems, filmMode);
+        if (cachedFilmsImmediate) {
+          applyFilmStartsPayload(cachedFilmsImmediate);
+        }
+
+        setNasCatalogCount(initialBridgeItems.length);
+        setNasMountPath(initialMountPath);
+        setSavedCollections(initialCollections);
+        setSyncMode(readStoredBridgeSyncMode());
+        setLibraryError(null);
+        setLibraryAutoRetryStatus(null);
+        setLoadingData(false);
+
+        const currentBridgeRole = userRoleRef.current ?? buf?.user?.role ?? null;
+        const isBridgeAdmin = currentBridgeRole === 'admin';
+        const isRadarInTopVisible = topVisibleSections.includes('duck_radar');
+
+        const startBridgeLiveRadarFetches = () => {
+          if (
+            !batterySaverPauseSyncRef.current ||
+            cachedCalImmediate.releases.length === 0 ||
+            !hasExtendedSeriesCalendarCoverage(cachedCalImmediate.releases)
+          ) {
+            void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
+              .then((liveCal) => {
+                if (liveCal.releases.length > 0) {
+                  applySeriesCalendarPayload(liveCal);
+                }
+              })
+              .catch(() => null);
+          }
+          if (
+            !batterySaverPauseSyncRef.current ||
+            !cachedFilmsImmediate ||
+            !hasExtendedFilmStartsCoverage(cachedFilmsImmediate.releases)
+          ) {
+            setFilmStartsLoading(true);
+            void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
+              .then((liveFilms) => {
+                applyFilmStartsPayload(liveFilms);
+              })
+              .catch(() => null)
+              .finally(() => setFilmStartsLoading(false));
+          }
+        };
+
+        if (isRadarInTopVisible && (cachedCalImmediate.releases.length === 0 || !cachedFilmsImmediate)) {
+          startBridgeLiveRadarFetches();
+        }
+
+        // Sekundäre Berechnungen (Statistiken, Enten-Empfehlungen, Verlaufssync)
         // bewusst nach dem ersten Sichtbarkeits-Paint ausführen, damit Cover & Hauptbereich zuerst laden.
         window.setTimeout(() => {
           const initialBridgeHistory = syncBridgeWatchHistoryFromItems(catalogWithPersistedState, {
@@ -3915,47 +4086,13 @@ export default function App() {
           }
           setNotifications(nextBridgeNotifications);
 
-          const cachedCal = readCachedSeriesCalendarBridge(initialBridgeItems, calScopes);
-          if (cachedCal.releases.length > 0) {
-            applySeriesCalendarPayload(cachedCal);
+          if (!(isRadarInTopVisible && (cachedCalImmediate.releases.length === 0 || !cachedFilmsImmediate))) {
+            const liveFetchDelayMs =
+              isRadarInTopVisible || cachedCalImmediate.releases.length === 0 || !cachedFilmsImmediate
+                ? 80
+                : 1100;
+            window.setTimeout(startBridgeLiveRadarFetches, liveFetchDelayMs);
           }
-          const cachedFilms = readCachedFilmstartsBridge(initialBridgeItems, filmMode);
-          if (cachedFilms) {
-            applyFilmStartsPayload(cachedFilms);
-          }
-
-          // Live-Internet-Daten (Filmstarts & Serienkalender) verzögert im Hintergrund laden,
-          // damit initiale Startseite-Cover und UI-Mount ungestört bleiben.
-          const liveFetchDelayMs =
-            cachedCal.releases.length > 0 || cachedFilms ? 1100 : 120;
-          window.setTimeout(() => {
-            if (
-              !batterySaverPauseSyncRef.current ||
-              cachedCal.releases.length === 0 ||
-              !hasExtendedSeriesCalendarCoverage(cachedCal.releases)
-            ) {
-              void fetchLiveSeriesCalendarBridge(initialBridgeItems, calScopes)
-                .then((liveCal) => {
-                  if (liveCal.releases.length > 0) {
-                    applySeriesCalendarPayload(liveCal);
-                  }
-                })
-                .catch(() => null);
-            }
-            if (
-              !batterySaverPauseSyncRef.current ||
-              !cachedFilms ||
-              !hasExtendedFilmStartsCoverage(cachedFilms.releases)
-            ) {
-              setFilmStartsLoading(true);
-              void fetchLiveFilmstartsBridge(initialBridgeItems, filmMode)
-                .then((liveFilms) => {
-                  applyFilmStartsPayload(liveFilms);
-                })
-                .catch(() => null)
-                .finally(() => setFilmStartsLoading(false));
-            }
-          }, liveFetchDelayMs);
         }, 90);
 
         const triggerBridgeCatalogEnrichment = (
@@ -4396,36 +4533,86 @@ export default function App() {
                     }
                   })
                   .catch(() => null);
-                void (async () => {
-                  let prefRes = await readFileFromNasBridge({
+              }, 750);
+              // Einstellungen & Kalender/Filmstarts-Favoriten sofort ohne Kunst-Verzögerung vom NAS abgleichen
+              void (async () => {
+                let [prefRes, favRes] = await Promise.all([
+                  readFileFromNasBridge({
                     ...bridgeTargetForLoad,
                     targetPath: `${discovered.backendPath}/config/preferences-${safeBridgeUser}.json`,
+                  }).catch(() => null),
+                  readFileFromNasBridge({
+                    ...bridgeTargetForLoad,
+                    targetPath: `${discovered.backendPath}/config/favorites-${safeBridgeUser}.json`,
+                  }).catch(() => null),
+                ]);
+                if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
+                  prefRes = await readFileFromNasBridge({
+                    ...bridgeTargetForLoad,
+                    targetPath: `${discovered.backendPath}/config/preferences-${effectiveUsername}.json`,
                   }).catch(() => null);
-                  if ((!prefRes?.ok || !prefRes.content) && safeBridgeUser !== effectiveUsername) {
-                    prefRes = await readFileFromNasBridge({
-                      ...bridgeTargetForLoad,
-                      targetPath: `${discovered.backendPath}/config/preferences-${effectiveUsername}.json`,
-                    }).catch(() => null);
+                }
+                if ((!favRes?.ok || !favRes.content) && safeBridgeUser !== effectiveUsername) {
+                  favRes = await readFileFromNasBridge({
+                    ...bridgeTargetForLoad,
+                    targetPath: `${discovered.backendPath}/config/favorites-${effectiveUsername}.json`,
+                  }).catch(() => null);
+                }
+                if (
+                  prefRes?.ok &&
+                  prefRes.content &&
+                  Date.now() - lastLocalPreferencesWriteMsRef.current >= 2500
+                ) {
+                  try {
+                    const parsedRemote = JSON.parse(prefRes.content) as Partial<UserPreferences>;
+                    lastBridgePrefsRawRef.current = prefRes.content;
+                    if (parsedRemote && typeof parsedRemote === 'object') {
+                      const remoteTsMs =
+                        typeof parsedRemote.updatedAt === 'string'
+                          ? Date.parse(parsedRemote.updatedAt)
+                          : NaN;
+                      const localTsRaw = readStoredPreferencesUpdatedAt();
+                      const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
+                      const shouldApply =
+                        (Number.isFinite(remoteTsMs) &&
+                          (!Number.isFinite(localTsMs) || remoteTsMs >= localTsMs)) ||
+                        (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
+                      if (shouldApply) {
+                        applyRemoteSyncedPreferences(parsedRemote, parsedRemote.updatedAt ?? null);
+                      }
+                    }
+                  } catch {
+                    // Ungültige Remote-Preferences ignorieren
                   }
-                  if (!prefRes?.ok || !prefRes.content) return;
-                  const parsedRemote = JSON.parse(prefRes.content) as Partial<UserPreferences>;
-                  if (!parsedRemote || typeof parsedRemote !== 'object') return;
-                  if (Date.now() - lastLocalPreferencesWriteMsRef.current < 2500) return;
-                  const remoteTsMs =
-                    typeof parsedRemote.updatedAt === 'string'
-                      ? Date.parse(parsedRemote.updatedAt)
-                      : NaN;
-                  const localTsRaw = readStoredPreferencesUpdatedAt();
-                  const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
-                  const shouldApply =
-                    (Number.isFinite(remoteTsMs) &&
-                      (!Number.isFinite(localTsMs) || remoteTsMs >= localTsMs)) ||
-                    (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
-                  if (shouldApply) {
-                    applyRemoteSyncedPreferences(parsedRemote, parsedRemote.updatedAt ?? null);
+                }
+                if (
+                  favRes?.ok &&
+                  favRes.content &&
+                  Date.now() - lastLocalFavoritesWriteMsRef.current >= 2500
+                ) {
+                  try {
+                    const parsedFav = JSON.parse(favRes.content) as Record<string, unknown>;
+                    lastBridgeFavoritesRawRef.current = favRes.content;
+                    const activePrefs = preferencesRef.current ?? prefsNow;
+                    const mergedFav = mergeBridgeFavoritesSnapshot(
+                      parsedFav,
+                      libraryItemsRef.current.length > 0 ? libraryItemsRef.current : latestItems,
+                      resolveCalendarNotificationSettings(activePrefs),
+                      activePrefs.filmNotificationMode ?? 'favorites'
+                    );
+                    if (mergedFav.applied) {
+                      if (mergedFav.calendar.releases.length > 0) {
+                        applySeriesCalendarPayload(mergedFav.calendar);
+                      }
+                      if (mergedFav.filmStarts) {
+                        applyFilmStartsPayload(mergedFav.filmStarts);
+                      }
+                    }
+                  } catch {
+                    // Ungültige Remote-Favoriten ignorieren
                   }
-                })().catch(() => null);
-              }, 750);
+                }
+              })().catch(() => null);
 
               const latestBuf = readLocalOnboardingBuffer();
               if (
@@ -4534,6 +4721,14 @@ export default function App() {
           if (snapshot.savedCollections.length > 0) {
             setSavedCollections(snapshot.savedCollections);
           }
+          if (snapshot.calendarReleases && snapshot.calendarReleases.length > 0) {
+            calendarReleasesRef.current = snapshot.calendarReleases;
+            setCalendarReleases(snapshot.calendarReleases);
+          }
+          if (snapshot.filmStarts && snapshot.filmStarts.length > 0) {
+            filmStartsRef.current = snapshot.filmStarts;
+            setFilmStarts(snapshot.filmStarts);
+          }
         }
       }
       if (!silent && !hasWarmServerSnapshot) {
@@ -4543,15 +4738,101 @@ export default function App() {
       }
       const headers = { Authorization: `Bearer ${activeToken}` };
       const isCurrentSession = () => lastSyncedSessionTokenRef.current === activeToken;
+      const isTvRuntime =
+        typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+      const topVisibleSections = resolveTopVisibleHomeSections(
+        preferencesRef.current,
+        isTvRuntime,
+        6
+      );
+      const preloadRadarInPhase1 = !watchStateOnly && topVisibleSections.includes('duck_radar');
       try {
-        // Phase 1 (Sofort): Nur kritische Daten für den sichtbaren Bereich laden,
-        // damit Katalog, Hero-Empfehlung & Layout und sichtbare Cover nicht durch 10+ Hintergrund-Requests blockiert werden.
+        // Phase 1 (Sofort): Alle für den sichtbaren Bereich nötigen Daten (inkl. Empfehlungen und Enten-Radar, falls oben angeordnet) sofort parallel laden
         const recPromise = fetch('/api/nas/recommendations', { headers, cache: 'no-store' }).catch(
           () => null
         );
         const prefPromise = watchStateOnly
           ? Promise.resolve(null)
           : fetch('/api/nas/preferences', { headers, cache: 'no-store' }).catch(() => null);
+
+        const consumeServerCalendarPromise = (calPromiseArg: Promise<Response | null>) => {
+          void calPromiseArg
+            .then(async (calRes) => {
+              if (!isCurrentSession() || !calRes) return;
+              if (!calRes.ok) {
+                setCalendarError(
+                  classifyNetworkError(new HttpStatusError(calRes.status), 'Serienkalender')
+                );
+                return;
+              }
+              const calData = (await calRes.json()) as SeriesCalendarResponse;
+              if (!isCurrentSession()) return;
+              setCalendarError(null);
+              applySeriesCalendarPayload(calData);
+              if (libraryItemsRef.current.length > 0) {
+                writeServerViewSnapshot(currentUsernameRef.current ?? snapshotUsername, {
+                  items: libraryItemsRef.current,
+                  recommendations: recommendationsRef.current,
+                  savedCollections: savedCollectionsRef.current,
+                  calendarReleases: calendarReleasesRef.current,
+                  filmStarts: filmStartsRef.current,
+                });
+              }
+              const calAgeMs = calData.lastFetchedAt
+                ? Date.now() - Date.parse(calData.lastFetchedAt)
+                : Number.POSITIVE_INFINITY;
+              const calNeedsExtendedRefresh =
+                calData.releases.length === 0 ||
+                Number.isNaN(calAgeMs) ||
+                calAgeMs > 6 * 60 * 60 * 1000 ||
+                !hasExtendedSeriesCalendarCoverage(calData.releases);
+              if (!watchStateOnly && !batterySaverPauseSyncRef.current && calNeedsExtendedRefresh) {
+                void fetch('/api/nas/calendar/refresh', {
+                  method: 'POST',
+                  headers,
+                })
+                  .then(async (refreshRes) => {
+                    if (!isCurrentSession() || !refreshRes.ok) return;
+                    const freshCal = (await refreshRes.json()) as SeriesCalendarResponse;
+                    if (!isCurrentSession()) return;
+                    setCalendarError(null);
+                    applySeriesCalendarPayload(freshCal);
+                  })
+                  .catch(() => null);
+              }
+            })
+            .finally(() => {
+              if (isCurrentSession()) {
+                setCalendarLoading(false);
+              }
+            });
+        };
+
+        if (preloadRadarInPhase1) {
+          setCalendarLoading(true);
+          const phase1CalPromise = fetchWithTimeout(
+            '/api/nas/calendar',
+            { headers, cache: 'no-store' },
+            12000
+          ).catch((err) => {
+            if (isCurrentSession()) {
+              setCalendarError(classifyNetworkError(err, 'Serienkalender'));
+            }
+            return null;
+          });
+          consumeServerCalendarPromise(phase1CalPromise);
+          void loadFilmStarts(activeToken).then(() => {
+            if (isCurrentSession() && libraryItemsRef.current.length > 0) {
+              writeServerViewSnapshot(currentUsernameRef.current ?? snapshotUsername, {
+                items: libraryItemsRef.current,
+                recommendations: recommendationsRef.current,
+                savedCollections: savedCollectionsRef.current,
+                calendarReleases: calendarReleasesRef.current,
+                filmStarts: filmStartsRef.current,
+              });
+            }
+          });
+        }
 
         if (!silent && !recommendationsRef.current) {
           setRecommendationsLoading(true);
@@ -4583,6 +4864,8 @@ export default function App() {
                   items: libraryItemsRef.current,
                   recommendations: recData,
                   savedCollections: savedCollectionsRef.current,
+                  calendarReleases: calendarReleasesRef.current,
+                  filmStarts: filmStartsRef.current,
                 });
               }
             }
@@ -4698,6 +4981,8 @@ export default function App() {
             items: mappedItems,
             recommendations: recommendationsRef.current,
             savedCollections: savedCollectionsRef.current,
+            calendarReleases: calendarReleasesRef.current,
+            filmStarts: filmStartsRef.current,
           });
 
           // Sekundärer TMDB-Fetcher im Hintergrund für NAS-Einträge (nur Admin, verzögert nach Sichtbereich)
@@ -4791,7 +5076,7 @@ export default function App() {
           const statusPromise = fetch('/api/nas/status', { headers, cache: 'no-store' }).catch(
             () => null
           );
-          if (!watchStateOnly) {
+          if (!watchStateOnly && !preloadRadarInPhase1) {
             setCalendarLoading(true);
           }
           const statPromise = fetchWithTimeout('/api/nas/statistics', { headers, cache: 'no-store' }, 12000).catch(
@@ -4802,14 +5087,17 @@ export default function App() {
               return null;
             }
           );
-          const calPromise = watchStateOnly
-            ? Promise.resolve(null)
-            : fetchWithTimeout('/api/nas/calendar', { headers, cache: 'no-store' }, 12000).catch((err) => {
-                if (isCurrentSession()) {
-                  setCalendarError(classifyNetworkError(err, 'Serienkalender'));
-                }
-                return null;
-              });
+          const calPromise =
+            watchStateOnly || preloadRadarInPhase1
+              ? Promise.resolve(null)
+              : fetchWithTimeout('/api/nas/calendar', { headers, cache: 'no-store' }, 12000).catch(
+                  (err) => {
+                    if (isCurrentSession()) {
+                      setCalendarError(classifyNetworkError(err, 'Serienkalender'));
+                    }
+                    return null;
+                  }
+                );
           const syncPromise = watchStateOnly
             ? Promise.resolve(null)
             : fetch('/api/nas/sync/settings', { headers, cache: 'no-store' }).catch(() => null);
@@ -4826,8 +5114,18 @@ export default function App() {
             ? Promise.resolve(null)
             : fetch('/api/nas/playlists', { headers, cache: 'no-store' }).catch(() => null);
 
-          if (!silent) {
-            void loadFilmStarts(activeToken);
+          if (!silent && !preloadRadarInPhase1) {
+            void loadFilmStarts(activeToken).then(() => {
+              if (isCurrentSession() && libraryItemsRef.current.length > 0) {
+                writeServerViewSnapshot(currentUsernameRef.current ?? snapshotUsername, {
+                  items: libraryItemsRef.current,
+                  recommendations: recommendationsRef.current,
+                  savedCollections: savedCollectionsRef.current,
+                  calendarReleases: calendarReleasesRef.current,
+                  filmStarts: filmStartsRef.current,
+                });
+              }
+            });
           }
 
           void statusPromise.then(async (statusRes) => {
@@ -4836,6 +5134,7 @@ export default function App() {
               catalogUpdatedAt?: string | null;
               historyUpdatedAt?: string | null;
               preferencesUpdatedAt?: string | null;
+              favoritesUpdatedAt?: string | null;
             } | null;
             if (!isCurrentSession()) return;
             if (statusPayload?.catalogUpdatedAt) {
@@ -4846,6 +5145,9 @@ export default function App() {
             }
             if (statusPayload?.preferencesUpdatedAt) {
               lastKnownPreferencesUpdatedAtRef.current = statusPayload.preferencesUpdatedAt;
+            }
+            if (statusPayload?.favoritesUpdatedAt) {
+              lastKnownFavoritesUpdatedAtRef.current = statusPayload.favoritesUpdatedAt;
             }
           });
 
@@ -4866,47 +5168,9 @@ export default function App() {
             }
           });
 
-          void calPromise
-            .then(async (calRes) => {
-              if (!isCurrentSession() || !calRes) return;
-              if (!calRes.ok) {
-                setCalendarError(
-                  classifyNetworkError(new HttpStatusError(calRes.status), 'Serienkalender')
-                );
-                return;
-              }
-              const calData = (await calRes.json()) as SeriesCalendarResponse;
-              if (!isCurrentSession()) return;
-              setCalendarError(null);
-              applySeriesCalendarPayload(calData);
-              const calAgeMs = calData.lastFetchedAt
-                ? Date.now() - Date.parse(calData.lastFetchedAt)
-                : Number.POSITIVE_INFINITY;
-              const calNeedsExtendedRefresh =
-                calData.releases.length === 0 ||
-                Number.isNaN(calAgeMs) ||
-                calAgeMs > 6 * 60 * 60 * 1000 ||
-                !hasExtendedSeriesCalendarCoverage(calData.releases);
-              if (!watchStateOnly && !batterySaverPauseSyncRef.current && calNeedsExtendedRefresh) {
-                void fetch('/api/nas/calendar/refresh', {
-                  method: 'POST',
-                  headers,
-                })
-                  .then(async (refreshRes) => {
-                    if (!isCurrentSession() || !refreshRes.ok) return;
-                    const freshCal = (await refreshRes.json()) as SeriesCalendarResponse;
-                    if (!isCurrentSession()) return;
-                    setCalendarError(null);
-                    applySeriesCalendarPayload(freshCal);
-                  })
-                  .catch(() => null);
-              }
-            })
-            .finally(() => {
-              if (isCurrentSession()) {
-                setCalendarLoading(false);
-              }
-            });
+          if (!watchStateOnly && !preloadRadarInPhase1) {
+            consumeServerCalendarPromise(calPromise);
+          }
 
           void statPromise.then(async (statRes) => {
             if (!isCurrentSession() || !statRes) return;
@@ -4956,6 +5220,8 @@ export default function App() {
                 items: libraryItemsRef.current,
                 recommendations: recommendationsRef.current,
                 savedCollections: nextCols,
+                calendarReleases: calendarReleasesRef.current,
+                filmStarts: filmStartsRef.current,
               });
             }
           });
@@ -5065,7 +5331,13 @@ export default function App() {
         }
       }
     },
-    [abortToNasConfigLogin, loadFilmStarts]
+    [
+      abortToNasConfigLogin,
+      applyFilmStartsPayload,
+      applyRemoteSyncedPreferences,
+      applySeriesCalendarPayload,
+      loadFilmStarts,
+    ]
   );
 
   const handleRetryLibraryLoad = useCallback(async () => {
@@ -5408,6 +5680,10 @@ export default function App() {
       lastKnownCatalogUpdatedAtRef.current = null;
       lastKnownHistoryUpdatedAtRef.current = null;
       lastKnownPreferencesUpdatedAtRef.current = null;
+      lastKnownFavoritesUpdatedAtRef.current = null;
+      lastLocalFavoritesWriteMsRef.current = 0;
+      lastBridgePrefsRawRef.current = null;
+      lastBridgeFavoritesRawRef.current = null;
       hasLoadedInitialServerDataRef.current = false;
       lastBridgeRemoteSyncAtRef.current = 0;
     }
@@ -5492,6 +5768,54 @@ export default function App() {
     [applyRemoteSyncedPreferences]
   );
 
+  const refreshServerFavoritesSilently = useCallback(
+    async (activeToken: string, expectedUpdatedAt?: string | null) => {
+      if (!activeToken || isLocalFallbackToken(activeToken)) return;
+      if (Date.now() - lastLocalFavoritesWriteMsRef.current < 1200) {
+        if (expectedUpdatedAt) {
+          lastKnownFavoritesUpdatedAtRef.current = expectedUpdatedAt;
+        }
+        return;
+      }
+      if (serverFavoritesRefreshInFlightRef.current) return;
+      serverFavoritesRefreshInFlightRef.current = true;
+      const reqHeaders = { Authorization: `Bearer ${activeToken}` };
+      try {
+        const [calRes, filmRes, notifRes] = await Promise.all([
+          fetch('/api/nas/calendar', { headers: reqHeaders, cache: 'no-store' }).catch(() => null),
+          fetch('/api/nas/filmstarts', { headers: reqHeaders, cache: 'no-store' }).catch(
+            () => null
+          ),
+          fetch('/api/nas/notifications', { headers: reqHeaders, cache: 'no-store' }).catch(
+            () => null
+          ),
+        ]);
+        if (calRes?.ok) {
+          const calData = (await calRes.json()) as SeriesCalendarResponse;
+          applySeriesCalendarPayload(calData);
+        }
+        if (filmRes?.ok) {
+          const filmData = (await filmRes.json()) as FilmStartsResponse;
+          applyFilmStartsPayload(filmData);
+        }
+        if (notifRes?.ok) {
+          const notifData = (await notifRes.json()) as { alerts?: NasNotification[] };
+          if (Array.isArray(notifData.alerts)) {
+            setNotifications(notifData.alerts);
+          }
+        }
+        if (expectedUpdatedAt) {
+          lastKnownFavoritesUpdatedAtRef.current = expectedUpdatedAt;
+        }
+      } catch {
+        // Hintergrund-Sync toleriert temporäre Lesefehler
+      } finally {
+        serverFavoritesRefreshInFlightRef.current = false;
+      }
+    },
+    [applyFilmStartsPayload, applySeriesCalendarPayload]
+  );
+
   const syncServerIfRevisionChanged = useCallback(
     (
       activeToken: string,
@@ -5501,7 +5825,9 @@ export default function App() {
       nextPreferencesTs?: string | null,
       forcePrefsRefresh = false,
       watchStateOnlyHint = false,
-      bypassIdleGuard = false
+      bypassIdleGuard = false,
+      nextFavoritesTs?: string | null,
+      forceFavoritesRefresh = false
     ) => {
       if (!activeToken || isLocalFallbackToken(activeToken)) return;
       const hasBaseline = hasLoadedInitialServerDataRef.current;
@@ -5519,21 +5845,37 @@ export default function App() {
         nextPreferencesTs &&
           nextPreferencesTs !== lastKnownPreferencesUpdatedAtRef.current
       );
+      const favoritesChanged = Boolean(
+        nextFavoritesTs &&
+          (hasBaseline || lastKnownFavoritesUpdatedAtRef.current !== null) &&
+          nextFavoritesTs !== lastKnownFavoritesUpdatedAtRef.current
+      );
       if (nextCatalogTs) {
         lastKnownCatalogUpdatedAtRef.current = nextCatalogTs;
       }
       if (nextHistoryTs) {
         lastKnownHistoryUpdatedAtRef.current = nextHistoryTs;
       }
+      if (nextFavoritesTs && !favoritesChanged && !forceFavoritesRefresh) {
+        lastKnownFavoritesUpdatedAtRef.current = nextFavoritesTs;
+      }
       if (forceRefresh || catalogChanged || historyChanged) {
         const useFastWatchSync =
           !catalogChanged && (watchStateOnlyHint || (historyChanged && !forceRefresh));
         triggerSilentServerSync(activeToken, useFastWatchSync, bypassIdleGuard);
-      } else if (forcePrefsRefresh || prefsChanged) {
+      }
+      if (forcePrefsRefresh || prefsChanged) {
         void refreshServerPreferencesSilently(activeToken, nextPreferencesTs ?? null);
       }
+      if (forceFavoritesRefresh || favoritesChanged) {
+        void refreshServerFavoritesSilently(activeToken, nextFavoritesTs ?? null);
+      }
     },
-    [refreshServerPreferencesSilently, triggerSilentServerSync]
+    [
+      refreshServerFavoritesSilently,
+      refreshServerPreferencesSilently,
+      triggerSilentServerSync,
+    ]
   );
 
   const resolveLiveBridgeTargetAndRoot = useCallback(
@@ -5772,7 +6114,7 @@ export default function App() {
       bridgeRemoteSyncInFlightRef.current = true;
       lastBridgeRemoteSyncAtRef.current = nowMs;
       try {
-        const [catRes, histResPrimary, walRes, prefResPrimary] = await Promise.all([
+        const [catRes, histResPrimary, walRes, prefResPrimary, favResPrimary] = await Promise.all([
           readFileFromNasBridge({
             ...bridgeTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
@@ -5788,6 +6130,10 @@ export default function App() {
           readFileFromNasBridge({
             ...bridgeTarget,
             targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
+          }).catch(() => null),
+          readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/favorites-${safeBridgeUser}.json`,
           }).catch(() => null),
         ]);
 
@@ -5807,17 +6153,27 @@ export default function App() {
           }).catch(() => null);
         }
 
+        let favRes = favResPrimary;
+        if ((!favRes?.ok || !favRes.content) && safeBridgeUser !== effectiveUsername) {
+          favRes = await readFileFromNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/favorites-${effectiveUsername}.json`,
+          }).catch(() => null);
+        }
+
         const catRaw = catRes?.ok && catRes.content ? catRes.content : null;
         const histRaw = histRes?.ok && histRes.content ? histRes.content : null;
         const walRaw = walRes?.ok && walRes.content ? walRes.content : null;
         const prefRaw = prefRes?.ok && prefRes.content ? prefRes.content : null;
+        const favRaw = favRes?.ok && favRes.content ? favRes.content : null;
 
         const catChanged = catRaw !== null && catRaw !== lastBridgeCatalogRawRef.current;
         const histChanged = histRaw !== null && histRaw !== lastBridgeHistoryRawRef.current;
         const walChanged = walRaw !== null && walRaw !== lastBridgeWalRawRef.current;
         const prefChanged = prefRaw !== null && prefRaw !== lastBridgePrefsRawRef.current;
+        const favChanged = favRaw !== null && favRaw !== lastBridgeFavoritesRawRef.current;
 
-        if (!catChanged && !histChanged && !walChanged && !prefChanged) {
+        if (!catChanged && !histChanged && !walChanged && !prefChanged && !favChanged) {
           return;
         }
 
@@ -5837,6 +6193,7 @@ export default function App() {
               const localTsRaw = readStoredPreferencesUpdatedAt();
               const localTsMs = localTsRaw ? Date.parse(localTsRaw) : NaN;
               const shouldApply =
+                !localTsRaw ||
                 (Number.isFinite(remoteTsMs) &&
                   (!Number.isFinite(localTsMs) || remoteTsMs > localTsMs)) ||
                 (!Number.isFinite(remoteTsMs) && !Number.isFinite(localTsMs));
@@ -5849,6 +6206,38 @@ export default function App() {
             }
           } catch {
             // Ungültige Remote-Preferences ignorieren
+          }
+        }
+
+        if (
+          favChanged &&
+          favRaw &&
+          Date.now() - lastLocalFavoritesWriteMsRef.current >= 2500
+        ) {
+          try {
+            const parsedRemoteFav = JSON.parse(favRaw) as Record<string, unknown>;
+            lastBridgeFavoritesRawRef.current = favRaw;
+            const activePrefs = preferencesRef.current;
+            const currentLib =
+              libraryItemsRef.current.length > 0
+                ? libraryItemsRef.current
+                : groupAndNormalizeNasCatalog(readLocalBridgeCatalog()).items;
+            const mergedFav = mergeBridgeFavoritesSnapshot(
+              parsedRemoteFav,
+              currentLib,
+              resolveCalendarNotificationSettings(activePrefs),
+              activePrefs.filmNotificationMode ?? 'favorites'
+            );
+            if (mergedFav.applied) {
+              if (mergedFav.calendar.releases.length > 0) {
+                applySeriesCalendarPayload(mergedFav.calendar);
+              }
+              if (mergedFav.filmStarts) {
+                applyFilmStartsPayload(mergedFav.filmStarts);
+              }
+            }
+          } catch {
+            // Ungültige Remote-Favoriten ignorieren
           }
         }
 
@@ -5957,6 +6346,8 @@ export default function App() {
       token,
       resolveLiveBridgeTargetAndRoot,
       applyRemoteSyncedPreferences,
+      applySeriesCalendarPayload,
+      applyFilmStartsPayload,
     ]
   );
 
@@ -5981,6 +6372,7 @@ export default function App() {
           catalogUpdatedAt?: string | null;
           historyUpdatedAt?: string | null;
           preferencesUpdatedAt?: string | null;
+          favoritesUpdatedAt?: string | null;
           assistantAvatarUrl?: string;
           smartHomeState?: SmartHomeRemoteState;
           serverTime?: string;
@@ -6003,7 +6395,9 @@ export default function App() {
           data.preferencesUpdatedAt,
           false,
           false,
-          bypassIdleGuard
+          bypassIdleGuard,
+          data.favoritesUpdatedAt,
+          false
         );
         return true;
       } catch {
@@ -6562,6 +6956,7 @@ export default function App() {
             catalogUpdatedAt?: string | null;
             historyUpdatedAt?: string | null;
             preferencesUpdatedAt?: string | null;
+            favoritesUpdatedAt?: string | null;
             assistantAvatarUrl?: string;
             smartHomeState?: SmartHomeRemoteState;
             remoteState?: SmartHomeRemoteState;
@@ -6627,12 +7022,15 @@ export default function App() {
             msg.type === 'nas:history_updated' ||
             msg.type === 'nas:scan_completed';
           const isExplicitPreferencesPush = msg.type === 'nas:preferences_updated';
+          const isExplicitFavoritesPush = msg.type === 'nas:favorites_updated';
           if (
             msg.catalogUpdatedAt ||
             msg.historyUpdatedAt ||
             msg.preferencesUpdatedAt ||
+            msg.favoritesUpdatedAt ||
             isExplicitCatalogOrHistoryPush ||
-            isExplicitPreferencesPush
+            isExplicitPreferencesPush ||
+            isExplicitFavoritesPush
           ) {
             syncServerIfRevisionChanged(
               token,
@@ -6641,7 +7039,10 @@ export default function App() {
               isExplicitCatalogOrHistoryPush,
               msg.preferencesUpdatedAt,
               isExplicitPreferencesPush,
-              isExplicitHistoryOnlyPush
+              isExplicitHistoryOnlyPush,
+              false,
+              msg.favoritesUpdatedAt,
+              isExplicitFavoritesPush
             );
           }
 
@@ -6889,7 +7290,15 @@ export default function App() {
   // Bei Ansichtswechsel (z. B. Startseite <-> Statistik / Verlauf <-> Profil) frischen Abgleich anstoßen
   useEffect(() => {
     if (!token) return;
-    if (section !== 'library' && section !== 'statistics' && section !== 'profile') return;
+    if (
+      section !== 'library' &&
+      section !== 'statistics' &&
+      section !== 'profile' &&
+      section !== 'calendar' &&
+      section !== 'filmstarts'
+    ) {
+      return;
+    }
     if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
     const now = Date.now();
     if (now - lastNavSyncTriggerMsRef.current < 2500) return;
@@ -7840,9 +8249,14 @@ export default function App() {
     lastKnownCatalogUpdatedAtRef.current = null;
     lastKnownHistoryUpdatedAtRef.current = null;
     lastKnownPreferencesUpdatedAtRef.current = null;
+    lastKnownFavoritesUpdatedAtRef.current = null;
     hasLoadedInitialServerDataRef.current = false;
     lastLocalPreferencesWriteMsRef.current = 0;
+    lastLocalFavoritesWriteMsRef.current = 0;
+    lastBridgePrefsRawRef.current = null;
+    lastBridgeFavoritesRawRef.current = null;
     persistStoredPreferencesUpdatedAt(null);
+    saveBridgeFavoritesUpdatedAt(null);
     userRoleRef.current = null;
     setExplicitLogoutFlag(true);
     setNasLoginRedirectError(null);
@@ -10593,11 +11007,62 @@ export default function App() {
     }
   };
 
+  const persistBridgePreferencesToNas = useCallback(
+    async (nextPrefs: UserPreferences) => {
+      const updatedAt = nextPrefs.updatedAt || new Date().toISOString();
+      persistStoredPreferencesUpdatedAt(updatedAt);
+      const serialized = JSON.stringify(nextPrefs, null, 2);
+      lastBridgePrefsRawRef.current = serialized;
+      try {
+        const { bridgeTarget, backendRoot, safeBridgeUser, roomKey } =
+          await resolveLiveBridgeTargetAndRoot(true);
+        if (bridgeTarget) {
+          await writeFileToNasBridge({
+            ...bridgeTarget,
+            targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
+            content: serialized,
+            contentType: 'application/json; charset=utf-8',
+          }).catch(() => null);
+        }
+        notifyBridgePeers('bridge:preferences_updated', { updatedAt }, { roomKey });
+      } catch {
+        // Hintergrund-Write toleriert Offline-Phase
+      }
+    },
+    [notifyBridgePeers, resolveLiveBridgeTargetAndRoot]
+  );
+
+  const persistBridgeFavoritesToNas = useCallback(async () => {
+    const snap = readBridgeFavoritesSnapshot();
+    const serialized = JSON.stringify(snap, null, 2);
+    lastBridgeFavoritesRawRef.current = serialized;
+    try {
+      const { bridgeTarget, backendRoot, safeBridgeUser, roomKey } =
+        await resolveLiveBridgeTargetAndRoot(true);
+      if (bridgeTarget) {
+        await writeFileToNasBridge({
+          ...bridgeTarget,
+          targetPath: `${backendRoot}/config/favorites-${safeBridgeUser}.json`,
+          content: serialized,
+          contentType: 'application/json; charset=utf-8',
+        }).catch(() => null);
+      }
+      notifyBridgePeers(
+        'bridge:favorites_updated',
+        { updatedAt: snap.updatedAt },
+        { roomKey }
+      );
+    } catch {
+      // Hintergrund-Write toleriert Offline-Phase
+    }
+  }, [notifyBridgePeers, resolveLiveBridgeTargetAndRoot]);
+
   const handleToggleFavorite = async (
     seriesTitle: string,
     action: 'pin' | 'mute' | 'auto'
   ) => {
     if (!token) return;
+    lastLocalFavoritesWriteMsRef.current = Date.now();
     if (isLocalFallbackToken(token)) {
       const next = toggleSeriesFavoriteBridge(
         seriesTitle,
@@ -10606,6 +11071,7 @@ export default function App() {
         resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
+      void persistBridgeFavoritesToNas();
       return;
     }
     const res = await fetch('/api/nas/calendar/favorite', {
@@ -10663,6 +11129,7 @@ export default function App() {
 
   const handleAddManualSeries = async (input: ManualSeriesInput) => {
     if (!token) return;
+    lastLocalFavoritesWriteMsRef.current = Date.now();
     if (isLocalFallbackToken(token)) {
       const next = addManualSeriesBridge(
         input,
@@ -10670,6 +11137,7 @@ export default function App() {
         resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
+      void persistBridgeFavoritesToNas();
       return;
     }
     const res = await fetch('/api/nas/calendar/manual-series', {
@@ -10685,6 +11153,7 @@ export default function App() {
 
   const handleDeleteManualSeries = async (releaseId: string) => {
     if (!token) return;
+    lastLocalFavoritesWriteMsRef.current = Date.now();
     if (isLocalFallbackToken(token)) {
       const next = deleteManualSeriesBridge(
         releaseId,
@@ -10692,6 +11161,7 @@ export default function App() {
         resolveCalendarNotificationSettings(preferences)
       );
       applySeriesCalendarPayload(next);
+      void persistBridgeFavoritesToNas();
       return;
     }
     const res = await fetch(`/api/nas/calendar/manual-series/${encodeURIComponent(releaseId)}`, {
@@ -10703,25 +11173,6 @@ export default function App() {
       applySeriesCalendarPayload(data);
     }
   };
-
-  const persistBridgePreferencesToNas = useCallback(
-    (nextPrefs: UserPreferences) => {
-      if (!activeBridgeTarget || !user?.username) return;
-      const backendRoot = (effectiveSyncedBackendPath || '/EntenCenter-Backend').replace(
-        /\/+$/,
-        ''
-      );
-      const safeBridgeUser =
-        user.username.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
-      void writeFileToNasBridge({
-        ...activeBridgeTarget,
-        targetPath: `${backendRoot}/config/preferences-${safeBridgeUser}.json`,
-        content: JSON.stringify(nextPrefs, null, 2),
-        contentType: 'application/json; charset=utf-8',
-      }).catch(() => null);
-    },
-    [activeBridgeTarget, effectiveSyncedBackendPath, user?.username]
-  );
 
   const handleUpdateCalendarNotificationScopes = async (
     nextScopes: CalendarNotificationSettings
@@ -10738,9 +11189,10 @@ export default function App() {
         calendarNotificationMode: legacyMode,
         updatedAt: nowIso,
       };
+      persistStoredPreferencesUpdatedAt(nowIso);
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
-      persistBridgePreferencesToNas(updatedPrefs);
+      void persistBridgePreferencesToNas(updatedPrefs);
       const next = readCachedSeriesCalendarBridge(libraryItems, nextScopes);
       applySeriesCalendarPayload(next);
       return;
@@ -10758,6 +11210,7 @@ export default function App() {
       const savedPrefs = (await res.json()) as UserPreferences;
       if (savedPrefs.updatedAt) {
         lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
+        persistStoredPreferencesUpdatedAt(savedPrefs.updatedAt);
       }
       persistStoredPreferences(savedPrefs);
       setPreferences(savedPrefs);
@@ -10779,9 +11232,10 @@ export default function App() {
         filmNotificationMode: mode,
         updatedAt: nowIso,
       };
+      persistStoredPreferencesUpdatedAt(nowIso);
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
-      persistBridgePreferencesToNas(updatedPrefs);
+      void persistBridgePreferencesToNas(updatedPrefs);
       const next = readCachedFilmstartsBridge(libraryItems, mode);
       if (next) {
         applyFilmStartsPayload(next);
@@ -10797,6 +11251,7 @@ export default function App() {
       const savedPrefs = (await res.json()) as UserPreferences;
       if (savedPrefs.updatedAt) {
         lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
+        persistStoredPreferencesUpdatedAt(savedPrefs.updatedAt);
       }
       persistStoredPreferences(savedPrefs);
       setPreferences(savedPrefs);
@@ -10810,18 +11265,20 @@ export default function App() {
 
   const handleUpdateEntenPlayerPreferences = useCallback(
     async (patch: Partial<UserPreferences>): Promise<boolean> => {
+      const nowIso = new Date().toISOString();
       const updatedPrefs: UserPreferences = {
         ...preferencesRef.current,
         ...patch,
-        updatedAt: new Date().toISOString(),
+        updatedAt: nowIso,
       };
       preferencesRef.current = updatedPrefs;
       lastLocalPreferencesWriteMsRef.current = Date.now();
+      persistStoredPreferencesUpdatedAt(nowIso);
       persistStoredPreferences(updatedPrefs);
       setPreferences(updatedPrefs);
       if (!token) return true;
       if (isLocalFallbackToken(token)) {
-        persistBridgePreferencesToNas(updatedPrefs);
+        void persistBridgePreferencesToNas(updatedPrefs);
         return true;
       }
       try {
@@ -10834,6 +11291,7 @@ export default function App() {
           const savedPrefs = (await res.json()) as UserPreferences;
           if (savedPrefs.updatedAt) {
             lastKnownPreferencesUpdatedAtRef.current = savedPrefs.updatedAt;
+            persistStoredPreferencesUpdatedAt(savedPrefs.updatedAt);
           }
           preferencesRef.current = savedPrefs;
           persistStoredPreferences(savedPrefs);
@@ -10930,6 +11388,7 @@ export default function App() {
     action: 'pin' | 'unpin' | 'mute'
   ) => {
     if (!token) return;
+    lastLocalFavoritesWriteMsRef.current = Date.now();
     if (isLocalFallbackToken(token)) {
       const data = toggleFilmFavoriteBridge(
         filmTitle,
@@ -10938,6 +11397,7 @@ export default function App() {
         preferences.filmNotificationMode ?? 'favorites'
       );
       applyFilmStartsPayload(data);
+      void persistBridgeFavoritesToNas();
       return;
     }
     const res = await fetch('/api/nas/filmstarts/favorite', {
@@ -15216,6 +15676,9 @@ export default function App() {
                   resolveCalendarNotificationSettings(preferences).newEpisodesScope
                 }
                 onUpdateNotificationScopes={handleUpdateCalendarNotificationScopes}
+                onUpdateDisplaySettings={(nextDisplay) => {
+                  void handleUpdateEntenPlayerPreferences({ calendarDisplaySettings: nextDisplay });
+                }}
                 onRefreshFromInternet={handleRefreshSeriesCalendar}
                 onToggleFavorite={handleToggleFavorite}
                 onSimulateReleaseNow={handleSimulateReleaseNow}
@@ -15345,13 +15808,29 @@ export default function App() {
                   setUser(updatedUser);
                   void loadAllNasData(newToken);
                 }}
-                onPreferencesUpdated={(updatedPrefs) => {
+                onPreferencesUpdated={(updatedPrefs, opts) => {
                   lastLocalPreferencesWriteMsRef.current = Date.now();
                   if (updatedPrefs.updatedAt) {
                     lastKnownPreferencesUpdatedAtRef.current = updatedPrefs.updatedAt;
+                    persistStoredPreferencesUpdatedAt(updatedPrefs.updatedAt);
+                  }
+                  if (updatedPrefs.calendarDisplaySettings) {
+                    saveStoredCalendarDisplaySettings(updatedPrefs.calendarDisplaySettings);
                   }
                   persistStoredPreferences(updatedPrefs);
                   setPreferences(updatedPrefs);
+                  if (opts?.remoteCommitted && isLocalFallbackToken(token)) {
+                    lastBridgePrefsRawRef.current = JSON.stringify(updatedPrefs, null, 2);
+                    void resolveLiveBridgeTargetAndRoot(false)
+                      .then(({ roomKey }) => {
+                        notifyBridgePeers(
+                          'bridge:preferences_updated',
+                          { updatedAt: updatedPrefs.updatedAt ?? new Date().toISOString() },
+                          { roomKey }
+                        );
+                      })
+                      .catch(() => null);
+                  }
                 }}
                 onRefreshRecommendations={refreshRecommendationsSilently}
                 libraryItems={libraryItems}

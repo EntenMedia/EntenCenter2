@@ -247,7 +247,10 @@ interface ProfileViewProps {
   onUpdateSyncMode: (nextMode: SyncMode) => Promise<void> | void;
   onRunNasScan: () => Promise<void> | void;
   onProfileUpdated: (newToken: string, updatedUser: NasUser) => void;
-  onPreferencesUpdated: (updated: UserPreferences) => void;
+  onPreferencesUpdated: (
+    updated: UserPreferences,
+    options?: { remoteCommitted?: boolean }
+  ) => void;
   onRefreshRecommendations?: () => Promise<void> | void;
   libraryItems?: NasMediaItem[];
   smartHomeState?: SmartHomeRemoteState | null;
@@ -2385,7 +2388,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       updatedAt: new Date().toISOString(),
     };
     // Sofort lokal anwenden für unmittelbares visuelles Feedback
-    onPreferencesUpdated(stampedPrefs);
+    onPreferencesUpdated(stampedPrefs, { remoteCommitted: false });
     setPrefsError(null);
     if (isLocalFallbackToken(token)) {
       const { backendRoot, target } = resolveProfileBridgeContext();
@@ -2406,6 +2409,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             );
             return;
           }
+          onPreferencesUpdated(stampedPrefs, { remoteCommitted: true });
           setPrefsNotice(`${noticeText} (Auf NAS & Gerät gespeichert)`);
         } catch {
           setPrefsError(
@@ -2434,7 +2438,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         return;
       }
       const saved = (await res.json()) as UserPreferences;
-      onPreferencesUpdated(saved);
+      onPreferencesUpdated(saved, { remoteCommitted: true });
       setPrefsNotice(noticeText);
     } catch {
       setPrefsError('Verbindung zum NAS beim Speichern der Darstellung fehlgeschlagen.');

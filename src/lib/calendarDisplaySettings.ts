@@ -138,7 +138,10 @@ export function matchesSeriesCalendarCategoryDisplay(
 
 export function useCalendarDisplaySettings(): [
   CalendarCategoryDisplaySettings,
-  (category: CalendarDisplayCategoryKey, scope: CalendarDisplayScope) => void,
+  (
+    category: CalendarDisplayCategoryKey,
+    scope: CalendarDisplayScope
+  ) => CalendarCategoryDisplaySettings,
 ] {
   const [settings, setSettings] = useState<CalendarCategoryDisplaySettings>(() =>
     readStoredCalendarDisplaySettings()
@@ -168,10 +171,11 @@ export function useCalendarDisplaySettings(): [
 
   const updateCategoryScope = useCallback(
     (category: CalendarDisplayCategoryKey, scope: CalendarDisplayScope) => {
-      setSettings((prev) => {
-        if (prev[category] === scope) return prev;
-        return saveStoredCalendarDisplaySettings({ ...prev, [category]: scope });
-      });
+      const prev = readStoredCalendarDisplaySettings();
+      if (prev[category] === scope) return prev;
+      const saved = saveStoredCalendarDisplaySettings({ ...prev, [category]: scope });
+      setSettings(saved);
+      return saved;
     },
     []
   );
