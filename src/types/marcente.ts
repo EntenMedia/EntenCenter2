@@ -1278,6 +1278,7 @@ export interface UserPreferences {
   filmNotificationMode?: FilmNotificationMode;
   batterySaver?: BatterySaverConfig;
   photoSlideshow?: PhotoSlideshowOptions;
+  googleTvSelectedChannels?: HomeRowKey[];
   updatedAt?: string;
 }
 
@@ -1452,6 +1453,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
     musicVolume: 0.75,
     albumSoundtracks: {},
   },
+  googleTvSelectedChannels: [],
 };
 
 export interface NasStorageStats {
@@ -2690,4 +2692,200 @@ export function normalizePhotoSlideshowOptions(
     albumSoundtracks,
   };
 }
+
+export const GOOGLE_TV_MAX_CHANNELS = 4;
+export const GOOGLE_TV_MIN_CARDS = 10;
+export const GOOGLE_TV_MAX_CARDS = 20;
+
+export const GOOGLE_TV_NON_PUBLISHABLE_ROW_KEYS: ReadonlySet<HomeRowKey> = new Set<HomeRowKey>([
+  'tv_spotlight',
+  'ask_duck',
+  'quick_tiles',
+  'continue',
+]);
+
+export const HOME_ROW_TEXT_META: Record<
+  HomeRowKey,
+  {
+    label: string;
+    description: string;
+  }
+> = {
+  tv_spotlight: {
+    label: 'TV-Spotlight / Weiterschauen',
+    description: 'Große TV-Bühne mit direktem Fortsetzen & Details',
+  },
+  ask_duck: {
+    label: 'Frag die Ente',
+    description: 'Komplexe KI- & Sprachsuche über das gesamte NAS-Archiv',
+  },
+  recommendations: {
+    label: 'Dein Enten Assistent empfiehlt',
+    description: 'KI-Empfehlungen & Spotlight-Slider nach deinem Sehverhalten',
+  },
+  duck_radar: {
+    label: 'Enten-Radar',
+    description: 'Slider mit Serienstarts, neuen Folgen & Filmstarts',
+  },
+  quick_tiles: {
+    label: 'Schnellstart-Rubriken (Design 3)',
+    description: 'Schnellstart-Kacheln (Filme, Serien, Watchlist, Musik, …) in Design 3',
+  },
+  movie: {
+    label: 'Filme',
+    description: 'Kino & Dokus direkt vom NAS',
+  },
+  series: {
+    label: 'Serien',
+    description: 'Serien mit Staffeln & Episoden',
+  },
+  continue: {
+    label: 'Weiterschauen',
+    description: 'Angefangene Filme & begonnene Serien',
+  },
+  recent: {
+    label: 'Zuletzt angesehen',
+    description: 'Dein aktueller NAS-Wiedergabeverlauf',
+  },
+  watchlist: {
+    label: 'Watchlist',
+    description: 'Für später vorgemerkte Filme & Serien',
+  },
+  recently_added: {
+    label: 'Zuletzt hinzugefügt',
+    description: 'Neu zum NAS-Archiv hinzugefügte Titel & Dateien',
+  },
+  image: {
+    label: 'Bilder',
+    description: 'Alle Bilddateien (JPG, PNG, RAW) auf dem NAS',
+  },
+  music: {
+    label: 'Musik',
+    description: 'MP3, FLAC & andere Audiodateien auf dem NAS',
+  },
+  video: {
+    label: 'Video',
+    description: 'Alle Videos außerhalb von Filmen & Serien',
+  },
+  other: {
+    label: 'Sonstiges',
+    description: 'PDFs, Handbücher, Archive & Dokumente',
+  },
+};
+
+export interface GoogleTvRubricDescriptor {
+  key: HomeRowKey;
+  label: string;
+  description: string;
+}
+
+export function getGoogleTvEligibleRubrics(order?: HomeRowKey[]): GoogleTvRubricDescriptor[] {
+  const sourceOrder = Array.isArray(order) && order.length > 0 ? order : DEFAULT_HOME_ROW_ORDER;
+  const seen = new Set<HomeRowKey>();
+  const result: GoogleTvRubricDescriptor[] = [];
+
+  for (const key of sourceOrder) {
+    if (GOOGLE_TV_NON_PUBLISHABLE_ROW_KEYS.has(key) || seen.has(key)) continue;
+    const meta = HOME_ROW_TEXT_META[key];
+    if (!meta) continue;
+    seen.add(key);
+    result.push({ key, label: meta.label, description: meta.description });
+  }
+  for (const key of DEFAULT_HOME_ROW_ORDER) {
+    if (GOOGLE_TV_NON_PUBLISHABLE_ROW_KEYS.has(key) || seen.has(key)) continue;
+    const meta = HOME_ROW_TEXT_META[key];
+    if (!meta) continue;
+    seen.add(key);
+    result.push({ key, label: meta.label, description: meta.description });
+  }
+  return result;
+}
+
+export function normalizeGoogleTvSelectedChannels(
+  raw?: unknown,
+  blockedRubrics?: ReadonlyArray<HomeRowKey>
+): HomeRowKey[] {
+  if (!Array.isArray(raw)) return [];
+  const validKeys = new Set<HomeRowKey>(getGoogleTvEligibleRubrics().map((r) => r.key));
+  const blockedSet = new Set<HomeRowKey>(blockedRubrics ?? []);
+  const seen = new Set<HomeRowKey>();
+  const out: HomeRowKey[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const key = entry as HomeRowKey;
+    if (!validKeys.has(key) || blockedSet.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+    if (out.length >= GOOGLE_TV_MAX_CHANNELS) break;
+  }
+  return out;
+}
+
+export interface GoogleTvChannelCard {
+  mediaId: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  coverUrl: string;
+  kind: MediaKind;
+  season?: number;
+  episode?: number;
+  lastEngagementMs?: number;
+}
+
+export interface GoogleTvChannelPayload {
+  channelKey: HomeRowKey;
+  channelTitle: string;
+  cards: GoogleTvChannelCard[];
+}
+
+export interface GoogleTvDeviceRecord {
+  deviceId: string;
+  deviceName: string;
+  deviceKind: 'tv' | 'tablet' | 'mobile' | 'desktop';
+  isTv: boolean;
+  lastSeenAt: string;
+  firstSetupByUsername: string | null;
+  priorityUsername: string | null;
+  priorityAutoAssigned: boolean;
+  publishedChannelKeys: HomeRowKey[];
+  publishedChannelLabels: string[];
+  publishedAt: string | null;
+  updatedAt: string;
+}
+
+export interface GoogleTvNativeChannelStatus {
+  supported: boolean;
+  isTv: boolean;
+  browsableChannelKeys: string[];
+  pendingApprovalKeys: string[];
+  declinedChannelKeys: string[];
+  syncState: string;
+  lastSyncedAtMs: number;
+}
+
+export interface GoogleTvStateResponse {
+  device: GoogleTvDeviceRecord;
+  priorityUsername: string | null;
+  priorityDisplayName: string | null;
+  priorityUserFskLimit: FskLevel;
+  priorityAutoAssigned: boolean;
+  effectiveChannels: HomeRowKey[];
+  blockedRubrics: HomeRowKey[];
+  priorityWatchlistIds?: string[];
+  priorityHistoryMap?: Record<string, { watchedMinutes: number; updatedAt: string | null; currentEpisode?: EpisodeInfo }>;
+}
+
+export interface AdminGoogleTvOverviewResponse {
+  devices: GoogleTvDeviceRecord[];
+  blockedRubrics: HomeRowKey[];
+  users: Array<{
+    username: string;
+    displayName: string;
+    role: 'admin' | 'family';
+    fskLimit: FskLevel;
+    googleTvSelectedChannels: HomeRowKey[];
+  }>;
+}
+
 

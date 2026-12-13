@@ -91,6 +91,9 @@ import {
   DiscoveredNasDevice,
   DiscoveredNasService,
   DuckAssistantToneStyle,
+  GOOGLE_TV_MAX_CHANNELS,
+  GoogleTvNativeChannelStatus,
+  GoogleTvStateResponse,
   HomeRowKey,
   HomeToggleKey,
   NAS_PROTOCOL_CATALOG,
@@ -104,9 +107,11 @@ import {
   SyncMode,
   ThemePresetId,
   UserPreferences,
+  getGoogleTvEligibleRubrics,
   normalizeDesign3CategoryColors,
   normalizeDuckAssistantOpeningWord,
   normalizeDuckAssistantToneStyle,
+  normalizeGoogleTvSelectedChannels,
 } from '../types/marcente';
 import {
   type BatterySaverStatus,
@@ -256,6 +261,11 @@ interface ProfileViewProps {
       onProgress?: (stepLabel: string, percent: number) => void;
     }
   ) => Promise<{ restoredCategories: string[]; warning?: string | null }>;
+  googleTvBlockedRubrics?: HomeRowKey[];
+  googleTvDeviceState?: GoogleTvStateResponse | null;
+  googleTvNativeStatus?: GoogleTvNativeChannelStatus | null;
+  onRequestGoogleTvChannelConfirmation?: (channelKey: HomeRowKey) => void;
+  onGoogleTvChannelsUpdated?: (nextChannels: HomeRowKey[]) => void;
 }
 
 const THEME_OPTIONS: Array<{
@@ -569,6 +579,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   batterySaverStatus,
   onCollectBackupRestoreData,
   onRestoreBackupPayload,
+  googleTvBlockedRubrics = [],
+  googleTvDeviceState = null,
+  googleTvNativeStatus = null,
+  onRequestGoogleTvChannelConfirmation,
+  onGoogleTvChannelsUpdated,
 }) => {
   const runtimeBatterySaver = useBatterySaverRuntime();
   const effectiveBatterySaver = batterySaverStatus ?? runtimeBatterySaver;
@@ -722,12 +737,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     };
   }, []);
 
+  const [googleTvLimitError, setGoogleTvLimitError] = useState<string | null>(null);
+
   type ProfileSectionKey =
     | 'settings'
     | 'credentials'
     | 'theme'
     | 'homeOrder'
     | 'tvHomeOrder'
+    | 'googleTv'
     | 'entenPlayer'
     | 'audio'
     | 'batterySaver'
@@ -740,6 +758,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     theme: false,
     homeOrder: false,
     tvHomeOrder: false,
+    googleTv: false,
     entenPlayer: false,
     audio: false,
     batterySaver: false,
@@ -761,6 +780,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       theme: nextState,
       homeOrder: nextState,
       tvHomeOrder: nextState,
+      googleTv: nextState,
       entenPlayer: nextState,
       audio: nextState,
       batterySaver: nextState,
@@ -3192,6 +3212,47 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       },
       'TV-Startbildschirm-Reihenfolge per Drag & Drop gespeichert.'
     );
+  };
+
+  const googleTvEligibleRubrics = getGoogleTvEligibleRubrics(normalizedHomeOrder);
+  const googleTvBlockedSet = new Set<HomeRowKey>(googleTvBlockedRubrics);
+  const selectedGoogleTvChannels = normalizeGoogleTvSelectedChannels(
+    preferences.googleTvSelectedChannels
+  );
+  const activeGoogleTvChannels = selectedGoogleTvChannels.filter(
+    (k) => !googleTvBlockedSet.has(k)
+  );
+
+  const handleToggleGoogleTvChannel = async (channelKey: HomeRowKey, label: string) => {
+    setGoogleTvLimitError(null);
+    if (googleTvBlockedSet.has(channelKey)) {
+      setGoogleTvLimitError(
+        `Die Rubrik „${label}“ ist vom Administrator für Google TV gesperrt.`
+      );
+      return;
+    }
+    const isSelected = selectedGoogleTvChannels.includes(channelKey);
+    let nextChannels: HomeRowKey[];
+    if (isSelected) {
+      nextChannels = selectedGoogleTvChannels.filter((k) => k !== channelKey);
+    } else {
+      if (selectedGoogleTvChannels.length >= GOOGLE_TV_MAX_CHANNELS) {
+        setGoogleTvLimitError('Du kannst höchstens 4 Rubriken auswählen');
+        return;
+      }
+      nextChannels = [...selectedGoogleTvChannels, channelKey];
+    }
+
+    await persistPreferences(
+      {
+        ...preferences,
+        googleTvSelectedChannels: nextChannels,
+      },
+      isSelected
+        ? `Google-TV-Kanal „${label}“ deaktiviert.`
+        : `Google-TV-Kanal „${label}“ ausgewählt (${nextChannels.length} von ${GOOGLE_TV_MAX_CHANNELS}).`
+    );
+    onGoogleTvChannelsUpdated?.(nextChannels);
   };
 
   const currentAudioMode: AudioPlayerMode =
@@ -6173,6 +6234,262 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 <span>{prefsError}</span>
               </div>
             )}
+
+            {prefsNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-start gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <span>{prefsNotice}</span>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Unterpunkt: Google TV Startbildschirm-Kanäle */}
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <button
+          type="button"
+          onClick={() => toggleSection('googleTv')}
+          aria-expanded={openSections.googleTv}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 transition-colors"
+        >
+          <div className="flex items-center gap-3.5 min-w-0">
+            <span className="w-9 h-9 rounded-xl bg-[#0B0E14] border border-slate-800 text-amber-400 flex items-center justify-center shrink-0">
+              <Tv className="w-4 h-4" />
+            </span>
+            <div className="min-w-0">
+              <h3 className="font-display text-sm sm:text-base font-semibold text-white truncate">
+                Google TV
+              </h3>
+              <p className="text-xs text-slate-400 truncate mt-0.5 tabular-nums">
+                {selectedGoogleTvChannels.length} von {GOOGLE_TV_MAX_CHANNELS} ausgewählt
+                {activeGoogleTvChannels.length > 0
+                  ? ` · ${activeGoogleTvChannels
+                      .map((k) => HOME_ROW_META[k]?.label ?? k)
+                      .join(', ')}`
+                  : ' · Rubriken für den TV-Startbildschirm festlegen'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="text-xs font-semibold text-amber-300 tabular-nums">
+              {selectedGoogleTvChannels.length} von {GOOGLE_TV_MAX_CHANNELS} ausgewählt
+            </span>
+            <ChevronDown
+              className={`w-4 h-4 text-slate-400 shrink-0 transition-transform duration-200 ${
+                openSections.googleTv ? 'rotate-180 text-amber-400' : ''
+              }`}
+            />
+          </div>
+        </button>
+
+        {openSections.googleTv && (
+          <div className="px-6 pb-6 pt-4 border-t border-slate-800/80 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-300 leading-relaxed max-w-2xl">
+                Wähle bis zu <strong className="text-white">4 Rubriken</strong>, die als Kanäle auf
+                dem Google-TV-Startbildschirm veröffentlicht werden sollen. Die Auswahl gilt für dein
+                Profil auf allen TV-Geräten, sofern dir dort vom Admin der Vorrang zugewiesen ist.
+              </p>
+              <span className="px-3 py-1.5 rounded-lg bg-[#0B0E14] border border-amber-400/40 text-xs font-semibold text-amber-300 tabular-nums shrink-0">
+                {selectedGoogleTvChannels.length} von {GOOGLE_TV_MAX_CHANNELS} ausgewählt
+              </span>
+            </div>
+
+            {googleTvDeviceState?.priorityUsername &&
+              googleTvDeviceState.priorityUsername !== user.username && (
+                <div
+                  role="status"
+                  className="p-3.5 rounded-xl bg-sky-950/35 border border-sky-500/40 text-xs text-sky-200 flex items-start gap-2.5"
+                >
+                  <AlertCircle className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
+                  <span>
+                    Auf diesem Gerät ist aktuell{' '}
+                    <strong className="text-white">
+                      {googleTvDeviceState.priorityDisplayName || googleTvDeviceState.priorityUsername}
+                    </strong>{' '}
+                    als Vorrang-Nutzer festgelegt. Deine Auswahl hier wird trotzdem für dein Profil
+                    gespeichert und sofort aktiv, sobald dir das Gerät im Admin-Bereich zugewiesen wird.
+                  </span>
+                </div>
+              )}
+
+            <div className="p-3.5 rounded-xl bg-[#0B0E14] border border-slate-800/90 space-y-1.5 text-[11px] text-slate-300 leading-relaxed">
+              <p>
+                • <strong className="text-white">Erster Kanal = Standardkanal:</strong> Die zuerst
+                ausgewählte Rubrik erscheint automatisch auf dem Google-TV-Startbildschirm. Jeder
+                weitere Kanal (2 bis 4) muss einmalig über einen Systemdialog bestätigt werden.
+              </p>
+              <p>
+                • <strong className="text-white">Reihenfolge auf dem Startbildschirm:</strong> Position
+                und Sortierung der Reihen legt das System bzw. du selbst fest – die Reihen lassen sich
+                direkt auf dem Google-TV-Startbildschirm verschieben.
+              </p>
+              <p>
+                • <strong className="text-white">„Weiterschauen“:</strong> Ist eine eigene Systemreihe
+                und zählt nicht zu den 4 Rubriken.
+              </p>
+            </div>
+
+            {googleTvLimitError && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-red-950/55 border border-red-700/80 text-xs font-medium text-red-200 flex items-start gap-2.5"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{googleTvLimitError}</span>
+              </div>
+            )}
+
+            <div className="space-y-2.5">
+              {googleTvEligibleRubrics.map((rubric) => {
+                const meta = HOME_ROW_META[rubric.key];
+                const Icon = meta?.icon ?? Tv;
+                const isBlocked = googleTvBlockedSet.has(rubric.key);
+                const selectedIndex = selectedGoogleTvChannels.indexOf(rubric.key);
+                const isSelected = selectedIndex >= 0;
+                const isDefaultChannel = selectedIndex === 0 && !isBlocked;
+                const isNativeBrowsable =
+                  googleTvNativeStatus?.browsableChannelKeys.includes(rubric.key) ?? false;
+                const isNativePending =
+                  googleTvNativeStatus?.pendingApprovalKeys.includes(rubric.key) ?? false;
+                const isNativeDeclined =
+                  googleTvNativeStatus?.declinedChannelKeys.includes(rubric.key) ?? false;
+
+                return (
+                  <div
+                    key={`gtv_${rubric.key}`}
+                    className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-3 transition-colors ${
+                      isBlocked
+                        ? 'bg-[#0B0E14]/60 border-slate-800/60 opacity-60'
+                        : isSelected
+                          ? 'bg-[#0B0E14] border-amber-400/60'
+                          : 'bg-[#0B0E14] border-slate-800/90 hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <span
+                        className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 ${
+                          isBlocked
+                            ? 'bg-[#121722] border-slate-800 text-slate-500'
+                            : isSelected
+                              ? 'bg-amber-400/15 border-amber-400/50 text-amber-300'
+                              : 'bg-[#121722] border-slate-800 text-slate-400'
+                        }`}
+                      >
+                        {isBlocked ? <Lock className="w-4 h-4" /> : <Icon className="w-4 h-4" />}
+                      </span>
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="text-xs sm:text-sm font-semibold text-white truncate">
+                            {rubric.label}
+                          </p>
+                          {isDefaultChannel && (
+                            <span className="text-[11px] font-semibold text-amber-300">
+                              Standardkanal (1)
+                            </span>
+                          )}
+                          {isSelected && !isDefaultChannel && !isBlocked && (
+                            <span className="text-[11px] font-medium text-slate-300 tabular-nums">
+                              Kanal {selectedIndex + 1}
+                            </span>
+                          )}
+                          {isBlocked && (
+                            <span className="text-[11px] font-medium text-red-300">
+                              Gesperrt (Admin)
+                            </span>
+                          )}
+                          {!isBlocked && isSelected && googleTvNativeStatus?.supported && (
+                            <span
+                              className={`text-[11px] font-medium ${
+                                isNativeBrowsable
+                                  ? 'text-emerald-300'
+                                  : isNativeDeclined
+                                    ? 'text-amber-300'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {isNativeBrowsable
+                                ? '· Auf Startbildschirm aktiv'
+                                : isNativeDeclined
+                                  ? '· Bestätigung abgelehnt'
+                                  : isNativePending
+                                    ? '· Warte auf TV-Bestätigung'
+                                    : ''}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+                          {isBlocked
+                            ? 'Vom Administrator für den Google-TV-Startbildschirm gesperrt (z. B. Kinderschutz).'
+                            : rubric.description}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isBlocked &&
+                        isSelected &&
+                        displayInfo.isTv &&
+                        isNativePending &&
+                        !isNativeBrowsable &&
+                        onRequestGoogleTvChannelConfirmation && (
+                          <button
+                            type="button"
+                            onClick={() => onRequestGoogleTvChannelConfirmation(rubric.key)}
+                            className="px-3 py-1.5 rounded-xl bg-amber-400 hover:bg-amber-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
+                          >
+                            Am TV bestätigen
+                          </button>
+                        )}
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isSelected && !isBlocked}
+                        aria-disabled={isBlocked}
+                        disabled={savingPrefs || isBlocked}
+                        aria-label={`Google-TV-Kanal ${rubric.label} ${
+                          isBlocked
+                            ? 'vom Admin gesperrt'
+                            : isSelected
+                              ? 'ausschalten'
+                              : 'einschalten'
+                        }`}
+                        onClick={() => void handleToggleGoogleTvChannel(rubric.key, rubric.label)}
+                        className={`inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 disabled:opacity-50 ${
+                          isBlocked
+                            ? 'bg-[#121722] border-slate-800 text-slate-500 cursor-not-allowed'
+                            : isSelected
+                              ? 'bg-amber-400/15 border-amber-400/60 text-amber-300 hover:bg-amber-400/25'
+                              : 'bg-[#121722] border-slate-700 text-slate-300 hover:border-slate-500 hover:text-white'
+                        }`}
+                      >
+                        <span
+                          className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                            isBlocked
+                              ? 'bg-slate-800'
+                              : isSelected
+                                ? 'bg-amber-400'
+                                : 'bg-slate-700'
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-slate-950 transition-transform ${
+                              isSelected && !isBlocked ? 'translate-x-4.5' : 'translate-x-1'
+                            }`}
+                          />
+                        </span>
+                        <span>{isBlocked ? 'Gesperrt' : isSelected ? 'Ein' : 'Aus'}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
 
             {prefsNotice && (
               <div

@@ -55,6 +55,7 @@ import type {
   EntenWrappedPeriod,
   EntenWrappedSummary,
   EntenWrappedTopItem,
+  GoogleTvDeviceRecord,
   HouseholdDevicePresence,
   Http400DiagnosticDetail,
   MediaStarRating,
@@ -87,10 +88,13 @@ import type {
   WatchTogetherRoomState,
 } from './src/types/marcente.ts';
 import {
+  getGoogleTvEligibleRubrics,
+  HOME_ROW_TEXT_META,
   normalizeAlbumSoundtracksMap,
   normalizeDuckAssistantOpeningWord,
   normalizeDuckAssistantToneStyle,
   normalizeFavoritePhotoIds,
+  normalizeGoogleTvSelectedChannels,
   normalizePlayerBottomBarDisplayMode,
   normalizePlayerBottomBarLayout,
   normalizePlayerTopRow2,
@@ -697,6 +701,7 @@ interface UserPreferencesRecord {
     musicVolume?: number;
     albumSoundtracks?: Record<string, string>;
   };
+  googleTvSelectedChannels?: HomeRowKey[];
   updatedAt?: string;
 }
 
@@ -1211,6 +1216,10 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
       ? input.updatedAt.trim().slice(0, 64)
       : undefined;
 
+  const googleTvSelectedChannels = normalizeGoogleTvSelectedChannels(
+    input?.googleTvSelectedChannels
+  );
+
   return {
     theme,
     ...(tvTheme ? { tvTheme } : {}),
@@ -1258,6 +1267,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     filmNotificationMode,
     batterySaver: sanitizeBatterySaverConfig(input?.batterySaver),
     photoSlideshow: sanitizePhotoSlideshowOptions(input?.photoSlideshow),
+    googleTvSelectedChannels,
     ...(updatedAt ? { updatedAt } : {}),
   };
 }
@@ -1496,6 +1506,7 @@ const USER_DATA_FILES = new Set<string>([
   'behavior.json',
   'notifications.json',
   'nas_connections.json',
+  'google_tv_config.json',
 ]);
 
 let cloudAutoSyncReady = false;
@@ -6396,6 +6407,10 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.batterySaver !== undefined ? body.batterySaver : existing?.batterySaver,
     photoSlideshow:
       body.photoSlideshow !== undefined ? body.photoSlideshow : existing?.photoSlideshow,
+    googleTvSelectedChannels:
+      body.googleTvSelectedChannels !== undefined
+        ? body.googleTvSelectedChannels
+        : existing?.googleTvSelectedChannels,
     updatedAt: nowIso,
   });
   store.users[username] = merged;
@@ -6429,6 +6444,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
     calendarNotificationMode: merged.calendarNotificationMode,
     filmNotificationMode: merged.filmNotificationMode,
     batterySaverMode: merged.batterySaver?.mode ?? 'auto',
+    googleTvSelectedChannels: merged.googleTvSelectedChannels ?? [],
   });
   if (
     body.calendarSeriesStartsScope !== undefined ||
@@ -6439,6 +6455,17 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   }
   if (body.filmNotificationMode !== undefined) {
     syncFilmStartAlerts(username);
+  }
+  if (body.googleTvSelectedChannels !== undefined) {
+    const devIdHeader = String(req.headers['x-entencenter-device-id'] ?? '').trim().slice(0, 80);
+    if (devIdHeader) {
+      claimGoogleTvDeviceFirstSetupIfUnassigned(devIdHeader, username, {
+        deviceName: String(req.headers['x-entencenter-device-name'] ?? '').trim().slice(0, 80) || undefined,
+        deviceKind: String(req.headers['x-entencenter-device-kind'] ?? '').trim() as PlaybackDeviceKind,
+        isTv: String(req.headers['x-entencenter-device-tv'] ?? '').trim() === 'true',
+      });
+    }
+    broadcastNasStatus('nas:google_tv_updated');
   }
   broadcastNasStatus('nas:preferences_updated', username);
   res.json(merged);
@@ -16948,6 +16975,468 @@ app.delete('/api/playback/handover', requireNasAuth, (req: AuthedRequest, res: R
   }
   res.json({ cleared: true });
 });
+
+interface GoogleTvConfigStore {
+  blockedRubrics: HomeRowKey[];
+  devices: Record<string, GoogleTvDeviceRecord>;
+  updatedAt: string;
+}
+
+const VALID_GOOGLE_TV_RUBRICS = new Set<HomeRowKey>(
+  getGoogleTvEligibleRubrics().map((r) => r.key)
+);
+
+function normalizeBlockedGoogleTvRubrics(raw?: unknown): HomeRowKey[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<HomeRowKey>();
+  const out: HomeRowKey[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const key = entry as HomeRowKey;
+    if (VALID_GOOGLE_TV_RUBRICS.has(key) && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+function readGoogleTvConfigStore(): GoogleTvConfigStore {
+  const raw = readJsonFile<Partial<GoogleTvConfigStore>>('google_tv_config.json', {});
+  return {
+    blockedRubrics: normalizeBlockedGoogleTvRubrics(raw.blockedRubrics),
+    devices: raw.devices && typeof raw.devices === 'object' ? raw.devices : {},
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
+  };
+}
+
+function writeGoogleTvConfigStore(store: GoogleTvConfigStore): void {
+  store.updatedAt = new Date().toISOString();
+  writeJsonAtomic('google_tv_config.json', store, { allowEmptyOverwrite: true, allowShrink: true });
+}
+
+function upsertGoogleTvDevice(params: {
+  deviceId: string;
+  deviceName?: string;
+  deviceKind?: PlaybackDeviceKind;
+  isTv?: boolean;
+  actingUsername?: string;
+}): GoogleTvDeviceRecord {
+  const cleanId = params.deviceId.trim().slice(0, 80);
+  const store = readGoogleTvConfigStore();
+  const existing = store.devices[cleanId];
+  const nowIso = new Date().toISOString();
+  const validKinds = new Set<PlaybackDeviceKind>(['tv', 'tablet', 'mobile', 'desktop']);
+  const nextKind: PlaybackDeviceKind =
+    params.deviceKind && validKinds.has(params.deviceKind)
+      ? params.deviceKind
+      : existing?.deviceKind ?? (params.isTv ? 'tv' : 'desktop');
+  const nextIsTv =
+    typeof params.isTv === 'boolean' ? params.isTv : existing?.isTv ?? nextKind === 'tv';
+  const nextName =
+    typeof params.deviceName === 'string' && params.deviceName.trim()
+      ? params.deviceName.trim().slice(0, 80)
+      : existing?.deviceName ?? (nextIsTv ? 'Google TV' : 'EntenCenter Gerät');
+
+  let firstSetupByUsername = existing?.firstSetupByUsername ?? null;
+  let priorityUsername = existing?.priorityUsername ?? null;
+  let priorityAutoAssigned = existing?.priorityAutoAssigned ?? false;
+
+  const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  if (priorityUsername && !usersMap[priorityUsername]) {
+    priorityUsername = null;
+    priorityAutoAssigned = false;
+  }
+
+  if (params.actingUsername && !priorityUsername) {
+    const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+    const actorChannels = normalizeGoogleTvSelectedChannels(
+      prefsStore.users[params.actingUsername]?.googleTvSelectedChannels,
+      store.blockedRubrics
+    );
+    if (actorChannels.length > 0) {
+      firstSetupByUsername = firstSetupByUsername ?? params.actingUsername;
+      priorityUsername = params.actingUsername;
+      priorityAutoAssigned = true;
+    }
+  }
+
+  const nextRecord: GoogleTvDeviceRecord = {
+    deviceId: cleanId,
+    deviceName: nextName,
+    deviceKind: nextKind,
+    isTv: nextIsTv,
+    lastSeenAt: nowIso,
+    firstSetupByUsername,
+    priorityUsername,
+    priorityAutoAssigned,
+    publishedChannelKeys: existing?.publishedChannelKeys ?? [],
+    publishedChannelLabels: existing?.publishedChannelLabels ?? [],
+    publishedAt: existing?.publishedAt ?? null,
+    updatedAt: nowIso,
+  };
+
+  const changedMeaningfully =
+    !existing ||
+    existing.deviceName !== nextRecord.deviceName ||
+    existing.deviceKind !== nextRecord.deviceKind ||
+    existing.isTv !== nextRecord.isTv ||
+    existing.priorityUsername !== nextRecord.priorityUsername ||
+    existing.priorityAutoAssigned !== nextRecord.priorityAutoAssigned ||
+    Date.now() - (Date.parse(existing.lastSeenAt) || 0) > 60_000;
+
+  if (changedMeaningfully) {
+    store.devices[cleanId] = nextRecord;
+    writeGoogleTvConfigStore(store);
+  }
+  return nextRecord;
+}
+
+function claimGoogleTvDeviceFirstSetupIfUnassigned(
+  deviceId: string,
+  username: string,
+  meta?: { deviceName?: string; deviceKind?: PlaybackDeviceKind; isTv?: boolean }
+): GoogleTvDeviceRecord {
+  const cleanId = deviceId.trim().slice(0, 80);
+  const store = readGoogleTvConfigStore();
+  const existing = store.devices[cleanId];
+  const nowIso = new Date().toISOString();
+  const validKinds = new Set<PlaybackDeviceKind>(['tv', 'tablet', 'mobile', 'desktop']);
+  const nextKind: PlaybackDeviceKind =
+    meta?.deviceKind && validKinds.has(meta.deviceKind)
+      ? meta.deviceKind
+      : existing?.deviceKind ?? (meta?.isTv ? 'tv' : 'tv');
+  const nextIsTv = typeof meta?.isTv === 'boolean' ? meta.isTv : existing?.isTv ?? nextKind === 'tv';
+  const nextName =
+    meta?.deviceName && meta.deviceName.trim()
+      ? meta.deviceName.trim().slice(0, 80)
+      : existing?.deviceName ?? 'Google TV';
+
+  const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+  const validExistingPriority =
+    existing?.priorityUsername && usersMap[existing.priorityUsername]
+      ? existing.priorityUsername
+      : null;
+
+  const nextRecord: GoogleTvDeviceRecord = {
+    deviceId: cleanId,
+    deviceName: nextName,
+    deviceKind: nextKind,
+    isTv: nextIsTv,
+    lastSeenAt: nowIso,
+    firstSetupByUsername: existing?.firstSetupByUsername ?? username,
+    priorityUsername: validExistingPriority ?? username,
+    priorityAutoAssigned: validExistingPriority ? Boolean(existing?.priorityAutoAssigned) : true,
+    publishedChannelKeys: existing?.publishedChannelKeys ?? [],
+    publishedChannelLabels: existing?.publishedChannelLabels ?? [],
+    publishedAt: existing?.publishedAt ?? null,
+    updatedAt: nowIso,
+  };
+  store.devices[cleanId] = nextRecord;
+  writeGoogleTvConfigStore(store);
+  return nextRecord;
+}
+
+function computePriorityChannelSummary(
+  priorityUsername: string | null,
+  blockedRubrics: HomeRowKey[],
+  prefsStore: PreferencesStore
+): { keys: HomeRowKey[]; labels: string[] } {
+  if (!priorityUsername) return { keys: [], labels: [] };
+  const raw = prefsStore.users[priorityUsername]?.googleTvSelectedChannels;
+  const keys = normalizeGoogleTvSelectedChannels(raw, blockedRubrics);
+  return {
+    keys,
+    labels: keys.map((k) => HOME_ROW_TEXT_META[k]?.label ?? k),
+  };
+}
+
+app.get('/api/nas/google-tv/state', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const actingUsername = req.nasUsername!;
+  const deviceId = String(req.query.deviceId ?? '').trim().slice(0, 80) || `web-${actingUsername}`;
+  const deviceName = String(req.query.deviceName ?? '').trim().slice(0, 80) || undefined;
+  const deviceKind = String(req.query.deviceKind ?? '').trim() as PlaybackDeviceKind;
+  const isTv = String(req.query.isTv ?? '') === 'true';
+
+  const device = upsertGoogleTvDevice({
+    deviceId,
+    deviceName,
+    deviceKind,
+    isTv,
+    actingUsername,
+  });
+
+  const store = readGoogleTvConfigStore();
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+
+  let effectivePriorityUser = device.priorityUsername;
+  let effectiveAutoAssigned = device.priorityAutoAssigned;
+  if (!effectivePriorityUser || !usersMap[effectivePriorityUser]) {
+    effectivePriorityUser = null;
+    effectiveAutoAssigned = false;
+  }
+
+  // Wenn das Gerät noch keinen Vorrang-Nutzer hat, prüfen ob Ersteinrichter oder aktueller Nutzer bereits Kanäle gewählt hat
+  if (!effectivePriorityUser) {
+    const actorChannels = normalizeGoogleTvSelectedChannels(
+      prefsStore.users[actingUsername]?.googleTvSelectedChannels,
+      store.blockedRubrics
+    );
+    if (actorChannels.length > 0) {
+      const claimed = claimGoogleTvDeviceFirstSetupIfUnassigned(deviceId, actingUsername, {
+        deviceName,
+        deviceKind,
+        isTv,
+      });
+      effectivePriorityUser = claimed.priorityUsername;
+      effectiveAutoAssigned = claimed.priorityAutoAssigned;
+    }
+  }
+
+  const effectiveChannels = effectivePriorityUser
+    ? normalizeGoogleTvSelectedChannels(
+        prefsStore.users[effectivePriorityUser]?.googleTvSelectedChannels,
+        store.blockedRubrics
+      )
+    : [];
+
+  const priorityUserObj = effectivePriorityUser ? usersMap[effectivePriorityUser] : undefined;
+  const priorityFskLimit = normalizeFskLimit(priorityUserObj?.fskLimit, 18);
+
+  let priorityWatchlistIds: string[] | undefined;
+  let priorityHistoryMap:
+    | Record<string, { watchedMinutes: number; updatedAt: string | null }>
+    | undefined;
+
+  if (effectivePriorityUser && effectivePriorityUser !== actingUsername) {
+    const wlStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+    priorityWatchlistIds = Array.isArray(wlStore.users[effectivePriorityUser])
+      ? wlStore.users[effectivePriorityUser]
+      : [];
+    const histStore = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', {
+      watches: [],
+    });
+    priorityHistoryMap = {};
+    for (const w of histStore.watches) {
+      if (w.username !== effectivePriorityUser) continue;
+      priorityHistoryMap[w.mediaId] = {
+        watchedMinutes: w.watchedMinutes,
+        updatedAt: w.updatedAt ?? w.lastWatchedAt ?? null,
+      };
+    }
+  }
+
+  res.json({
+    device: {
+      ...device,
+      priorityUsername: effectivePriorityUser,
+      priorityAutoAssigned: effectiveAutoAssigned,
+    },
+    priorityUsername: effectivePriorityUser,
+    priorityDisplayName: priorityUserObj?.displayName ?? effectivePriorityUser,
+    priorityUserFskLimit: priorityFskLimit,
+    priorityAutoAssigned: effectiveAutoAssigned,
+    effectiveChannels,
+    blockedRubrics: store.blockedRubrics,
+    ...(priorityWatchlistIds ? { priorityWatchlistIds } : {}),
+    ...(priorityHistoryMap ? { priorityHistoryMap } : {}),
+  });
+});
+
+app.post('/api/nas/google-tv/claim-default', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const body = (req.body ?? {}) as {
+    deviceId?: string;
+    deviceName?: string;
+    deviceKind?: PlaybackDeviceKind;
+    isTv?: boolean;
+  };
+  const deviceId = String(body.deviceId ?? '').trim().slice(0, 80);
+  if (!deviceId) {
+    res.status(400).json({ error: 'Keine Geräte-ID angegeben.' });
+    return;
+  }
+  const updated = claimGoogleTvDeviceFirstSetupIfUnassigned(deviceId, username, {
+    deviceName: body.deviceName,
+    deviceKind: body.deviceKind,
+    isTv: body.isTv,
+  });
+  broadcastNasStatus('nas:google_tv_updated');
+  res.json({ device: updated });
+});
+
+app.post('/api/nas/google-tv/report-published', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const body = (req.body ?? {}) as {
+    deviceId?: string;
+    channelKeys?: unknown;
+  };
+  const deviceId = String(body.deviceId ?? '').trim().slice(0, 80);
+  if (!deviceId) {
+    res.status(400).json({ error: 'Keine Geräte-ID angegeben.' });
+    return;
+  }
+  const store = readGoogleTvConfigStore();
+  const existing = store.devices[deviceId];
+  if (!existing) {
+    res.status(404).json({ error: 'Gerät ist noch nicht registriert.' });
+    return;
+  }
+  const cleanKeys = normalizeGoogleTvSelectedChannels(body.channelKeys, store.blockedRubrics);
+  const cleanLabels = cleanKeys.map((k) => HOME_ROW_TEXT_META[k]?.label ?? k);
+  const same =
+    existing.publishedChannelKeys.length === cleanKeys.length &&
+    existing.publishedChannelKeys.every((k, i) => k === cleanKeys[i]);
+  if (!same) {
+    store.devices[deviceId] = {
+      ...existing,
+      publishedChannelKeys: cleanKeys,
+      publishedChannelLabels: cleanLabels,
+      publishedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    writeGoogleTvConfigStore(store);
+    broadcastNasStatus('nas:google_tv_updated');
+  }
+  res.json({ device: store.devices[deviceId] });
+});
+
+app.get('/api/nas/admin/google-tv', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const store = readGoogleTvConfigStore();
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+
+  // Auch aktuell per WebSocket verbundene Geräte in die persistente Geräteliste einpflegen
+  let dirty = false;
+  for (const [, devMap] of householdDevicesByUser.entries()) {
+    for (const entry of devMap.values()) {
+      const id = entry.presence.deviceId;
+      if (!store.devices[id]) {
+        store.devices[id] = {
+          deviceId: id,
+          deviceName: entry.presence.deviceName,
+          deviceKind: entry.presence.deviceKind,
+          isTv: entry.presence.isTv,
+          lastSeenAt: entry.presence.lastSeenAt,
+          firstSetupByUsername: null,
+          priorityUsername: null,
+          priorityAutoAssigned: false,
+          publishedChannelKeys: [],
+          publishedChannelLabels: [],
+          publishedAt: null,
+          updatedAt: new Date().toISOString(),
+        };
+        dirty = true;
+      }
+    }
+  }
+  if (dirty) {
+    writeGoogleTvConfigStore(store);
+  }
+
+  const devices = Object.values(store.devices)
+    .map((dev) => {
+      const effectivePriority =
+        dev.priorityUsername && usersMap[dev.priorityUsername] ? dev.priorityUsername : null;
+      const summary = computePriorityChannelSummary(
+        effectivePriority,
+        store.blockedRubrics,
+        prefsStore
+      );
+      return {
+        ...dev,
+        priorityUsername: effectivePriority,
+        publishedChannelKeys:
+          dev.publishedChannelKeys.length > 0 ? dev.publishedChannelKeys : summary.keys,
+        publishedChannelLabels:
+          dev.publishedChannelLabels.length > 0 ? dev.publishedChannelLabels : summary.labels,
+      };
+    })
+    .sort((a, b) => {
+      if (a.isTv !== b.isTv) return a.isTv ? -1 : 1;
+      return Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt);
+    });
+
+  const users = Object.values(usersMap).map((u) => ({
+    username: u.username,
+    displayName: u.displayName,
+    role: u.role,
+    fskLimit: normalizeFskLimit(u.fskLimit, 18),
+    googleTvSelectedChannels: normalizeGoogleTvSelectedChannels(
+      prefsStore.users[u.username]?.googleTvSelectedChannels
+    ),
+  }));
+
+  res.json({
+    devices,
+    blockedRubrics: store.blockedRubrics,
+    users,
+  });
+});
+
+app.put(
+  '/api/nas/admin/google-tv/device-priority',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    if (!requireNasAdmin(req, res)) return;
+    const body = (req.body ?? {}) as { deviceId?: string; priorityUsername?: string | null };
+    const deviceId = String(body.deviceId ?? '').trim().slice(0, 80);
+    if (!deviceId) {
+      res.status(400).json({ error: 'Keine Geräte-ID angegeben.' });
+      return;
+    }
+    const store = readGoogleTvConfigStore();
+    const existing = store.devices[deviceId];
+    if (!existing) {
+      res.status(404).json({ error: 'Gerät wurde nicht gefunden.' });
+      return;
+    }
+    const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+    const targetUsername =
+      typeof body.priorityUsername === 'string' && body.priorityUsername.trim()
+        ? body.priorityUsername.trim()
+        : null;
+    if (targetUsername && !usersMap[targetUsername]) {
+      res.status(404).json({ error: `Benutzer „${targetUsername}“ existiert nicht.` });
+      return;
+    }
+
+    const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+    const summary = computePriorityChannelSummary(
+      targetUsername,
+      store.blockedRubrics,
+      prefsStore
+    );
+
+    store.devices[deviceId] = {
+      ...existing,
+      priorityUsername: targetUsername,
+      priorityAutoAssigned: false,
+      firstSetupByUsername: existing.firstSetupByUsername ?? targetUsername,
+      publishedChannelKeys: summary.keys,
+      publishedChannelLabels: summary.labels,
+      updatedAt: new Date().toISOString(),
+    };
+    writeGoogleTvConfigStore(store);
+    broadcastNasStatus('nas:google_tv_updated');
+    res.json({ device: store.devices[deviceId] });
+  }
+);
+
+app.put(
+  '/api/nas/admin/google-tv/blocked-rubrics',
+  requireNasAuth,
+  (req: AuthedRequest, res: Response) => {
+    if (!requireNasAdmin(req, res)) return;
+    const body = (req.body ?? {}) as { blockedRubrics?: unknown };
+    const store = readGoogleTvConfigStore();
+    store.blockedRubrics = normalizeBlockedGoogleTvRubrics(body.blockedRubrics);
+    writeGoogleTvConfigStore(store);
+    broadcastNasStatus('nas:google_tv_updated');
+    res.json({ blockedRubrics: store.blockedRubrics });
+  }
+);
 
 type UserDataStorageMode = 'nas' | 'cloud';
 type CloudStorageProvider = 'google_drive' | 'webdav';
@@ -29682,6 +30171,12 @@ async function startServer() {
           sockets.add(ws);
           userDevices.set(deviceId, { presence: nextPresence, sockets });
           wsToDeviceRegistration.set(ws, { username: wsUser, deviceId });
+          upsertGoogleTvDevice({
+            deviceId: nextPresence.deviceId,
+            deviceName: nextPresence.deviceName,
+            deviceKind: nextPresence.deviceKind,
+            isTv: nextPresence.isTv,
+          });
           broadcastToUserSockets(wsUser, {
             type: 'devices:update',
             devices: getActiveHouseholdDevicesForUser(wsUser),

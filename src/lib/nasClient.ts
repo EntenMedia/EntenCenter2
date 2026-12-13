@@ -13,6 +13,12 @@ import type {
   FritzUpnpDiscoveredDevice,
   FritzUpnpProbeResult,
   FskLevel,
+  AdminGoogleTvOverviewResponse,
+  GoogleTvChannelPayload,
+  GoogleTvDeviceRecord,
+  GoogleTvNativeChannelStatus,
+  GoogleTvStateResponse,
+  HomeRowKey,
   HouseholdDevicePresence,
   Http400DiagnosticDetail,
   MediaKind,
@@ -263,9 +269,13 @@ interface AndroidBridgeWindow extends Window {
     setBackgroundAudioActive?: (active: boolean) => void;
     updateMediaSessionMetadata?: (payloadJson: string) => void;
     syncTvWatchNext?: (payloadJson: string) => boolean;
+    syncTvHomeChannels?: (payloadJson: string) => boolean;
+    getTvHomeChannelsStatus?: () => string;
+    requestTvChannelConfirmation?: (channelKey: string) => boolean;
     syncAndroidWidgets?: (payloadJson: string) => boolean;
     copyToClipboard?: (text: string, label?: string) => boolean;
     consumePendingDeepLinkMediaId?: () => string;
+    consumePendingDeepLinkPayload?: () => string;
     createLocalTvRemoteSession?: () => string;
     pollLocalTvRemoteEvents?: (code: string, afterSeq: number) => string;
     getChromecastConnectResult?: () => string;
@@ -8069,13 +8079,368 @@ export function syncNativeTvWatchNext(
   }
 }
 
-export function consumePendingNativeTvDeepLink(): string | null {
+let lastSyncedTvHomeChannelsJson: string | null = null;
+
+export function syncNativeTvHomeChannels(payload: {
+  nasReachable: boolean;
+  deviceId: string;
+  channels: GoogleTvChannelPayload[];
+}): boolean {
   try {
-    const val = getEntenBridge()?.consumePendingDeepLinkMediaId?.() ?? '';
-    return val.trim() ? val.trim() : null;
+    if (!payload.nasReachable) return false;
+    const serialized = JSON.stringify(payload);
+    if (serialized === lastSyncedTvHomeChannelsJson) return true;
+    const ok = getEntenBridge()?.syncTvHomeChannels?.(serialized) === true;
+    if (ok) {
+      lastSyncedTvHomeChannelsJson = serialized;
+    }
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+export function resetNativeTvHomeChannelsCache(): void {
+  lastSyncedTvHomeChannelsJson = null;
+}
+
+export function getNativeTvHomeChannelsStatus(): GoogleTvNativeChannelStatus {
+  const fallback: GoogleTvNativeChannelStatus = {
+    supported: false,
+    isTv: false,
+    browsableChannelKeys: [],
+    pendingApprovalKeys: [],
+    declinedChannelKeys: [],
+    syncState: 'unavailable',
+    lastSyncedAtMs: 0,
+  };
+  try {
+    const raw = getEntenBridge()?.getTvHomeChannelsStatus?.();
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<GoogleTvNativeChannelStatus>;
+    return {
+      supported: parsed.supported === true,
+      isTv: parsed.isTv === true,
+      browsableChannelKeys: Array.isArray(parsed.browsableChannelKeys)
+        ? parsed.browsableChannelKeys
+        : [],
+      pendingApprovalKeys: Array.isArray(parsed.pendingApprovalKeys)
+        ? parsed.pendingApprovalKeys
+        : [],
+      declinedChannelKeys: Array.isArray(parsed.declinedChannelKeys)
+        ? parsed.declinedChannelKeys
+        : [],
+      syncState: typeof parsed.syncState === 'string' ? parsed.syncState : 'idle',
+      lastSyncedAtMs: typeof parsed.lastSyncedAtMs === 'number' ? parsed.lastSyncedAtMs : 0,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function requestNativeTvChannelConfirmation(channelKey: string): boolean {
+  try {
+    return getEntenBridge()?.requestTvChannelConfirmation?.(channelKey) === true;
+  } catch {
+    return false;
+  }
+}
+
+export interface NativeTvDeepLinkTarget {
+  mediaId: string;
+  season?: number;
+  episode?: number;
+  channelKey?: string;
+}
+
+export function consumePendingNativeTvDeepLink(): NativeTvDeepLinkTarget | null {
+  try {
+    const bridge = getEntenBridge();
+    const rawJson = bridge?.consumePendingDeepLinkPayload?.() ?? '';
+    if (rawJson.trim()) {
+      const parsed = JSON.parse(rawJson) as Partial<NativeTvDeepLinkTarget>;
+      if (typeof parsed.mediaId === 'string' && parsed.mediaId.trim()) {
+        return {
+          mediaId: parsed.mediaId.trim(),
+          ...(typeof parsed.season === 'number' && Number.isFinite(parsed.season)
+            ? { season: parsed.season }
+            : {}),
+          ...(typeof parsed.episode === 'number' && Number.isFinite(parsed.episode)
+            ? { episode: parsed.episode }
+            : {}),
+          ...(typeof parsed.channelKey === 'string' && parsed.channelKey.trim()
+            ? { channelKey: parsed.channelKey.trim() }
+            : {}),
+        };
+      }
+    }
+    const val = bridge?.consumePendingDeepLinkMediaId?.() ?? '';
+    return val.trim() ? { mediaId: val.trim() } : null;
   } catch {
     return null;
   }
+}
+
+const LOCAL_BRIDGE_GOOGLE_TV_KEY = 'entencenter_google_tv_bridge_config_v1';
+
+interface LocalBridgeGoogleTvConfig {
+  blockedRubrics: HomeRowKey[];
+  devices: Record<string, GoogleTvDeviceRecord>;
+}
+
+function readLocalBridgeGoogleTvConfig(): LocalBridgeGoogleTvConfig {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_BRIDGE_GOOGLE_TV_KEY);
+    if (!raw) return { blockedRubrics: [], devices: {} };
+    const parsed = JSON.parse(raw) as Partial<LocalBridgeGoogleTvConfig>;
+    return {
+      blockedRubrics: Array.isArray(parsed.blockedRubrics) ? parsed.blockedRubrics : [],
+      devices: parsed.devices && typeof parsed.devices === 'object' ? parsed.devices : {},
+    };
+  } catch {
+    return { blockedRubrics: [], devices: {} };
+  }
+}
+
+function writeLocalBridgeGoogleTvConfig(cfg: LocalBridgeGoogleTvConfig): void {
+  try {
+    window.localStorage.setItem(LOCAL_BRIDGE_GOOGLE_TV_KEY, JSON.stringify(cfg));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function isFallbackToken(token?: string | null): boolean {
+  return Boolean(token && token.startsWith('local-fallback-'));
+}
+
+export async function fetchGoogleTvStateApi(params: {
+  token: string;
+  deviceId: string;
+  deviceName: string;
+  deviceKind: PlaybackDeviceKind;
+  isTv: boolean;
+  actingUsername: string;
+  actingDisplayName?: string;
+  actingFskLimit?: FskLevel;
+  actingSelectedChannels?: HomeRowKey[];
+}): Promise<GoogleTvStateResponse | null> {
+  if (isFallbackToken(params.token)) {
+    const cfg = readLocalBridgeGoogleTvConfig();
+    const existing = cfg.devices[params.deviceId];
+    const nowIso = new Date().toISOString();
+    const selected = Array.isArray(params.actingSelectedChannels)
+      ? params.actingSelectedChannels
+      : [];
+    const blockedSet = new Set<HomeRowKey>(cfg.blockedRubrics);
+    const effective = selected.filter((k) => !blockedSet.has(k));
+    const priorityUsername =
+      existing?.priorityUsername ?? (effective.length > 0 ? params.actingUsername : null);
+    const device: GoogleTvDeviceRecord = {
+      deviceId: params.deviceId,
+      deviceName: params.deviceName,
+      deviceKind: params.deviceKind,
+      isTv: params.isTv,
+      lastSeenAt: nowIso,
+      firstSetupByUsername: existing?.firstSetupByUsername ?? priorityUsername,
+      priorityUsername,
+      priorityAutoAssigned:
+        existing?.priorityUsername != null ? existing.priorityAutoAssigned : Boolean(priorityUsername),
+      publishedChannelKeys: existing?.publishedChannelKeys ?? [],
+      publishedChannelLabels: existing?.publishedChannelLabels ?? [],
+      publishedAt: existing?.publishedAt ?? null,
+      updatedAt: nowIso,
+    };
+    cfg.devices[params.deviceId] = device;
+    writeLocalBridgeGoogleTvConfig(cfg);
+    return {
+      device,
+      priorityUsername,
+      priorityDisplayName: params.actingDisplayName ?? priorityUsername,
+      priorityUserFskLimit: params.actingFskLimit ?? 18,
+      priorityAutoAssigned: device.priorityAutoAssigned,
+      effectiveChannels: priorityUsername === params.actingUsername ? effective : [],
+      blockedRubrics: cfg.blockedRubrics,
+    };
+  }
+
+  const qs = new URLSearchParams({
+    deviceId: params.deviceId,
+    deviceName: params.deviceName,
+    deviceKind: params.deviceKind,
+    isTv: params.isTv ? 'true' : 'false',
+  });
+  const res = await fetch(`/api/nas/google-tv/state?${qs.toString()}`, {
+    headers: { Authorization: `Bearer ${params.token}` },
+    cache: 'no-store',
+  });
+  if (!res.ok) return null;
+  return (await res.json()) as GoogleTvStateResponse;
+}
+
+export async function claimGoogleTvDeviceDefaultApi(params: {
+  token: string;
+  deviceId: string;
+  deviceName: string;
+  deviceKind: PlaybackDeviceKind;
+  isTv: boolean;
+  actingUsername?: string;
+}): Promise<void> {
+  if (isFallbackToken(params.token)) {
+    const cfg = readLocalBridgeGoogleTvConfig();
+    const existing = cfg.devices[params.deviceId];
+    if (!existing?.priorityUsername && params.actingUsername) {
+      const nowIso = new Date().toISOString();
+      cfg.devices[params.deviceId] = {
+        deviceId: params.deviceId,
+        deviceName: params.deviceName,
+        deviceKind: params.deviceKind,
+        isTv: params.isTv,
+        lastSeenAt: nowIso,
+        firstSetupByUsername: existing?.firstSetupByUsername ?? params.actingUsername,
+        priorityUsername: params.actingUsername,
+        priorityAutoAssigned: true,
+        publishedChannelKeys: existing?.publishedChannelKeys ?? [],
+        publishedChannelLabels: existing?.publishedChannelLabels ?? [],
+        publishedAt: existing?.publishedAt ?? null,
+        updatedAt: nowIso,
+      };
+      writeLocalBridgeGoogleTvConfig(cfg);
+    }
+    return;
+  }
+  await fetch('/api/nas/google-tv/claim-default', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({
+      deviceId: params.deviceId,
+      deviceName: params.deviceName,
+      deviceKind: params.deviceKind,
+      isTv: params.isTv,
+    }),
+  });
+}
+
+export async function reportGoogleTvPublishedChannelsApi(params: {
+  token: string;
+  deviceId: string;
+  channelKeys: HomeRowKey[];
+}): Promise<void> {
+  if (isFallbackToken(params.token)) {
+    const cfg = readLocalBridgeGoogleTvConfig();
+    const existing = cfg.devices[params.deviceId];
+    if (existing) {
+      cfg.devices[params.deviceId] = {
+        ...existing,
+        publishedChannelKeys: params.channelKeys,
+        publishedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+      writeLocalBridgeGoogleTvConfig(cfg);
+    }
+    return;
+  }
+  await fetch('/api/nas/google-tv/report-published', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({
+      deviceId: params.deviceId,
+      channelKeys: params.channelKeys,
+    }),
+  });
+}
+
+export async function fetchAdminGoogleTvOverviewApi(
+  token: string,
+  fallbackUsers?: AdminGoogleTvOverviewResponse['users']
+): Promise<AdminGoogleTvOverviewResponse> {
+  if (isFallbackToken(token)) {
+    const cfg = readLocalBridgeGoogleTvConfig();
+    return {
+      devices: Object.values(cfg.devices),
+      blockedRubrics: cfg.blockedRubrics,
+      users: fallbackUsers ?? [],
+    };
+  }
+  const res = await fetch('/api/nas/admin/google-tv', {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: 'no-store',
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as AdminGoogleTvOverviewResponse;
+}
+
+export async function updateAdminGoogleTvDevicePriorityApi(params: {
+  token: string;
+  deviceId: string;
+  priorityUsername: string | null;
+}): Promise<GoogleTvDeviceRecord> {
+  if (isFallbackToken(params.token)) {
+    const cfg = readLocalBridgeGoogleTvConfig();
+    const existing = cfg.devices[params.deviceId];
+    if (!existing) throw new Error('Gerät nicht gefunden.');
+    const updated: GoogleTvDeviceRecord = {
+      ...existing,
+      priorityUsername: params.priorityUsername,
+      priorityAutoAssigned: false,
+      updatedAt: new Date().toISOString(),
+    };
+    cfg.devices[params.deviceId] = updated;
+    writeLocalBridgeGoogleTvConfig(cfg);
+    return updated;
+  }
+  const res = await fetch('/api/nas/admin/google-tv/device-priority', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({
+      deviceId: params.deviceId,
+      priorityUsername: params.priorityUsername,
+    }),
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as { device: GoogleTvDeviceRecord };
+  return data.device;
+}
+
+export async function updateAdminGoogleTvBlockedRubricsApi(params: {
+  token: string;
+  blockedRubrics: HomeRowKey[];
+}): Promise<HomeRowKey[]> {
+  if (isFallbackToken(params.token)) {
+    const cfg = readLocalBridgeGoogleTvConfig();
+    cfg.blockedRubrics = params.blockedRubrics;
+    writeLocalBridgeGoogleTvConfig(cfg);
+    return cfg.blockedRubrics;
+  }
+  const res = await fetch('/api/nas/admin/google-tv/blocked-rubrics', {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.token}`,
+    },
+    body: JSON.stringify({ blockedRubrics: params.blockedRubrics }),
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `HTTP ${res.status}`);
+  }
+  const data = (await res.json()) as { blockedRubrics: HomeRowKey[] };
+  return data.blockedRubrics;
 }
 
 export function createNativeLocalTvRemoteSession(): {

@@ -100,6 +100,13 @@ import {
   FilmNotificationMode,
   FilmStartRelease,
   FilmStartsResponse,
+  GOOGLE_TV_MAX_CARDS,
+  GoogleTvChannelCard,
+  GoogleTvChannelPayload,
+  GoogleTvNativeChannelStatus,
+  GoogleTvStateResponse,
+  HOME_ROW_TEXT_META,
+  HomeRowKey,
   HouseholdDevicePresence,
   MarkWatchedDateOptions,
   MEDIA_ERROR_REASON_OPTIONS,
@@ -144,6 +151,7 @@ import {
   normalizeFavoritePhotoIds,
   normalizePlayerTopRow2DisplayMode,
   normalizeDesign3CategoryColors,
+  normalizeGoogleTvSelectedChannels,
 } from './types/marcente';
 import {
   buildContentAwareRecommendations,
@@ -168,6 +176,7 @@ import {
   appendBridgeWatchWalEvents,
   applyBridgeHistoryRatingsToItems,
   applyBridgeHistoryWatchStateToItems,
+  claimGoogleTvDeviceDefaultApi,
   cleanHostOnly,
   clearPlaybackHandover,
   computeBridgeEffectiveWatchMinutes,
@@ -177,6 +186,7 @@ import {
   deleteLocalBridgeCollection,
   discoverAndHydrateBackendFromNasBridge,
   exitBrowserImmersiveFullscreen,
+  fetchGoogleTvStateApi,
   fetchNasStorageStatsBridge,
   fetchPlaybackDevicesAndHandover,
   formatEpisodeWatchKey,
@@ -185,6 +195,7 @@ import {
   getAutoPortFallbackEnabled,
   getEffectiveNasOrigin,
   getNasBaseUrl,
+  getNativeTvHomeChannelsStatus,
   getPreferredAlternativePort,
   getStoredSharedNasCertificate,
   hydrateLocalBridgeCatalogFromIndexedDb,
@@ -195,6 +206,7 @@ import {
   mergeBridgeWatchHistoryRecords,
   mergeBridgeWalEventsIntoHistory,
   type NativeServerDiagnosis,
+  type NativeTvDeepLinkTarget,
   normalizeNasBaseUrl,
   normalizeNasScanComparisonPath,
   notifyNativeInternalMediaPlayerOpen,
@@ -213,7 +225,9 @@ import {
   reconcileBridgeCatalogWithScan,
   reconcileLocalBridgeCatalogWithRemote,
   refreshSharedNasCertificateFromNas,
+  reportGoogleTvPublishedChannelsApi,
   requestBrowserImmersiveFullscreen,
+  requestNativeTvChannelConfirmation,
   resolveNasUrl,
   resolveNasWsUrl,
   resolvePlayableNasMediaUrl,
@@ -224,6 +238,7 @@ import {
   sendPlaybackHandover,
   setNativePlayerImmersiveFullscreen,
   syncNativeAndroidWidgets,
+  syncNativeTvHomeChannels,
   syncNativeTvWatchNext,
   saveLocalBridgePathSettings,
   saveLocalBridgeScanSettings,
@@ -755,6 +770,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
     photoSlideshow: parsed.photoSlideshow
       ? normalizePhotoSlideshowOptions(parsed.photoSlideshow)
       : DEFAULT_USER_PREFERENCES.photoSlideshow,
+    googleTvSelectedChannels: normalizeGoogleTvSelectedChannels(parsed.googleTvSelectedChannels),
     ...(typeof parsed.updatedAt === 'string' && parsed.updatedAt.trim()
       ? { updatedAt: parsed.updatedAt.trim() }
       : {}),
@@ -2443,6 +2459,17 @@ export default function App() {
     status: activePlayerItem ? (miniPlayerState?.isPlaying ? 'playing' : 'paused') : 'idle',
   };
   const applyPlaybackHandoverRef = useRef<(handover: PlaybackHandoverPayload) => void>(() => {});
+  const [googleTvState, setGoogleTvState] = useState<GoogleTvStateResponse | null>(null);
+  const [googleTvNativeStatus, setGoogleTvNativeStatus] = useState<GoogleTvNativeChannelStatus>(() =>
+    getNativeTvHomeChannelsStatus()
+  );
+  const [pendingTvChannelApproval, setPendingTvChannelApproval] = useState<{
+    channelKey: HomeRowKey;
+    label: string;
+    remainingKeys: HomeRowKey[];
+  } | null>(null);
+  const autoPromptedTvApprovalKeysRef = useRef<Set<string>>(new Set());
+  const refreshGoogleTvStateRef = useRef<() => Promise<GoogleTvStateResponse | null>>(async () => null);
   const [playbackHistory, setPlaybackHistory] = useState<NasMediaItem[]>([]);
   const playbackHistoryRef = useRef<NasMediaItem[]>(playbackHistory);
   playbackHistoryRef.current = playbackHistory;
@@ -6618,6 +6645,10 @@ export default function App() {
             );
           }
 
+          if (msg.type === 'nas:google_tv_updated' || isExplicitPreferencesPush) {
+            void refreshGoogleTvStateRef.current();
+          }
+
           if (
             msg.type === 'nas:notifications_updated' ||
             msg.type === 'nas:scan_completed'
@@ -9877,39 +9908,185 @@ export default function App() {
     [libraryItems, handleStartPlaylist]
   );
 
-  // Android TV Startbildschirm-Kanal „Weiterschauen“ & Deep-Link-Handler
+  const resolveLauncherReachableCoverUrl = useCallback((it: NasMediaItem): string => {
+    const raw = resolveEffectiveMediaCoverUrl(it);
+    if (!raw) return '';
+    if (raw.startsWith('/api/nas/')) {
+      const nasOrigin = getNasBaseUrl();
+      if (nasOrigin) {
+        return `${nasOrigin.replace(/\/+$/, '')}${raw}`;
+      }
+    }
+    return raw;
+  }, []);
+
+  const refreshGoogleTvState = useCallback(async () => {
+    if (!token || !user) {
+      setGoogleTvState(null);
+      return null;
+    }
+    try {
+      const state = await fetchGoogleTvStateApi({
+        token,
+        deviceId: myDeviceId,
+        deviceName: myDeviceName,
+        deviceKind: myDeviceKind,
+        isTv: displayInfo.isTv,
+        actingUsername: user.username,
+        actingDisplayName: user.displayName,
+        actingFskLimit: user.fskLimit,
+        actingSelectedChannels: preferences.googleTvSelectedChannels,
+      });
+      if (state) {
+        setGoogleTvState(state);
+      }
+      return state;
+    } catch {
+      return null;
+    }
+  }, [
+    displayInfo.isTv,
+    myDeviceId,
+    myDeviceKind,
+    myDeviceName,
+    preferences.googleTvSelectedChannels,
+    token,
+    user,
+  ]);
+  refreshGoogleTvStateRef.current = refreshGoogleTvState;
+
   useEffect(() => {
-    if (!token || !user || !isNativeAndroidShell() || !displayInfo.isTv) return;
-    const fsk = user.fskLimit ?? 18;
-    const continueItems = libraryItems
-      .filter((it) => Number(it.fsk ?? 0) <= fsk)
-      .filter((it) => {
-        if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
-        if (it.kind === 'series') {
-          const eps = it.episodes ?? [];
-          const hasWatchedMap = Boolean(
-            it.episodeWatches &&
-              Object.values(it.episodeWatches).some((rec) => Boolean(rec) && !rec.unwatched)
-          );
-          const started =
-            getItemEffectiveWatchMs(it) > 0 ||
-            Boolean(it.watchedWithoutDate) ||
-            it.episodesWatchedCount > 0 ||
-            it.watchedMinutes > 0 ||
-            eps.some((ep) => isAppSeriesEpisodeWatched(it, ep)) ||
-            hasWatchedMap;
-          if (!started) return false;
-          return eps.length > 0
-            ? eps.some((ep) => !isAppSeriesEpisodeWatched(it, ep))
-            : (it.totalEpisodes ?? 0) > it.episodesWatchedCount;
-        }
-        if (it.watchedWithoutDate) return false;
-        const effectiveDur = Math.max(1, it.totalDurationMinutes || 90);
-        return it.watchedMinutes > 0 && it.watchedMinutes < effectiveDur * 0.95;
-      })
-      .sort((a, b) => getItemEffectiveWatchMs(b) - getItemEffectiveWatchMs(a))
-      .slice(0, 8)
-      .map((it) => ({
+    if (!token || !user) {
+      setGoogleTvState(null);
+      return;
+    }
+    void refreshGoogleTvState();
+  }, [refreshGoogleTvState, token, user]);
+
+  useEffect(() => {
+    if (!isNativeAndroidShell()) return;
+    const onChannelApprovalEvent = () => {
+      const nextStatus = getNativeTvHomeChannelsStatus();
+      setGoogleTvNativeStatus(nextStatus);
+    };
+    window.addEventListener('entencenter-tv-channel-approval', onChannelApprovalEvent);
+    return () => {
+      window.removeEventListener('entencenter-tv-channel-approval', onChannelApprovalEvent);
+    };
+  }, []);
+
+  // Android TV Startbildschirm-Kanal „Weiterschauen“ (Systemreihe, außerhalb des 4-Rubriken-Limits, verzögert & Delta-optimiert)
+  useEffect(() => {
+    if (
+      !token ||
+      !user ||
+      !isNativeAndroidShell() ||
+      !displayInfo.isTv ||
+      libraryItems.length === 0 ||
+      Boolean(libraryError) ||
+      isDeviceOffline
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const fsk = user.fskLimit ?? 18;
+      const continueItems = libraryItems
+        .filter((it) => Number(it.fsk ?? 0) <= fsk)
+        .filter((it) => {
+          if (it.kind !== 'movie' && it.kind !== 'series' && it.kind !== 'video') return false;
+          if (it.kind === 'series') {
+            const eps = it.episodes ?? [];
+            const hasWatchedMap = Boolean(
+              it.episodeWatches &&
+                Object.values(it.episodeWatches).some((rec) => Boolean(rec) && !rec.unwatched)
+            );
+            const started =
+              getItemEffectiveWatchMs(it) > 0 ||
+              Boolean(it.watchedWithoutDate) ||
+              it.episodesWatchedCount > 0 ||
+              it.watchedMinutes > 0 ||
+              eps.some((ep) => isAppSeriesEpisodeWatched(it, ep)) ||
+              hasWatchedMap;
+            if (!started) return false;
+            return eps.length > 0
+              ? eps.some((ep) => !isAppSeriesEpisodeWatched(it, ep))
+              : (it.totalEpisodes ?? 0) > it.episodesWatchedCount;
+          }
+          if (it.watchedWithoutDate) return false;
+          const effectiveDur = Math.max(1, it.totalDurationMinutes || 90);
+          return it.watchedMinutes > 0 && it.watchedMinutes < effectiveDur * 0.95;
+        })
+        .sort((a, b) => getItemEffectiveWatchMs(b) - getItemEffectiveWatchMs(a))
+        .slice(0, 8)
+        .map((it) => ({
+          mediaId: it.id,
+          title: it.title,
+          subtitle:
+            it.kind === 'series' && it.currentEpisode
+              ? `S${String(it.currentEpisode.season).padStart(2, '0')}E${String(
+                  it.currentEpisode.episode
+                ).padStart(2, '0')} · ${it.currentEpisode.title}`
+              : `${it.year} · ${it.genre}`,
+          description: it.synopsis || `${it.genre} · EntenCenter NAS`,
+          coverUrl: resolveLauncherReachableCoverUrl(it),
+          kind: it.kind,
+          watchedMinutes: it.watchedMinutes,
+          totalDurationMinutes: it.totalDurationMinutes,
+          lastEngagementMs:
+            getItemEffectiveWatchMs(it) || Date.parse(it.addedAt || '') || 1700000000000,
+          season: it.currentEpisode?.season,
+          episode: it.currentEpisode?.episode,
+        }));
+      syncNativeTvWatchNext(continueItems);
+    }, 1800);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    displayInfo.isTv,
+    isDeviceOffline,
+    libraryError,
+    libraryItems,
+    resolveLauncherReachableCoverUrl,
+    token,
+    user,
+  ]);
+
+  // Google TV Startbildschirm-Kanäle (max. 4 Rubriken, 10–20 Karten je Kanal, Vorrang-Nutzer-gesteuert, verzögert vom App-Start)
+  useEffect(() => {
+    if (
+      !token ||
+      !user ||
+      !isNativeAndroidShell() ||
+      !displayInfo.isTv ||
+      libraryItems.length === 0 ||
+      Boolean(libraryError) ||
+      isDeviceOffline
+    ) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const blockedSet = new Set<HomeRowKey>(googleTvState?.blockedRubrics ?? []);
+      const effectiveChannelKeys: HomeRowKey[] = googleTvState
+        ? normalizeGoogleTvSelectedChannels(
+            googleTvState.effectiveChannels,
+            googleTvState.blockedRubrics
+          )
+        : normalizeGoogleTvSelectedChannels(preferences.googleTvSelectedChannels);
+
+      const priorityFsk =
+        googleTvState?.priorityUserFskLimit !== undefined
+          ? googleTvState.priorityUserFskLimit
+          : (user.fskLimit ?? 18);
+      const allowedItems = libraryItems.filter((it) => Number(it.fsk ?? 0) <= priorityFsk);
+      const priorityWatchlistSet =
+        googleTvState?.priorityWatchlistIds && googleTvState.priorityWatchlistIds.length > 0
+          ? new Set(googleTvState.priorityWatchlistIds)
+          : null;
+      const priorityHistoryMap = googleTvState?.priorityHistoryMap ?? null;
+
+      const toCard = (it: NasMediaItem, idxFallbackMs: number): GoogleTvChannelCard => ({
         mediaId: it.id,
         title: it.title,
         subtitle:
@@ -9917,18 +10094,175 @@ export default function App() {
             ? `S${String(it.currentEpisode.season).padStart(2, '0')}E${String(
                 it.currentEpisode.episode
               ).padStart(2, '0')} · ${it.currentEpisode.title}`
-            : `${it.year} · ${it.genre}`,
-        description: it.synopsis || `${it.genre} · EntenCenter NAS`,
-        coverUrl: resolveEffectiveMediaCoverUrl(it),
+            : [it.year ? String(it.year) : '', it.genre].filter(Boolean).join(' · ') ||
+              'EntenCenter NAS',
+        description: it.synopsis || `${it.genre || 'NAS-Mediathek'} · EntenCenter`,
+        coverUrl: resolveLauncherReachableCoverUrl(it),
         kind: it.kind,
-        watchedMinutes: it.watchedMinutes,
-        totalDurationMinutes: it.totalDurationMinutes,
-        lastEngagementMs: getItemEffectiveWatchMs(it) || Date.now(),
-        season: it.currentEpisode?.season,
-        episode: it.currentEpisode?.episode,
-      }));
-    syncNativeTvWatchNext(continueItems);
-  }, [token, user, displayInfo.isTv, libraryItems]);
+        ...(it.kind === 'series' && it.currentEpisode
+          ? {
+              season: it.currentEpisode.season,
+              episode: it.currentEpisode.episode,
+            }
+          : {}),
+        lastEngagementMs:
+          getItemEffectiveWatchMs(it) || Date.parse(it.addedAt || '') || idxFallbackMs,
+      });
+
+      const selectItemsForRubric = (key: HomeRowKey): NasMediaItem[] => {
+        switch (key) {
+          case 'movie':
+            return allowedItems.filter((it) => it.kind === 'movie');
+          case 'series':
+            return allowedItems.filter((it) => it.kind === 'series');
+          case 'music':
+            return allowedItems.filter((it) => it.kind === 'music');
+          case 'image':
+            return allowedItems.filter((it) => it.kind === 'image');
+          case 'video':
+            return allowedItems.filter((it) => it.kind === 'video');
+          case 'other':
+            return allowedItems.filter((it) => it.kind === 'other');
+          case 'watchlist':
+            return allowedItems.filter((it) =>
+              priorityWatchlistSet ? priorityWatchlistSet.has(it.id) : Boolean(it.inWatchlist)
+            );
+          case 'recently_added':
+            return [...allowedItems].sort(
+              (a, b) => Date.parse(b.addedAt || '') - Date.parse(a.addedAt || '')
+            );
+          case 'recent': {
+            if (priorityHistoryMap) {
+              return allowedItems
+                .filter((it) => {
+                  const rec = priorityHistoryMap[it.id];
+                  return Boolean(rec && rec.watchedMinutes > 0);
+                })
+                .sort((a, b) => {
+                  const tB = Date.parse(priorityHistoryMap[b.id]?.updatedAt || '') || 0;
+                  const tA = Date.parse(priorityHistoryMap[a.id]?.updatedAt || '') || 0;
+                  return tB - tA;
+                });
+            }
+            return allowedItems
+              .filter(
+                (it) =>
+                  getItemEffectiveWatchMs(it) > 0 ||
+                  it.watchedMinutes > 0 ||
+                  it.episodesWatchedCount > 0 ||
+                  Boolean(it.watchedWithoutDate)
+              )
+              .sort((a, b) => getItemEffectiveWatchMs(b) - getItemEffectiveWatchMs(a));
+          }
+          case 'recommendations': {
+            const recIds = (recommendations?.items ?? []).map((r) => r.mediaId);
+            const recOrderMap = new Map(recIds.map((id, i) => [id, i]));
+            const matched = allowedItems
+              .filter((it) => recOrderMap.has(it.id))
+              .sort((a, b) => (recOrderMap.get(a.id) ?? 999) - (recOrderMap.get(b.id) ?? 999));
+            return matched.length >= 10
+              ? matched
+              : [
+                  ...matched,
+                  ...allowedItems.filter(
+                    (it) => !recOrderMap.has(it.id) && (it.kind === 'movie' || it.kind === 'series')
+                  ),
+                ];
+          }
+          case 'duck_radar': {
+            const calMatchedTitles = new Set(
+              calendarReleases.map((c) => c.seriesTitle.toLowerCase())
+            );
+            const filmMatchedTitles = new Set(filmStarts.map((f) => f.title.toLowerCase()));
+            const matched = allowedItems.filter(
+              (it) =>
+                calMatchedTitles.has(it.title.toLowerCase()) ||
+                filmMatchedTitles.has(it.title.toLowerCase())
+            );
+            return matched.length > 0
+              ? [
+                  ...matched,
+                  ...allowedItems.filter(
+                    (it) =>
+                      !matched.some((m) => m.id === it.id) &&
+                      (it.kind === 'series' || it.kind === 'movie')
+                  ),
+                ]
+              : allowedItems.filter((it) => it.kind === 'series' || it.kind === 'movie');
+          }
+          default:
+            return [];
+        }
+      };
+
+      const channelPayloads: GoogleTvChannelPayload[] = effectiveChannelKeys
+        .filter((key) => !blockedSet.has(key))
+        .slice(0, 4)
+        .map((channelKey) => {
+          const picked = selectItemsForRubric(channelKey).slice(0, GOOGLE_TV_MAX_CARDS);
+          return {
+            channelKey,
+            channelTitle: HOME_ROW_TEXT_META[channelKey]?.label ?? channelKey,
+            cards: picked.map((it, idx) =>
+              toCard(it, 1700000000000 + (GOOGLE_TV_MAX_CARDS - idx) * 1000)
+            ),
+          };
+        })
+        .filter((ch) => ch.cards.length > 0);
+
+      const synced = syncNativeTvHomeChannels({
+        nasReachable: !libraryError && !isDeviceOffline,
+        deviceId: myDeviceId,
+        channels: channelPayloads,
+      });
+
+      if (synced) {
+        void reportGoogleTvPublishedChannelsApi({
+          token,
+          deviceId: myDeviceId,
+          channelKeys: channelPayloads.map((c) => c.channelKey),
+        }).catch(() => {});
+
+        window.setTimeout(() => {
+          const nativeStatus = getNativeTvHomeChannelsStatus();
+          setGoogleTvNativeStatus(nativeStatus);
+          const nextPending = nativeStatus.pendingApprovalKeys.filter(
+            (k) =>
+              !nativeStatus.declinedChannelKeys.includes(k) &&
+              !autoPromptedTvApprovalKeysRef.current.has(k)
+          );
+          if (nextPending.length > 0 && !pendingTvChannelApproval) {
+            const firstKey = nextPending[0] as HomeRowKey;
+            autoPromptedTvApprovalKeysRef.current.add(firstKey);
+            setPendingTvChannelApproval({
+              channelKey: firstKey,
+              label: HOME_ROW_TEXT_META[firstKey]?.label ?? firstKey,
+              remainingKeys: nextPending.slice(1) as HomeRowKey[],
+            });
+          }
+        }, 1600);
+      }
+    }, 2800);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    calendarReleases,
+    displayInfo.isTv,
+    filmStarts,
+    googleTvState,
+    isDeviceOffline,
+    libraryError,
+    libraryItems,
+    myDeviceId,
+    pendingTvChannelApproval,
+    preferences.googleTvSelectedChannels,
+    recommendations?.items,
+    resolveLauncherReachableCoverUrl,
+    token,
+    user,
+  ]);
 
   // Android-Startbildschirm-Widgets mit aktuellen FSK-gefilterten Inhalten versorgen
   useEffect(() => {
@@ -10037,18 +10371,25 @@ export default function App() {
 
   useEffect(() => {
     if (!token || !user || libraryItems.length === 0) return;
-    const launchMediaId = (mediaId: string | null | undefined) => {
+    const launchDeepLinkTarget = (target: NativeTvDeepLinkTarget | null | undefined) => {
+      const mediaId = target?.mediaId?.trim();
       if (!mediaId) return;
       const match = libraryItemsRef.current.find((it) => it.id === mediaId);
       if (match) {
+        const matchedEpisode =
+          target?.season != null && target?.episode != null && match.episodes?.length
+            ? match.episodes.find(
+                (ep) => ep.season === target.season && ep.episode === target.episode
+              )
+            : undefined;
         setSection('library');
-        handlePlayItemRef.current(match);
+        handlePlayItemRef.current(match, matchedEpisode);
       }
     };
-    launchMediaId(consumePendingNativeTvDeepLink());
+    launchDeepLinkTarget(consumePendingNativeTvDeepLink());
     const onDeepLink = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ mediaId?: string }>).detail;
-      launchMediaId(detail?.mediaId);
+      const detail = (ev as CustomEvent<NativeTvDeepLinkTarget>).detail;
+      launchDeepLinkTarget(detail);
     };
     window.addEventListener('entencenter-tv-deeplink', onDeepLink);
     return () => {
@@ -12882,6 +13223,12 @@ export default function App() {
               },
               {
                 id: 'admin' as const,
+                adminTab: 'googleTv' as const,
+                label: 'Google TV & Geräte',
+                icon: Tv,
+              },
+              {
+                id: 'admin' as const,
                 adminTab: 'network' as const,
                 label: 'Netzwerk-Konfig',
                 icon: Network,
@@ -15016,6 +15363,32 @@ export default function App() {
                 batterySaverStatus={batterySaverStatus}
                 onCollectBackupRestoreData={handleCollectBackupRestoreData}
                 onRestoreBackupPayload={handleRestoreBackupPayload}
+                googleTvBlockedRubrics={googleTvState?.blockedRubrics}
+                googleTvDeviceState={googleTvState}
+                googleTvNativeStatus={googleTvNativeStatus}
+                onRequestGoogleTvChannelConfirmation={(channelKey) => {
+                  setPendingTvChannelApproval({
+                    channelKey,
+                    label: HOME_ROW_TEXT_META[channelKey]?.label ?? channelKey,
+                    remainingKeys: [],
+                  });
+                }}
+                onGoogleTvChannelsUpdated={(nextChannels) => {
+                  if (nextChannels.length > 0 && !googleTvState?.priorityUsername) {
+                    void claimGoogleTvDeviceDefaultApi({
+                      token,
+                      deviceId: myDeviceId,
+                      deviceName: myDeviceName,
+                      deviceKind: myDeviceKind,
+                      isTv: displayInfo.isTv,
+                      actingUsername: user.username,
+                    })
+                      .then(() => refreshGoogleTvState())
+                      .catch(() => {});
+                  } else {
+                    void refreshGoogleTvState();
+                  }
+                }}
               />
             )}
 
@@ -16305,6 +16678,95 @@ export default function App() {
               >
                 <ShieldCheck className="w-4 h-4" />
                 <span>Zugriff genehmigen</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Vorab-Erklärung & Bestätigung für weitere Google-TV-Startbildschirm-Kanäle (Kanal 2–4) */}
+      {pendingTvChannelApproval && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center pl-[calc(0.5rem+var(--app-safe-left,0px))] pr-[calc(0.5rem+var(--app-safe-right,0px))] sm:pl-[calc(1rem+var(--app-safe-left,0px))] sm:pr-[calc(1rem+var(--app-safe-right,0px))] pt-[calc(0.75rem+var(--app-top-clearance,0px))] pb-[calc(0.75rem+var(--app-bottom-clearance,0px))] overflow-hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="google-tv-channel-confirm-title"
+        >
+          <div className="w-full max-w-[min(32rem,calc(min(100vw,var(--app-vw,100vw))-1rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] overflow-y-auto overflow-x-hidden overscroll-contain rounded-2xl bg-[#121722] border border-amber-400/50 shadow-2xl p-5 sm:p-6 space-y-4 box-border">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+                  <Tv className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3
+                    id="google-tv-channel-confirm-title"
+                    className="font-display text-base font-semibold text-white"
+                  >
+                    Kanal auf Google TV hinzufügen
+                  </h3>
+                  <p className="text-xs text-amber-300 font-medium">
+                    Rubrik: {pendingTvChannelApproval.label}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingTvChannelApproval(null)}
+                aria-label="Dialog schließen"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs sm:text-sm text-slate-300 leading-relaxed">
+              <p>
+                Der erste Kanal von EntenCenter erscheint automatisch als Standardkanal auf deinem
+                Google-TV-Startbildschirm. Jeder weitere Kanal (wie{' '}
+                <strong className="text-white">„{pendingTvChannelApproval.label}“</strong>) muss aus
+                Sicherheitsgründen einmalig von dir bestätigt werden.
+              </p>
+              <p className="text-xs text-slate-400">
+                Im nächsten Schritt öffnet Android TV einen kurzen Systemdialog – wähle dort
+                einfach „Hinzufügen“. Position und Reihenfolge der Kanäle kannst du danach jederzeit
+                direkt auf dem Google-TV-Startbildschirm verschieben.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-800">
+              <button
+                type="button"
+                onClick={() => setPendingTvChannelApproval(null)}
+                className="px-3.5 py-2 rounded-lg bg-[#0B0E14] border border-slate-700 text-xs font-medium text-slate-300 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              >
+                Später
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => {
+                  const current = pendingTvChannelApproval;
+                  requestNativeTvChannelConfirmation(current.channelKey);
+                  if (current.remainingKeys.length > 0) {
+                    const nextKey = current.remainingKeys[0];
+                    autoPromptedTvApprovalKeysRef.current.add(nextKey);
+                    setPendingTvChannelApproval({
+                      channelKey: nextKey,
+                      label: HOME_ROW_TEXT_META[nextKey]?.label ?? nextKey,
+                      remainingKeys: current.remainingKeys.slice(1),
+                    });
+                  } else {
+                    setPendingTvChannelApproval(null);
+                  }
+                  window.setTimeout(() => {
+                    setGoogleTvNativeStatus(getNativeTvHomeChannelsStatus());
+                  }, 1200);
+                }}
+                className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-300"
+              >
+                <Tv className="w-4 h-4" />
+                <span>Weiter zur TV-Bestätigung</span>
               </button>
             </div>
           </div>

@@ -69,7 +69,6 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.tvprovider.media.tv.TvContractCompat
-import androidx.tvprovider.media.tv.WatchNextProgram
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -233,6 +232,10 @@ class MainActivity : ComponentActivity() {
     private var backgroundAudioActive: Boolean = false
     @Volatile
     private var pendingDeepLinkMediaId: String? = null
+    @Volatile
+    private var pendingDeepLinkPayloadJson: String? = null
+    @Volatile
+    private var pendingApprovalChannelKey: String = ""
     private var mediaSession: MediaSessionCompat? = null
     private var mediaActionReceiverRegistered: Boolean = false
     private val mediaActionReceiver = object : BroadcastReceiver() {
@@ -287,6 +290,35 @@ class MainActivity : ComponentActivity() {
                 errorMessage = null,
                 requestId = reqId
             )
+        }
+    }
+
+    private val channelBrowsableLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val channelKey = pendingApprovalChannelKey
+        pendingApprovalChannelKey = ""
+        val approved = result.resultCode == RESULT_OK
+        if (channelKey.isNotEmpty()) {
+            if (approved) {
+                GoogleTvHomeSyncWorker.clearChannelDeclined(applicationContext, channelKey)
+            } else {
+                GoogleTvHomeSyncWorker.markChannelDeclined(applicationContext, channelKey)
+            }
+            val detailJson = JSONObject()
+                .put("channelKey", channelKey)
+                .put("approved", approved)
+                .toString()
+            if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+                webView.post {
+                    if (!isDestroyed && !isFinishing) {
+                        webView.evaluateJavascript(
+                            "window.dispatchEvent(new CustomEvent('entencenter-tv-channel-approval',{detail:$detailJson}));",
+                            null
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -725,13 +757,22 @@ class MainActivity : ComponentActivity() {
         val data = intent?.data ?: return
         if (data.scheme.equals("entencenter", ignoreCase = true) && data.host.equals("play", ignoreCase = true)) {
             val mediaId = data.getQueryParameter("mediaId")?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            val season = data.getQueryParameter("season")?.toIntOrNull()
+            val episode = data.getQueryParameter("episode")?.toIntOrNull()
+            val channelKey = data.getQueryParameter("channelKey")?.trim()?.takeIf { it.isNotEmpty() }
+            val payloadObj = JSONObject().put("mediaId", mediaId)
+            if (season != null && season > 0) payloadObj.put("season", season)
+            if (episode != null && episode > 0) payloadObj.put("episode", episode)
+            if (channelKey != null) payloadObj.put("channelKey", channelKey)
+
             pendingDeepLinkMediaId = mediaId
+            pendingDeepLinkPayloadJson = payloadObj.toString()
             if (::webView.isInitialized && !isDestroyed && !isFinishing) {
-                val idLit = JSONObject.quote(mediaId)
+                val payloadLit = payloadObj.toString()
                 webView.post {
                     if (!isDestroyed && !isFinishing) {
                         webView.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('entencenter-tv-deeplink',{detail:{mediaId:$idLit}}));",
+                            "window.dispatchEvent(new CustomEvent('entencenter-tv-deeplink',{detail:$payloadLit}));",
                             null
                         )
                     }
@@ -959,95 +1000,30 @@ class MainActivity : ComponentActivity() {
 
     private fun syncTvWatchNextInternal(payloadJson: String): Boolean {
         val obj = try { JSONObject(payloadJson) } catch (_: Exception) { return false }
-        val itemsArr = obj.optJSONArray("items") ?: JSONArray()
-        nasBridgeIoExecutor.execute {
+        if (!obj.has("items")) return false
+        return GoogleTvHomeSyncWorker.enqueueWatchNextSync(applicationContext, payloadJson)
+    }
+
+    private fun syncTvHomeChannelsInternal(payloadJson: String): Boolean {
+        val obj = try { JSONObject(payloadJson) } catch (_: Exception) { return false }
+        if (!obj.has("channels")) return false
+        return GoogleTvHomeSyncWorker.enqueueHomeChannelsSync(applicationContext, payloadJson)
+    }
+
+    private fun requestTvChannelConfirmationInternal(channelKey: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        val cleanKey = channelKey.trim()
+        if (cleanKey.isEmpty()) return false
+        val channelId = GoogleTvHomeSyncWorker.getChannelIdForKey(applicationContext, cleanKey) ?: return false
+        mainHandler.post {
             runCatching {
-                val existingIds = HashMap<String, Long>()
-                val proj = arrayOf(BaseColumns._ID, TvContractCompat.WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID)
-                contentResolver.query(
-                    TvContractCompat.WatchNextPrograms.CONTENT_URI,
-                    proj,
-                    null,
-                    null,
-                    null
-                )?.use { cursor ->
-                    val idIdx = cursor.getColumnIndex(BaseColumns._ID)
-                    val provIdx = cursor.getColumnIndex(TvContractCompat.WatchNextPrograms.COLUMN_INTERNAL_PROVIDER_ID)
-                    while (cursor.moveToNext()) {
-                        val rowId = if (idIdx >= 0) cursor.getLong(idIdx) else -1L
-                        val provId = if (provIdx >= 0) cursor.getString(provIdx) else null
-                        if (rowId > 0L && !provId.isNullOrBlank()) {
-                            existingIds[provId] = rowId
-                        }
-                    }
+                pendingApprovalChannelKey = cleanKey
+                val intent = Intent(TvContractCompat.ACTION_REQUEST_CHANNEL_BROWSABLE).apply {
+                    putExtra(TvContractCompat.EXTRA_CHANNEL_ID, channelId)
                 }
-
-                val activeIds = HashSet<String>()
-                val limit = minOf(itemsArr.length(), 8)
-                for (i in 0 until limit) {
-                    val item = itemsArr.optJSONObject(i) ?: continue
-                    val mediaId = item.optString("mediaId", "").trim()
-                    val title = item.optString("title", "").trim()
-                    if (mediaId.isEmpty() || title.isEmpty()) continue
-                    activeIds.add(mediaId)
-
-                    val kind = item.optString("kind", "movie")
-                    val subtitle = item.optString("subtitle", "").trim()
-                    val desc = item.optString("description", "").trim()
-                    val coverUrl = item.optString("coverUrl", "").trim()
-                    val watchedMin = item.optDouble("watchedMinutes", 0.0).coerceAtLeast(0.0)
-                    val totalMin = item.optDouble("totalDurationMinutes", 0.0).coerceAtLeast(1.0)
-                    val lastEng = item.optLong("lastEngagementMs", System.currentTimeMillis())
-
-                    val programType = when (kind) {
-                        "series" -> TvContractCompat.PreviewPrograms.TYPE_TV_EPISODE
-                        "movie" -> TvContractCompat.PreviewPrograms.TYPE_MOVIE
-                        else -> TvContractCompat.PreviewPrograms.TYPE_CLIP
-                    }
-
-                    val builder = WatchNextProgram.Builder()
-                        .setType(programType)
-                        .setWatchNextType(TvContractCompat.WatchNextPrograms.WATCH_NEXT_TYPE_CONTINUE)
-                        .setLastEngagementTimeUtcMillis(lastEng)
-                        .setTitle(title)
-                        .setDescription(if (desc.isNotEmpty()) desc else subtitle)
-                        .setDurationMillis((totalMin * 60_000.0).toInt())
-                        .setLastPlaybackPositionMillis((watchedMin * 60_000.0).toInt())
-                        .setIntentUri(Uri.parse("entencenter://play?mediaId=${Uri.encode(mediaId)}"))
-                        .setInternalProviderId(mediaId)
-
-                    if (kind == "series") {
-                        if (item.has("season")) builder.setSeasonNumber(item.optInt("season", 1))
-                        if (item.has("episode")) builder.setEpisodeNumber(item.optInt("episode", 1))
-                        if (subtitle.isNotEmpty()) builder.setEpisodeTitle(subtitle)
-                    }
-                    if (coverUrl.startsWith("http://") || coverUrl.startsWith("https://")) {
-                        builder.setPosterArtUri(Uri.parse(coverUrl))
-                    }
-
-                    val values = builder.build().toContentValues()
-                    val existingRowId = existingIds[mediaId]
-                    if (existingRowId != null) {
-                        contentResolver.update(
-                            TvContractCompat.buildWatchNextProgramUri(existingRowId),
-                            values,
-                            null,
-                            null
-                        )
-                    } else {
-                        contentResolver.insert(TvContractCompat.WatchNextPrograms.CONTENT_URI, values)
-                    }
-                }
-
-                for ((provId, rowId) in existingIds) {
-                    if (!activeIds.contains(provId)) {
-                        contentResolver.delete(
-                            TvContractCompat.buildWatchNextProgramUri(rowId),
-                            null,
-                            null
-                        )
-                    }
-                }
+                channelBrowsableLauncher.launch(intent)
+            }.onFailure {
+                pendingApprovalChannelKey = ""
             }
         }
         return true
@@ -3657,10 +3633,39 @@ class MainActivity : ComponentActivity() {
 
         @Keep
         @JavascriptInterface
+        fun syncTvHomeChannels(payloadJson: String?): Boolean {
+            val clean = payloadJson?.trim() ?: return false
+            return syncTvHomeChannelsInternal(clean)
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun getTvHomeChannelsStatus(): String {
+            return GoogleTvHomeSyncWorker.buildStatusJson(applicationContext)
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun requestTvChannelConfirmation(channelKey: String?): Boolean {
+            val clean = channelKey?.trim() ?: return false
+            return requestTvChannelConfirmationInternal(clean)
+        }
+
+        @Keep
+        @JavascriptInterface
         fun consumePendingDeepLinkMediaId(): String {
             val valId = pendingDeepLinkMediaId ?: ""
             pendingDeepLinkMediaId = null
             return valId
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun consumePendingDeepLinkPayload(): String {
+            val raw = pendingDeepLinkPayloadJson ?: ""
+            pendingDeepLinkPayloadJson = null
+            pendingDeepLinkMediaId = null
+            return raw
         }
 
         @Keep

@@ -44,6 +44,7 @@ import {
   Check,
   Folder,
   ArrowUp,
+  MonitorSmartphone,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -55,12 +56,16 @@ import { AssistantAvatarImage } from './AssistantAvatarImage';
 import {
   ALL_NAS_PROTOCOLS,
   AdminBroadcastNotificationSummary,
+  AdminGoogleTvOverviewResponse,
   AdminMediaErrorReport,
   AdminNasCatalogItem,
   CloudStorageProvider,
   EncryptedCloudVaultEnvelope,
   FSK_LEVELS,
   FskLevel,
+  GoogleTvDeviceRecord,
+  HOME_ROW_TEXT_META,
+  HomeRowKey,
   MediaErrorReportStatus,
   MediaKind,
   NAS_PROTOCOL_CATALOG,
@@ -74,6 +79,7 @@ import {
   UserDataStorageConfig,
   UserDataStorageMode,
   UserDataVaultPreview,
+  getGoogleTvEligibleRubrics,
 } from '../types/marcente';
 import {
   CLOUD_VAULT_FILE_NAME,
@@ -97,6 +103,7 @@ import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBuf
 import {
   browseNasDirectoryTree,
   discoverAndHydrateBackendFromNasBridge,
+  fetchAdminGoogleTvOverviewApi,
   inferMimeTypeFromPath,
   readFileFromNasBridge,
   readLocalBridgeCatalog,
@@ -108,6 +115,8 @@ import {
   saveLocalBridgeScanSettings,
   stripEphemeralMediaUrlForCatalog,
   syncBridgeWatchHistoryFromItems,
+  updateAdminGoogleTvBlockedRubricsApi,
+  updateAdminGoogleTvDevicePriorityApi,
   uploadBinaryFileToNasBridge,
   upsertLocalBridgeCatalogItems,
   writeFileToNasBridge,
@@ -151,6 +160,7 @@ export type AdminSectionTab =
   | 'assistant'
   | 'content'
   | 'profiles'
+  | 'googleTv'
   | 'network'
   | 'paths'
   | 'tmdb'
@@ -162,6 +172,7 @@ type CollapsibleAdminSectionKey =
   | 'errorReports'
   | 'assistant'
   | 'profiles'
+  | 'googleTv'
   | 'network'
   | 'paths'
   | 'tmdb'
@@ -177,6 +188,7 @@ const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = 
   errorReports: false,
   assistant: false,
   profiles: false,
+  googleTv: false,
   network: false,
   paths: false,
   tmdb: false,
@@ -416,6 +428,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       errorReports: collapsed,
       assistant: collapsed,
       profiles: collapsed,
+      googleTv: collapsed,
       network: collapsed,
       paths: collapsed,
       tmdb: collapsed,
@@ -442,6 +455,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       setCollapsedSections((prev) => ({ ...prev, assistant: false }));
     } else if (nextTab === 'profiles') {
       setCollapsedSections((prev) => ({ ...prev, profiles: false }));
+    } else if (nextTab === 'googleTv') {
+      setCollapsedSections((prev) => ({ ...prev, googleTv: false }));
     } else if (nextTab === 'network') {
       setCollapsedSections((prev) => ({ ...prev, network: false }));
     } else if (nextTab === 'paths') {
@@ -473,6 +488,15 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const [errorReports, setErrorReports] = useState<AdminMediaErrorReport[]>([]);
   const [loadingErrorReports, setLoadingErrorReports] = useState(true);
   const [errorReportsError, setErrorReportsError] = useState<string | null>(null);
+
+  // Google TV & Geräte (Vorrang-Nutzer & Rubriken-Sperre)
+  const [googleTvOverview, setGoogleTvOverview] =
+    useState<AdminGoogleTvOverviewResponse | null>(null);
+  const [loadingGoogleTv, setLoadingGoogleTv] = useState(true);
+  const [googleTvError, setGoogleTvError] = useState<string | null>(null);
+  const [googleTvNotice, setGoogleTvNotice] = useState<string | null>(null);
+  const [savingGoogleTvDeviceId, setSavingGoogleTvDeviceId] = useState<string | null>(null);
+  const [savingBlockedRubrics, setSavingBlockedRubrics] = useState(false);
 
   const [profiles, setProfiles] = useState<AdminProfileEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1540,6 +1564,120 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     [resolveBridgeTargetForAdmin, token]
   );
 
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+
+  const loadGoogleTvAdminOverview = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setGoogleTvOverview(null);
+      setGoogleTvError(null);
+      setLoadingGoogleTv(false);
+      return;
+    }
+    setLoadingGoogleTv(true);
+    setGoogleTvError(null);
+    try {
+      const fallbackUsers: AdminGoogleTvOverviewResponse['users'] = profilesRef.current.map((p) => ({
+        username: p.username,
+        displayName: p.displayName,
+        role: p.role,
+        fskLimit: p.fskLimit,
+        googleTvSelectedChannels: [],
+      }));
+      const data = await fetchAdminGoogleTvOverviewApi(token, fallbackUsers);
+      setGoogleTvOverview(data);
+    } catch (err) {
+      setGoogleTvError(
+        err instanceof Error
+          ? err.message
+          : 'Google-TV-Geräteübersicht konnte nicht geladen werden.'
+      );
+    } finally {
+      setLoadingGoogleTv(false);
+    }
+  }, [token, user.role]);
+
+  const handleSetGoogleTvDevicePriority = useCallback(
+    async (device: GoogleTvDeviceRecord, nextPriorityUsername: string | null) => {
+      setSavingGoogleTvDeviceId(device.deviceId);
+      setGoogleTvError(null);
+      setGoogleTvNotice(null);
+      try {
+        const updatedDevice = await updateAdminGoogleTvDevicePriorityApi({
+          token,
+          deviceId: device.deviceId,
+          priorityUsername: nextPriorityUsername,
+        });
+        setGoogleTvOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                devices: prev.devices.map((d) =>
+                  d.deviceId === updatedDevice.deviceId ? updatedDevice : d
+                ),
+              }
+            : prev
+        );
+        const label = nextPriorityUsername
+          ? `Vorrang-Nutzer für „${device.deviceName}“ auf ${nextPriorityUsername} gesetzt.`
+          : `Fester Vorrang für „${device.deviceName}“ entfernt (Ersteinrichtung gilt bei Bedarf).`;
+        setGoogleTvNotice(label);
+        await loadGoogleTvAdminOverview();
+      } catch (err) {
+        setGoogleTvError(
+          err instanceof Error
+            ? err.message
+            : 'Vorrang-Nutzer für dieses Gerät konnte nicht gespeichert werden.'
+        );
+      } finally {
+        setSavingGoogleTvDeviceId(null);
+      }
+    },
+    [loadGoogleTvAdminOverview, token]
+  );
+
+  const handleToggleGoogleTvBlockedRubric = useCallback(
+    async (rubricKey: HomeRowKey) => {
+      const currentBlocked = googleTvOverview?.blockedRubrics ?? [];
+      const isCurrentlyBlocked = currentBlocked.includes(rubricKey);
+      const nextBlocked = isCurrentlyBlocked
+        ? currentBlocked.filter((k) => k !== rubricKey)
+        : [...currentBlocked, rubricKey];
+      setSavingBlockedRubrics(true);
+      setGoogleTvError(null);
+      setGoogleTvNotice(null);
+      try {
+        const saved = await updateAdminGoogleTvBlockedRubricsApi({
+          token,
+          blockedRubrics: nextBlocked,
+        });
+        setGoogleTvOverview((prev) =>
+          prev
+            ? {
+                ...prev,
+                blockedRubrics: saved,
+              }
+            : prev
+        );
+        const rubricLabel = HOME_ROW_TEXT_META[rubricKey]?.label ?? rubricKey;
+        setGoogleTvNotice(
+          isCurrentlyBlocked
+            ? `Rubrik „${rubricLabel}“ für Google TV wieder freigegeben.`
+            : `Rubrik „${rubricLabel}“ für den Google-TV-Startbildschirm gesperrt.`
+        );
+      } catch (err) {
+        setGoogleTvError(
+          err instanceof Error
+            ? err.message
+            : 'Rubriken-Sperre konnte nicht gespeichert werden.'
+        );
+      } finally {
+        setSavingBlockedRubrics(false);
+      }
+    },
+    [googleTvOverview?.blockedRubrics, token]
+  );
+
   const initialLoadRunKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const loadKey = `${token}:${user.role}:${user.username}`;
@@ -1553,6 +1691,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     void loadAssistantAvatar();
     void loadAdminBroadcasts();
     void loadAdminErrorReports();
+    void loadGoogleTvAdminOverview();
   }, [
     token,
     user.role,
@@ -1565,6 +1704,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     loadAssistantAvatar,
     loadAdminBroadcasts,
     loadAdminErrorReports,
+    loadGoogleTvAdminOverview,
   ]);
 
   const handleBroadcastsChange = useCallback((nextBroadcasts: AdminBroadcastNotificationSummary[]) => {
@@ -3364,6 +3504,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const showAssistantSection = activeTab === 'all' || activeTab === 'assistant';
   const showContentSection = activeTab === 'all' || activeTab === 'content';
   const showProfilesSection = activeTab === 'all' || activeTab === 'profiles';
+  const showGoogleTvSection = activeTab === 'all' || activeTab === 'googleTv';
   const showNetworkSection = activeTab === 'all' || activeTab === 'network';
   const showPathsSection = activeTab === 'all' || activeTab === 'paths';
   const showTmdbSection = activeTab === 'all' || activeTab === 'tmdb';
@@ -3468,6 +3609,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                 { id: 'assistant', label: 'Enten-Assistent' },
                 { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
                 { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
+                { id: 'googleTv', label: `Google TV & Geräte (${googleTvOverview?.devices.length ?? 0})` },
                 { id: 'network', label: 'Netzwerk-Konfiguration' },
                 { id: 'paths', label: 'Pfad-Einstellungen' },
                 { id: 'tmdb', label: 'TMDB API' },
@@ -4159,6 +4301,400 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
         </div>
       </>
       )}
+      </section>
+      )}
+
+      {/* Google TV: Vorrang-Nutzer pro Gerät & Rubriken-Sperre */}
+      {showGoogleTvSection && (
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <div
+          className={`px-6 py-5 flex flex-wrap items-center justify-between gap-4 ${
+            !collapsedSections.googleTv ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
+          <button
+            type="button"
+            aria-expanded={!collapsedSections.googleTv}
+            onClick={() => toggleSectionCollapse('googleTv')}
+            className="flex items-center gap-3.5 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-xl p-1 -m-1"
+          >
+            <span className="w-10 h-10 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-400 flex items-center justify-center shrink-0">
+              <Tv className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                Google TV &amp; Startbildschirm-Kanäle
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Lege pro TV-Gerät den Vorrang-Nutzer fest und sperre bei Bedarf einzelne Rubriken
+                global für den Google-TV-Startbildschirm.
+              </p>
+            </div>
+          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadGoogleTvAdminOverview()}
+              disabled={loadingGoogleTv}
+              title="Google-TV-Übersicht aktualisieren"
+              className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingGoogleTv ? 'animate-spin' : ''}`} />
+              <span>Aktualisieren</span>
+            </button>
+            <button
+              type="button"
+              aria-expanded={!collapsedSections.googleTv}
+              aria-label={
+                collapsedSections.googleTv ? 'Google-TV-Bereich aufklappen' : 'Google-TV-Bereich zuklappen'
+              }
+              onClick={() => toggleSectionCollapse('googleTv')}
+              className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              {collapsedSections.googleTv ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {!collapsedSections.googleTv && (
+          <div className="p-6 space-y-6">
+            <div className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-slate-300 leading-relaxed space-y-1.5">
+              <p>
+                <strong className="text-white">So funktioniert die Zuordnung am TV:</strong> Der
+                Google-TV-Startbildschirm gehört dem Gerät, nicht dem Profil. Deshalb bestimmt der
+                hier festgelegte <strong className="text-amber-300">Vorrang-Nutzer</strong>,
+                welche maximal 4 Rubriken auf diesem Fernseher veröffentlicht werden – auch wenn
+                zwischendurch ein anderes Familienmitglied am TV angemeldet ist.
+              </p>
+              <p className="text-slate-400">
+                Wurde noch kein Vorrang-Nutzer festgelegt, übernimmt automatisch der Nutzer, der
+                Google TV auf diesem Gerät zuerst eingerichtet hat. „Weiterschauen“ läuft als
+                Systemreihe immer unabhängig davon.
+              </p>
+            </div>
+
+            {googleTvError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{googleTvError}</span>
+              </div>
+            )}
+
+            {googleTvNotice && (
+              <div
+                role="status"
+                className="p-3 rounded-lg bg-emerald-950/50 border border-emerald-800/70 text-xs text-emerald-200 flex items-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{googleTvNotice}</span>
+              </div>
+            )}
+
+            {/* Teil 1: Bekannte Geräte & Vorrang-Nutzer */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-white">
+                  Bekannte Geräte &amp; Vorrang-Nutzer
+                </h3>
+                <span className="text-xs text-slate-400 tabular-nums">
+                  {googleTvOverview?.devices.length ?? 0} Gerät(e) bekannt
+                </span>
+              </div>
+
+              {loadingGoogleTv && !googleTvOverview ? (
+                <div className="p-6 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-slate-400 flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                  <span>Lade bekannte TV-Geräte und Kanalzuordnungen…</span>
+                </div>
+              ) : !googleTvOverview || googleTvOverview.devices.length === 0 ? (
+                <div className="p-5 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-slate-400">
+                  Noch kein TV-Gerät beim NAS registriert. Sobald sich EntenCenter auf einem
+                  Android-TV- oder Google-TV-Gerät anmeldet, erscheint das Gerät hier automatisch.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {googleTvOverview.devices.map((dev) => {
+                    const isSavingDev = savingGoogleTvDeviceId === dev.deviceId;
+                    const candidateUsers =
+                      googleTvOverview.users.length > 0
+                        ? googleTvOverview.users
+                        : profiles.map((p) => ({
+                            username: p.username,
+                            displayName: p.displayName,
+                            role: p.role,
+                            fskLimit: p.fskLimit,
+                            googleTvSelectedChannels: [] as HomeRowKey[],
+                          }));
+                    const blockedSet = new Set<HomeRowKey>(googleTvOverview.blockedRubrics ?? []);
+                    const selectedPriorityUser = candidateUsers.find(
+                      (u) => u.username === dev.priorityUsername
+                    );
+                    const effectivePreviewKeys: HomeRowKey[] =
+                      dev.publishedChannelKeys.length > 0
+                        ? dev.publishedChannelKeys
+                        : (selectedPriorityUser?.googleTvSelectedChannels ?? []).filter(
+                            (k) => !blockedSet.has(k)
+                          );
+                    const previewLabels =
+                      dev.publishedChannelLabels.length > 0
+                        ? dev.publishedChannelLabels
+                        : effectivePreviewKeys.map((k) => HOME_ROW_TEXT_META[k]?.label ?? k);
+
+                    const formattedLastSeen = (() => {
+                      try {
+                        return new Date(dev.lastSeenAt).toLocaleString('de-DE', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          year: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                      } catch {
+                        return dev.lastSeenAt;
+                      }
+                    })();
+
+                    return (
+                      <div
+                        key={dev.deviceId}
+                        className="p-4 rounded-xl bg-[#0B0E14] border border-slate-800 space-y-4"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="flex items-start gap-3 min-w-0">
+                            <span className="w-9 h-9 rounded-lg bg-slate-900 border border-slate-800 text-amber-400 flex items-center justify-center shrink-0 mt-0.5">
+                              {dev.isTv ? (
+                                <Tv className="w-4 h-4" />
+                              ) : (
+                                <MonitorSmartphone className="w-4 h-4" />
+                              )}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-sm font-semibold text-white">
+                                  {dev.deviceName || 'Unbekanntes Gerät'}
+                                </span>
+                                <span className="text-[11px] px-2 py-0.5 rounded border border-slate-700 bg-slate-900 text-slate-300">
+                                  {dev.isTv ? 'TV-Gerät' : dev.deviceKind}
+                                </span>
+                              </div>
+                              <p className="text-[11px] font-mono text-slate-500 mt-0.5 truncate">
+                                ID: {dev.deviceId}
+                              </p>
+                              <p className="text-[11px] text-slate-400 mt-1 tabular-nums">
+                                Zuletzt aktiv: {formattedLastSeen}
+                                {dev.firstSetupByUsername
+                                  ? ` · Ersteinrichtung durch: ${dev.firstSetupByUsername}`
+                                  : ''}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="text-right shrink-0">
+                            <p className="text-[11px] text-slate-400">Aktiver Vorrang-Nutzer</p>
+                            <p className="text-xs font-semibold text-amber-300 mt-0.5">
+                              {dev.priorityUsername
+                                ? selectedPriorityUser?.displayName || dev.priorityUsername
+                                : 'Noch nicht festgelegt'}
+                            </p>
+                          </div>
+                        </div>
+
+                        {dev.priorityAutoAssigned && dev.priorityUsername && (
+                          <div
+                            role="status"
+                            className="p-2.5 rounded-lg bg-amber-400/10 border border-amber-400/35 text-xs text-amber-200 flex items-start gap-2"
+                          >
+                            <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                            <span>
+                              Hinweis: Für dieses Gerät wurde noch kein fester Vorrang-Nutzer gesetzt.
+                              Aktuell gilt automatisch die Auswahl von{' '}
+                              <strong>
+                                {selectedPriorityUser?.displayName || dev.priorityUsername}
+                              </strong>{' '}
+                              (Ersteinrichtung). Du kannst unten jederzeit einen anderen Nutzer
+                              festlegen.
+                            </span>
+                          </div>
+                        )}
+
+                        {!dev.priorityUsername && (
+                          <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 text-xs text-slate-300">
+                            Noch kein Vorrang-Nutzer festgelegt. Sobald ein Nutzer auf diesem Gerät
+                            Google-TV-Rubriken auswählt oder du unten einen Nutzer auswählst, wird
+                            dessen Kanalauswahl übernommen.
+                          </div>
+                        )}
+
+                        {/* D-Pad bedienbare Vorrang-Nutzer-Auswahl */}
+                        <div className="space-y-2">
+                          <span className="text-xs font-medium text-slate-300 block">
+                            Vorrang-Nutzer für dieses Gerät wählen (per Fernbedienung / D-Pad auswählbar)
+                          </span>
+                          <div
+                            role="group"
+                            aria-label={`Vorrang-Nutzer für ${dev.deviceName}`}
+                            className="flex flex-wrap items-center gap-2"
+                          >
+                            {candidateUsers.map((candidate) => {
+                              const isSelected = dev.priorityUsername === candidate.username;
+                              return (
+                                <button
+                                  key={candidate.username}
+                                  type="button"
+                                  disabled={isSavingDev}
+                                  aria-pressed={isSelected}
+                                  onClick={() =>
+                                    void handleSetGoogleTvDevicePriority(dev, candidate.username)
+                                  }
+                                  className={`px-3 py-2 rounded-lg border text-xs transition-colors flex items-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                                    isSelected
+                                      ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
+                                      : 'bg-[#121722] border-slate-700 text-slate-200 hover:border-amber-400/60 hover:text-white'
+                                  }`}
+                                >
+                                  {isSavingDev && isSelected ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : isSelected ? (
+                                    <Check className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Users className="w-3.5 h-3.5 text-amber-400" />
+                                  )}
+                                  <span>
+                                    {candidate.displayName || candidate.username}
+                                    {candidate.username !== candidate.displayName
+                                      ? ` (${candidate.username})`
+                                      : ''}
+                                  </span>
+                                  <span
+                                    className={`text-[10px] tabular-nums ${
+                                      isSelected ? 'text-slate-800' : 'text-slate-400'
+                                    }`}
+                                  >
+                                    FSK {candidate.fskLimit}
+                                  </span>
+                                </button>
+                              );
+                            })}
+
+                            {dev.priorityUsername && (
+                              <button
+                                type="button"
+                                disabled={isSavingDev}
+                                onClick={() => void handleSetGoogleTvDevicePriority(dev, null)}
+                                className="px-3 py-2 rounded-lg border border-slate-700 bg-[#121722] hover:bg-slate-800 text-xs text-slate-300 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                              >
+                                Festen Vorrang zurücksetzen
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Vorschau der aktuell veröffentlichten Kanäle */}
+                        <div className="pt-3 border-t border-slate-800/80 space-y-1.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="text-slate-400 font-medium">
+                              Vorschau veröffentlichter Google-TV-Kanäle
+                            </span>
+                            {dev.publishedAt && (
+                              <span className="text-[11px] text-slate-500 tabular-nums">
+                                Stand:{' '}
+                                {new Date(dev.publishedAt).toLocaleString('de-DE', {
+                                  day: '2-digit',
+                                  month: '2-digit',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          {previewLabels.length > 0 ? (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              {previewLabels.map((label, idx) => (
+                                <span
+                                  key={`${dev.deviceId}-chan-${idx}`}
+                                  className="px-2.5 py-1 rounded-lg bg-[#121722] border border-slate-800 text-xs text-slate-200 tabular-nums"
+                                >
+                                  {idx + 1}. {label}
+                                  {idx === 0 ? ' (Standard)' : ''}
+                                </span>
+                              ))}
+                            </div>
+                          ) : (
+                            <p className="text-xs text-slate-500">
+                              Der Vorrang-Nutzer hat aktuell noch keine Rubriken für Google TV
+                              ausgewählt (Systemreihe „Weiterschauen“ bleibt dennoch aktiv).
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Teil 2: Rubriken global für Google TV sperren (z. B. Kinderschutz) */}
+            <div className="pt-4 border-t border-slate-800/80 space-y-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  Rubriken für den Google-TV-Startbildschirm sperren
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Gesperrte Rubriken dürfen auf keinem TV-Startbildschirm veröffentlicht werden (z. B.
+                  für Kinderschutz). Im Profil erscheinen sie ausgegraut mit Hinweis.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {getGoogleTvEligibleRubrics().map((rubric) => {
+                  const isBlocked = (googleTvOverview?.blockedRubrics ?? []).includes(rubric.key);
+                  return (
+                    <button
+                      key={rubric.key}
+                      type="button"
+                      role="switch"
+                      aria-checked={isBlocked}
+                      disabled={savingBlockedRubrics}
+                      onClick={() => void handleToggleGoogleTvBlockedRubric(rubric.key)}
+                      className={`p-3.5 rounded-xl border text-left transition-colors flex items-center justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                        isBlocked
+                          ? 'bg-rose-950/25 border-rose-500/45 text-white'
+                          : 'bg-[#0B0E14] border-slate-800 text-slate-200 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          {isBlocked && <Lock className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+                          <span className="text-xs font-semibold truncate">{rubric.label}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">
+                          {rubric.description}
+                        </p>
+                      </div>
+                      <span
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border shrink-0 ${
+                          isBlocked
+                            ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                            : 'bg-slate-900 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        {isBlocked ? 'Gesperrt' : 'Freigegeben'}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        )}
       </section>
       )}
 
