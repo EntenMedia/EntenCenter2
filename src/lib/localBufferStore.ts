@@ -436,6 +436,54 @@ function sanitizeBufferNasConnection(
   };
 }
 
+function normalizeOnboardingBufferShape(
+  parsed: Partial<LocalOnboardingBuffer>
+): LocalOnboardingBuffer {
+  const rawUser = parsed.user as Partial<LocalOnboardingBuffer['user']>;
+  const safeUsername = typeof rawUser?.username === 'string' ? rawUser.username : 'admin';
+  const nowIso = new Date().toISOString();
+  return {
+    ...(parsed as LocalOnboardingBuffer),
+    version: 1,
+    mode:
+      parsed.mode === 'storage_bridge_active'
+        ? 'storage_bridge_active'
+        : parsed.mode === 'pending_nas_sync'
+          ? 'pending_nas_sync'
+          : 'local_fallback',
+    serverUrl: typeof parsed.serverUrl === 'string' ? parsed.serverUrl : '',
+    connectionScope: parsed.connectionScope === 'internet' ? 'internet' : 'lan',
+    autoBackgroundCheck:
+      typeof parsed.autoBackgroundCheck === 'boolean' ? parsed.autoBackgroundCheck : true,
+    createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : nowIso,
+    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : nowIso,
+    user: {
+      id: typeof rawUser?.id === 'string' && rawUser.id ? rawUser.id : `local-${safeUsername}`,
+      username: safeUsername,
+      displayName:
+        typeof rawUser?.displayName === 'string' && rawUser.displayName.trim()
+          ? rawUser.displayName
+          : safeUsername,
+      password: typeof rawUser?.password === 'string' ? rawUser.password : '',
+      role: 'admin',
+      fskLimit:
+        rawUser?.fskLimit === 0 ||
+        rawUser?.fskLimit === 6 ||
+        rawUser?.fskLimit === 12 ||
+        rawUser?.fskLimit === 16 ||
+        rawUser?.fskLimit === 18
+          ? rawUser.fskLimit
+          : 18,
+      avatarColor:
+        typeof rawUser?.avatarColor === 'string' && rawUser.avatarColor
+          ? rawUser.avatarColor
+          : '#F59E0B',
+      createdAt: typeof rawUser?.createdAt === 'string' ? rawUser.createdAt : nowIso,
+    },
+    nasConnection: sanitizeBufferNasConnection(parsed.nasConnection),
+  };
+}
+
 function parseBufferJson(raw: string | null | undefined): LocalOnboardingBuffer | null {
   if (!raw || typeof raw !== 'string') return null;
   try {
@@ -449,10 +497,7 @@ function parseBufferJson(raw: string | null | undefined): LocalOnboardingBuffer 
       typeof parsed.user.username === 'string' &&
       typeof parsed.user.password === 'string'
     ) {
-      return {
-        ...(parsed as LocalOnboardingBuffer),
-        nasConnection: sanitizeBufferNasConnection(parsed.nasConnection),
-      };
+      return normalizeOnboardingBufferShape(parsed);
     }
   } catch {
     // Ungültiger Puffer
@@ -510,8 +555,8 @@ export async function hydrateLocalOnboardingBufferFromIndexedDb(): Promise<Local
         const decFritzSecret = await decryptBrowserSecret(
           parsed.encryptedFritzPassword as Parameters<typeof decryptBrowserSecret>[0]
         );
-        const hydrated: LocalOnboardingBuffer = {
-          ...(parsed as LocalOnboardingBuffer),
+        const hydrated = normalizeOnboardingBufferShape({
+          ...parsed,
           user: {
             ...parsed.user,
             password: decPass || parsed.user.password || '',
@@ -523,7 +568,7 @@ export async function hydrateLocalOnboardingBufferFromIndexedDb(): Promise<Local
                 fritzPassword: decFritzSecret || parsed.nasConnection.fritzPassword,
               }
             : null,
-        };
+        });
         if (!syncExisting || (!syncExisting.user.password && hydrated.user.password)) {
           return hydrated;
         }

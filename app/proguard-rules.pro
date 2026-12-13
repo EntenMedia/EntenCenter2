@@ -22,6 +22,11 @@
 -keep class de.entencenter.app.NetworkToolsHelper { *; }
 -keep class de.entencenter.app.NetworkToolsHelper$* { *; }
 -keep class de.entencenter.app.widget.** { *; }
+-keep class de.entencenter.app.GoogleTvHomeSyncWorker { *; }
+-keep class de.entencenter.app.GoogleTvHomeSyncWorker$* { *; }
+-keep class de.entencenter.app.TvContinueWatchingAdapter { *; }
+-keep class de.entencenter.app.TvContractWatchNextAdapter { *; }
+-keep class de.entencenter.app.TvContractWatchNextAdapter$* { *; }
 
 # Media3 & NextLib FFmpeg Software-Decoder im Release-Build schützen
 -keep class androidx.media3.decoder.** { *; }

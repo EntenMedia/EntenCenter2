@@ -142,6 +142,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_STORAGE_TREE_URI = "device_storage_tree_uri"
         private const val KEY_STORAGE_FOLDER_LABEL = "device_storage_folder_label"
         private const val KEY_TV_BACK_LONG_PRESS_ENABLED = "tv_back_long_press_enabled"
+        private const val KEY_LAST_LAUNCHED_APP_VERSION = "last_launched_app_version_v1"
         private const val APP_HOST = "app.entencenter.local"
         private const val MEDIA_CHANNEL_ID = "entencenter_playback_channel"
         private const val MEDIA_NOTIFICATION_ID = 4041
@@ -525,8 +526,8 @@ class MainActivity : ComponentActivity() {
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                defaultFocusHighlightEnabled = false
-                setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                runCatching { defaultFocusHighlightEnabled = false }
+                runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
             }
         }
         rootContainer.addView(webView)
@@ -744,6 +745,11 @@ class MainActivity : ComponentActivity() {
         handleIncomingDeepLinkIntent(intent)
 
         updateDisplayInsetsSnapshot(0, 0, 0, 0)
+        val appVersionMarker = "${BuildConfig.VERSION_CODE}:${BuildConfig.VERSION_NAME}"
+        if (prefs().getString(KEY_LAST_LAUNCHED_APP_VERSION, null) != appVersionMarker) {
+            runCatching { webView.clearCache(true) }
+            prefs().edit().putString(KEY_LAST_LAUNCHED_APP_VERSION, appVersionMarker).apply()
+        }
         webView.loadUrl("https://$APP_HOST/index.html")
     }
 
@@ -2176,7 +2182,19 @@ class MainActivity : ComponentActivity() {
         } ?: return null
 
         val effectiveName = if (!normalized.contains('.')) "index.html" else normalized
-        return WebResourceResponse(guessAssetMimeType(effectiveName), "UTF-8", stream)
+        val responseHeaders = mapOf(
+            "Cache-Control" to "no-store, no-cache, must-revalidate, max-age=0",
+            "Pragma" to "no-cache",
+            "Expires" to "0"
+        )
+        return WebResourceResponse(
+            guessAssetMimeType(effectiveName),
+            "UTF-8",
+            200,
+            "OK",
+            responseHeaders,
+            stream
+        )
     }
 
     private fun guessAssetMimeType(path: String): String {

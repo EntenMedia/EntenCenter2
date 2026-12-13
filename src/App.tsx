@@ -1698,7 +1698,35 @@ function readStoredSession(): StoredSession | null {
       parsed.user &&
       typeof parsed.user.username === 'string'
     ) {
-      return { token: parsed.token, user: parsed.user };
+      const u = parsed.user as Partial<NasUser>;
+      const safeUsername = parsed.user.username;
+      return {
+        token: parsed.token,
+        user: {
+          ...parsed.user,
+          id: typeof u.id === 'string' && u.id ? u.id : `user-${safeUsername}`,
+          username: safeUsername,
+          displayName:
+            typeof u.displayName === 'string' && u.displayName.trim()
+              ? u.displayName
+              : safeUsername,
+          role: u.role === 'admin' ? 'admin' : 'family',
+          fskLimit:
+            u.fskLimit === 0 ||
+            u.fskLimit === 6 ||
+            u.fskLimit === 12 ||
+            u.fskLimit === 16 ||
+            u.fskLimit === 18
+              ? u.fskLimit
+              : 18,
+          avatarColor:
+            typeof u.avatarColor === 'string' && u.avatarColor ? u.avatarColor : '#F59E0B',
+          createdAt:
+            typeof u.createdAt === 'string' && u.createdAt
+              ? u.createdAt
+              : new Date().toISOString(),
+        },
+      };
     }
   } catch {
     // Ungültige gespeicherte Daten ignorieren
@@ -1808,23 +1836,35 @@ function readServerViewSnapshot(
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ServerViewSnapshotPayload>;
     if (!Array.isArray(parsed?.items) || parsed.items.length === 0) return null;
+    const validItems = parsed.items.filter(
+      (item): item is NasMediaItem =>
+        Boolean(item && typeof item === 'object' && typeof item.id === 'string' && typeof item.title === 'string')
+    );
+    if (validItems.length === 0) return null;
     return {
       savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : '',
-      items: refreshSnapshotItemsForToken(parsed.items, activeToken),
-      recommendations: parsed.recommendations ?? null,
+      items: refreshSnapshotItemsForToken(validItems, activeToken),
+      recommendations:
+        parsed.recommendations && typeof parsed.recommendations === 'object'
+          ? parsed.recommendations
+          : null,
       savedCollections: Array.isArray(parsed.savedCollections) ? parsed.savedCollections : [],
       calendarReleases: Array.isArray(parsed.calendarReleases)
-        ? parsed.calendarReleases.map((rel) => ({
-            ...rel,
-            coverUrl: rewriteApiNasUrlToken(rel.coverUrl, activeToken) ?? rel.coverUrl,
-          }))
+        ? parsed.calendarReleases
+            .filter((rel): rel is CalendarRelease => Boolean(rel && typeof rel === 'object' && rel.id))
+            .map((rel) => ({
+              ...rel,
+              coverUrl: rewriteApiNasUrlToken(rel.coverUrl, activeToken) ?? rel.coverUrl,
+            }))
         : undefined,
       filmStarts: Array.isArray(parsed.filmStarts)
-        ? parsed.filmStarts.map((rel) => ({
-            ...rel,
-            coverUrl: rewriteApiNasUrlToken(rel.coverUrl, activeToken) ?? rel.coverUrl,
-            posterUrl: rewriteApiNasUrlToken(rel.posterUrl, activeToken) ?? rel.posterUrl,
-          }))
+        ? parsed.filmStarts
+            .filter((rel): rel is FilmStartRelease => Boolean(rel && typeof rel === 'object' && rel.id))
+            .map((rel) => ({
+              ...rel,
+              coverUrl: rewriteApiNasUrlToken(rel.coverUrl, activeToken) ?? rel.coverUrl,
+              posterUrl: rewriteApiNasUrlToken(rel.posterUrl, activeToken) ?? rel.posterUrl,
+            }))
         : undefined,
     };
   } catch {
@@ -1896,7 +1936,9 @@ function readBridgeRecommendationsCache(
   try {
     const raw = window.localStorage.getItem(`${BRIDGE_RECS_CACHE_PREFIX}${cleanUser}`);
     if (!raw) return null;
-    return JSON.parse(raw) as DuckRecommendationData;
+    const parsed = JSON.parse(raw) as Partial<DuckRecommendationData> | null;
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.items)) return null;
+    return parsed as DuckRecommendationData;
   } catch {
     return null;
   }
@@ -2326,8 +2368,8 @@ export default function App() {
       if (!active || !recovered) return;
       const fallbackUser = toNasUserFromBuffer(recovered);
       setFallbackBuffer(recovered);
-      setFallbackServerInput(recovered.serverUrl);
-      setFallbackAutoCheck(recovered.autoBackgroundCheck);
+      setFallbackServerInput(recovered.serverUrl ?? '');
+      setFallbackAutoCheck(recovered.autoBackgroundCheck ?? true);
       persistStoredSession(recovered.localToken, fallbackUser);
       setToken(recovered.localToken);
       setUser(fallbackUser);
@@ -8048,7 +8090,7 @@ export default function App() {
     ) {
       return;
     }
-    const effectiveTarget = (fallbackServerInput.trim() || fallbackBuffer.serverUrl).trim();
+    const effectiveTarget = (fallbackServerInput.trim() || fallbackBuffer.serverUrl || '').trim();
     if (isNativeAndroidShell() && !effectiveTarget) {
       return;
     }
@@ -13589,6 +13631,160 @@ export default function App() {
     scrollViewportToTop();
   }, [scrollViewportToTop]);
 
+  const playerFullscreenActive = Boolean(activePlayerItem && !isPlayerMinimized);
+  const suspendMainShellDuringFullscreen =
+    playerFullscreenActive && preferences.playerSuspendHomeDuringPlayback !== false;
+  const savedMainScrollYRef = useRef<number>(0);
+  const savedMainFocusMediaIdRef = useRef<string | null>(null);
+  const wasMainShellSuspendedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    if (suspendMainShellDuringFullscreen) return;
+
+    const handleScrollTrack = () => {
+      savedMainScrollYRef.current = window.scrollY || window.pageYOffset || 0;
+    };
+    const handleFocusTrack = (evt: FocusEvent) => {
+      const target = evt.target;
+      if (!(target instanceof HTMLElement)) return;
+      const cardEl = target.closest<HTMLElement>('[data-mc-media-id]');
+      if (cardEl?.dataset.mcMediaId) {
+        savedMainFocusMediaIdRef.current = cardEl.dataset.mcMediaId;
+      }
+    };
+    handleScrollTrack();
+    window.addEventListener('scroll', handleScrollTrack, { passive: true });
+    document.addEventListener('focusin', handleFocusTrack, { passive: true });
+    return () => {
+      window.removeEventListener('scroll', handleScrollTrack);
+      document.removeEventListener('focusin', handleFocusTrack);
+    };
+  }, [suspendMainShellDuringFullscreen]);
+
+  useEffect(() => {
+    const prevSuspended = wasMainShellSuspendedRef.current;
+    wasMainShellSuspendedRef.current = suspendMainShellDuringFullscreen;
+    if (!prevSuspended || suspendMainShellDuringFullscreen) return;
+
+    const targetY = savedMainScrollYRef.current;
+    const targetMediaId = savedMainFocusMediaIdRef.current;
+    let raf2: number | null = null;
+    const raf1 = window.requestAnimationFrame(() => {
+      if (targetY > 0) {
+        window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
+      }
+      raf2 = window.requestAnimationFrame(() => {
+        if (targetY > 0) {
+          window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
+        }
+        if (targetMediaId && document.documentElement.dataset.isTv === 'true') {
+          const safeId =
+            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+              ? CSS.escape(targetMediaId)
+              : targetMediaId.replace(/"/g, '\\"');
+          const el =
+            document.querySelector<HTMLElement>(`[data-mc-media-id="${safeId}"] button`) ??
+            document.querySelector<HTMLElement>(`[data-mc-media-id="${safeId}"]`);
+          if (el && el.isConnected) {
+            try {
+              el.focus({ preventScroll: true });
+            } catch {
+              el.focus();
+            }
+          }
+        }
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) window.cancelAnimationFrame(raf2);
+    };
+  }, [suspendMainShellDuringFullscreen]);
+
+  const wasPlayerActiveOnExitRef = useRef<boolean>(false);
+  const wasPlayerFullscreenOnExitRef = useRef<boolean>(false);
+  const isPlayerActiveNow = Boolean(activePlayerItem);
+
+  useEffect(() => {
+    const prevActive = wasPlayerActiveOnExitRef.current;
+    const prevFullscreen = wasPlayerFullscreenOnExitRef.current;
+    wasPlayerActiveOnExitRef.current = isPlayerActiveNow;
+    wasPlayerFullscreenOnExitRef.current = playerFullscreenActive;
+
+    const exitedPlayer = prevActive && !isPlayerActiveNow;
+    const exitedFullscreen = prevFullscreen && !playerFullscreenActive;
+    if ((!exitedPlayer && !exitedFullscreen) || !token) return;
+
+    let cancelled = false;
+    void (async () => {
+      const pendingSyncs = Array.from(inFlightWatchSyncPromisesRef.current);
+      if (pendingSyncs.length > 0) {
+        await Promise.allSettled(pendingSyncs);
+      }
+      if (cancelled || !token) return;
+
+      if (isLocalFallbackToken(token)) {
+        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
+        const localHistory = readLocalBridgeWatchHistory(bridgeUsername);
+        const currentMem = libraryItemsRef.current;
+        const localCat = readLocalBridgeCatalog();
+        const baseCatalog =
+          currentMem.length > 0 && currentMem.length >= localCat.length
+            ? currentMem
+            : localCat.length > 0
+              ? localCat
+              : currentMem;
+        if (baseCatalog.length > 0) {
+          const reconciledItems = applyBridgeHistoryWatchStateToItems(
+            applyBridgeHistoryRatingsToItems(baseCatalog, localHistory),
+            localHistory
+          );
+          const mergedHistory = syncBridgeWatchHistoryFromItems(reconciledItems, {
+            username: bridgeUsername,
+            markMissingAsDeleted: true,
+          });
+          libraryItemsRef.current = reconciledItems;
+          setLibraryItems(reconciledItems);
+          setStatistics(buildBridgeStatistics(reconciledItems, mergedHistory));
+          setRecommendations(buildBridgeRecommendations(reconciledItems, savedCollections));
+        }
+        void syncBridgeCatalogAndHistoryFromRemote(true);
+        return;
+      }
+
+      triggerSilentServerSync(token, true, true);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isPlayerActiveNow,
+    playerFullscreenActive,
+    token,
+    fallbackBuffer?.user?.username,
+    user?.username,
+    savedCollections,
+    triggerSilentServerSync,
+    syncBridgeCatalogAndHistoryFromRemote,
+  ]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.dataset.fullscreenPlayer = playerFullscreenActive ? 'true' : 'false';
+    setNativePlayerImmersiveFullscreen(playerFullscreenActive);
+    if (!playerFullscreenActive && !isNativeAndroidShell()) {
+      void exitBrowserImmersiveFullscreen();
+    }
+    window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
+    return () => {
+      document.documentElement.dataset.fullscreenPlayer = 'false';
+      setNativePlayerImmersiveFullscreen(false);
+      window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
+    };
+  }, [playerFullscreenActive]);
+
   if (!token || !user) {
     return (
       <LoginScreen
@@ -13921,160 +14117,6 @@ export default function App() {
   };
 
   const meta = SECTION_META[section];
-
-  const playerFullscreenActive = Boolean(activePlayerItem && !isPlayerMinimized);
-  const suspendMainShellDuringFullscreen =
-    playerFullscreenActive && preferences.playerSuspendHomeDuringPlayback !== false;
-  const savedMainScrollYRef = useRef<number>(0);
-  const savedMainFocusMediaIdRef = useRef<string | null>(null);
-  const wasMainShellSuspendedRef = useRef<boolean>(false);
-
-  useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') return;
-    if (suspendMainShellDuringFullscreen) return;
-
-    const handleScrollTrack = () => {
-      savedMainScrollYRef.current = window.scrollY || window.pageYOffset || 0;
-    };
-    const handleFocusTrack = (evt: FocusEvent) => {
-      const target = evt.target;
-      if (!(target instanceof HTMLElement)) return;
-      const cardEl = target.closest<HTMLElement>('[data-mc-media-id]');
-      if (cardEl?.dataset.mcMediaId) {
-        savedMainFocusMediaIdRef.current = cardEl.dataset.mcMediaId;
-      }
-    };
-    handleScrollTrack();
-    window.addEventListener('scroll', handleScrollTrack, { passive: true });
-    document.addEventListener('focusin', handleFocusTrack, { passive: true });
-    return () => {
-      window.removeEventListener('scroll', handleScrollTrack);
-      document.removeEventListener('focusin', handleFocusTrack);
-    };
-  }, [suspendMainShellDuringFullscreen]);
-
-  useEffect(() => {
-    const prevSuspended = wasMainShellSuspendedRef.current;
-    wasMainShellSuspendedRef.current = suspendMainShellDuringFullscreen;
-    if (!prevSuspended || suspendMainShellDuringFullscreen) return;
-
-    const targetY = savedMainScrollYRef.current;
-    const targetMediaId = savedMainFocusMediaIdRef.current;
-    let raf2: number | null = null;
-    const raf1 = window.requestAnimationFrame(() => {
-      if (targetY > 0) {
-        window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
-      }
-      raf2 = window.requestAnimationFrame(() => {
-        if (targetY > 0) {
-          window.scrollTo({ top: targetY, left: 0, behavior: 'auto' });
-        }
-        if (targetMediaId && document.documentElement.dataset.isTv === 'true') {
-          const safeId =
-            typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-              ? CSS.escape(targetMediaId)
-              : targetMediaId.replace(/"/g, '\\"');
-          const el =
-            document.querySelector<HTMLElement>(`[data-mc-media-id="${safeId}"] button`) ??
-            document.querySelector<HTMLElement>(`[data-mc-media-id="${safeId}"]`);
-          if (el && el.isConnected) {
-            try {
-              el.focus({ preventScroll: true });
-            } catch {
-              el.focus();
-            }
-          }
-        }
-      });
-    });
-    return () => {
-      window.cancelAnimationFrame(raf1);
-      if (raf2 !== null) window.cancelAnimationFrame(raf2);
-    };
-  }, [suspendMainShellDuringFullscreen]);
-
-  const wasPlayerActiveOnExitRef = useRef<boolean>(false);
-  const wasPlayerFullscreenOnExitRef = useRef<boolean>(false);
-  const isPlayerActiveNow = Boolean(activePlayerItem);
-
-  useEffect(() => {
-    const prevActive = wasPlayerActiveOnExitRef.current;
-    const prevFullscreen = wasPlayerFullscreenOnExitRef.current;
-    wasPlayerActiveOnExitRef.current = isPlayerActiveNow;
-    wasPlayerFullscreenOnExitRef.current = playerFullscreenActive;
-
-    const exitedPlayer = prevActive && !isPlayerActiveNow;
-    const exitedFullscreen = prevFullscreen && !playerFullscreenActive;
-    if ((!exitedPlayer && !exitedFullscreen) || !token) return;
-
-    let cancelled = false;
-    void (async () => {
-      const pendingSyncs = Array.from(inFlightWatchSyncPromisesRef.current);
-      if (pendingSyncs.length > 0) {
-        await Promise.allSettled(pendingSyncs);
-      }
-      if (cancelled || !token) return;
-
-      if (isLocalFallbackToken(token)) {
-        const bridgeUsername = fallbackBuffer?.user?.username || user?.username || 'admin';
-        const localHistory = readLocalBridgeWatchHistory(bridgeUsername);
-        const currentMem = libraryItemsRef.current;
-        const localCat = readLocalBridgeCatalog();
-        const baseCatalog =
-          currentMem.length > 0 && currentMem.length >= localCat.length
-            ? currentMem
-            : localCat.length > 0
-              ? localCat
-              : currentMem;
-        if (baseCatalog.length > 0) {
-          const reconciledItems = applyBridgeHistoryWatchStateToItems(
-            applyBridgeHistoryRatingsToItems(baseCatalog, localHistory),
-            localHistory
-          );
-          const mergedHistory = syncBridgeWatchHistoryFromItems(reconciledItems, {
-            username: bridgeUsername,
-            markMissingAsDeleted: true,
-          });
-          libraryItemsRef.current = reconciledItems;
-          setLibraryItems(reconciledItems);
-          setStatistics(buildBridgeStatistics(reconciledItems, mergedHistory));
-          setRecommendations(buildBridgeRecommendations(reconciledItems, savedCollections));
-        }
-        void syncBridgeCatalogAndHistoryFromRemote(true);
-        return;
-      }
-
-      triggerSilentServerSync(token, true, true);
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    isPlayerActiveNow,
-    playerFullscreenActive,
-    token,
-    fallbackBuffer?.user?.username,
-    user?.username,
-    savedCollections,
-    triggerSilentServerSync,
-    syncBridgeCatalogAndHistoryFromRemote,
-  ]);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    document.documentElement.dataset.fullscreenPlayer = playerFullscreenActive ? 'true' : 'false';
-    setNativePlayerImmersiveFullscreen(playerFullscreenActive);
-    if (!playerFullscreenActive && !isNativeAndroidShell()) {
-      void exitBrowserImmersiveFullscreen();
-    }
-    window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
-    return () => {
-      document.documentElement.dataset.fullscreenPlayer = 'false';
-      setNativePlayerImmersiveFullscreen(false);
-      window.dispatchEvent(new Event('entencenter-fullscreen-player-change'));
-    };
-  }, [playerFullscreenActive]);
 
   return (
     <div
