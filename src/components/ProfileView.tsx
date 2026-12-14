@@ -84,12 +84,15 @@ import {
   DEFAULT_DESIGN3_CUSTOM_PALETTE,
   DEFAULT_DESIGN3_CATEGORY_COLORS,
   DEFAULT_DESIGN4_COLORS,
+  DEFAULT_DESIGN5_CONFIG,
+  DEFAULT_DESIGN5_CUSTOM_PALETTE,
   DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
   DUCK_ASSISTANT_OPENING_WORD_PRESETS,
   Design3CategoryColorKey,
   Design3CategoryColors,
   Design4ColorSelection,
+  Design5Config,
   DiscoveredNasDevice,
   DiscoveredNasService,
   DuckAssistantToneStyle,
@@ -112,6 +115,7 @@ import {
   getGoogleTvEligibleRubrics,
   normalizeDesign3CategoryColors,
   normalizeDesign4Colors,
+  normalizeDesign5Config,
   normalizeDuckAssistantOpeningWord,
   normalizeDuckAssistantToneStyle,
   normalizeGoogleTvSelectedChannels,
@@ -121,6 +125,13 @@ import {
   DESIGN4_BASE_PRESETS,
   deriveDesign4Tokens,
 } from '../lib/themeDesign4';
+import {
+  DESIGN5_ACCENT_SWATCHES,
+  DESIGN5_TILE_META,
+  deriveDesign5Tokens,
+  deriveHarmoniousTileColors,
+  resolveTileAccessibleColors,
+} from '../lib/themeDesign5';
 import {
   type BatterySaverStatus,
   normalizeBatterySaverConfig,
@@ -281,7 +292,7 @@ interface ProfileViewProps {
 
 const THEME_OPTIONS: Array<{
   id: ThemePresetId;
-  group: 'design1' | 'design2' | 'design3' | 'design4' | 'daylight';
+  group: 'design1' | 'design2' | 'design3' | 'design4' | 'design5' | 'daylight';
   name: string;
   description: string;
   bgHex: string;
@@ -361,6 +372,15 @@ const THEME_OPTIONS: Array<{
     accentHex: '#7DA2FF',
   },
   {
+    id: 'design5',
+    group: 'design5',
+    name: 'Design 5 — Kacheln',
+    description: 'Frei anordenbares & einfärbbares Kachelraster',
+    bgHex: '#0E0B1A',
+    surfaceHex: '#1A1630',
+    accentHex: '#7DA2FF',
+  },
+  {
     id: 'light',
     group: 'daylight',
     name: 'Light Mode (Tageslicht)',
@@ -384,13 +404,15 @@ const DESIGN_1_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design1');
 const DESIGN_2_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design2');
 const DESIGN_3_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design3');
 const DESIGN_4_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design4');
+const DESIGN_5_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design5');
 const DAYLIGHT_THEMES = THEME_OPTIONS.filter((t) => t.group === 'daylight');
 const NIGHT_DARK_THEMES = THEME_OPTIONS.filter(
   (t) =>
     t.group === 'design1' ||
     t.group === 'design2' ||
     t.group === 'design3' ||
-    t.group === 'design4'
+    t.group === 'design4' ||
+    t.group === 'design5'
 );
 
 const CUSTOM_COLOR_COMPONENTS: Array<{
@@ -741,10 +763,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     design1: boolean;
     design2: boolean;
     design3: boolean;
+    design5: boolean;
   }>({
     design1: preferences.customTheme?.activeFor === 'design1',
     design2: preferences.customTheme?.activeFor === 'design2',
     design3: preferences.customTheme?.activeFor === 'design3',
+    design5: preferences.customTheme?.activeFor === 'design5',
   });
   const [hexDrafts, setHexDrafts] = useState<Record<string, string>>({});
   const [openDesign3CategoryColors, setOpenDesign3CategoryColors] = useState(false);
@@ -753,6 +777,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     () => preferences.theme === 'nachtviolett' || preferences.tvTheme === 'nachtviolett'
   );
   const [design4Drafts, setDesign4Drafts] = useState<{ accentColor?: string; baseColor?: string }>(
+    {}
+  );
+  const [openDesign5ColorEditor, setOpenDesign5ColorEditor] = useState<boolean>(
+    () =>
+      preferences.theme === 'design5' ||
+      preferences.tvTheme === 'design5' ||
+      preferences.customTheme?.activeFor === 'design5'
+  );
+  const [design5Drafts, setDesign5Drafts] = useState<{ accentColor?: string; baseColor?: string }>(
     {}
   );
   const customSaveTimerRef = useRef<number | null>(null);
@@ -2489,6 +2522,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       ...DEFAULT_DESIGN3_CUSTOM_PALETTE,
       ...(preferences.customTheme?.design3 ?? {}),
     },
+    design5: {
+      ...DEFAULT_DESIGN5_CUSTOM_PALETTE,
+      ...(preferences.customTheme?.design5 ?? {}),
+    },
   };
 
   const autoThemeConfig: AutoThemeConfig = normalizeAutoThemeConfig(
@@ -2648,7 +2685,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const resolveBaseThemeForTarget = (target: 'design1' | 'design2' | 'design3'): ThemePresetId => {
+  const resolveBaseThemeForTarget = (
+    target: 'design1' | 'design2' | 'design3' | 'design5'
+  ): ThemePresetId => {
+    if (target === 'design5') return 'design5';
     if (target === 'design3') return 'obsidian-gold';
     if (target === 'design2') return 'silver-glass';
     return DESIGN_1_THEMES.some((t) => t.id === preferences.theme)
@@ -2709,15 +2749,19 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }, 260);
   };
 
-  const handleActivateCustomDesign = (target: 'design1' | 'design2' | 'design3') => {
+  const handleActivateCustomDesign = (
+    target: 'design1' | 'design2' | 'design3' | 'design5'
+  ) => {
     setOpenCustomPicker((prev) => ({ ...prev, [target]: true }));
     const nextTheme = resolveBaseThemeForTarget(target);
     const label =
-      target === 'design3'
-        ? 'Design 3 (Kino Royale)'
-        : target === 'design2'
-          ? 'Design 2 (Glassy)'
-          : 'Design 1';
+      target === 'design5'
+        ? 'Design 5 (Kacheln)'
+        : target === 'design3'
+          ? 'Design 3 (Kino Royale)'
+          : target === 'design2'
+            ? 'Design 2 (Glassy)'
+            : 'Design 1';
     const nextAuto =
       autoThemeConfig.mode !== 'off'
         ? { ...autoThemeConfig, mode: 'off' as const }
@@ -2737,7 +2781,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   };
 
   const handleUpdateCustomColor = (
-    target: 'design1' | 'design2' | 'design3',
+    target: 'design1' | 'design2' | 'design3' | 'design5',
     key: keyof CustomThemePalette,
     rawHex: string,
     immediate = false
@@ -2759,6 +2803,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     });
 
     const nextTheme = resolveBaseThemeForTarget(target);
+    const existingTargetPalette =
+      target === 'design5'
+        ? (customThemeSettings.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE)
+        : customThemeSettings[target];
     const nextPrefs: UserPreferences = {
       ...preferences,
       theme: nextTheme,
@@ -2766,7 +2814,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         ...customThemeSettings,
         activeFor: target,
         [target]: {
-          ...customThemeSettings[target],
+          ...existingTargetPalette,
           [key]: normalized,
         },
       },
@@ -2775,7 +2823,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     const componentLabel =
       CUSTOM_COLOR_COMPONENTS.find((item) => item.key === key)?.label ?? 'Komponente';
     const designLabel =
-      target === 'design3' ? 'Design 3' : target === 'design2' ? 'Design 2' : 'Design 1';
+      target === 'design5'
+        ? 'Design 5'
+        : target === 'design3'
+          ? 'Design 3'
+          : target === 'design2'
+            ? 'Design 2'
+            : 'Design 1';
     const noticeText = `${designLabel}: Farbe für „${componentLabel}“ (${normalized}) gespeichert.`;
 
     if (immediate) {
@@ -2789,13 +2843,17 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const handleResetCustomColors = (target: 'design1' | 'design2' | 'design3') => {
+  const handleResetCustomColors = (
+    target: 'design1' | 'design2' | 'design3' | 'design5'
+  ) => {
     const defaultPalette =
-      target === 'design3'
-        ? DEFAULT_DESIGN3_CUSTOM_PALETTE
-        : target === 'design2'
-          ? DEFAULT_DESIGN2_CUSTOM_PALETTE
-          : DEFAULT_DESIGN1_CUSTOM_PALETTE;
+      target === 'design5'
+        ? DEFAULT_DESIGN5_CUSTOM_PALETTE
+        : target === 'design3'
+          ? DEFAULT_DESIGN3_CUSTOM_PALETTE
+          : target === 'design2'
+            ? DEFAULT_DESIGN2_CUSTOM_PALETTE
+            : DEFAULT_DESIGN1_CUSTOM_PALETTE;
     setHexDrafts((prev) => {
       const next = { ...prev };
       for (const comp of CUSTOM_COLOR_COMPONENTS) {
@@ -2806,7 +2864,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
     const nextTheme = resolveBaseThemeForTarget(target);
     const label =
-      target === 'design3' ? 'Design 3' : target === 'design2' ? 'Design 2' : 'Design 1';
+      target === 'design5'
+        ? 'Design 5'
+        : target === 'design3'
+          ? 'Design 3'
+          : target === 'design2'
+            ? 'Design 2'
+            : 'Design 1';
     void persistPreferences(
       {
         ...preferences,
@@ -2937,6 +3001,128 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         design4Colors: { ...DEFAULT_DESIGN4_COLORS },
       },
       'Design 4: Standardfarben (#7DA2FF / #0E0B1A) wiederhergestellt.'
+    );
+  };
+
+  const resolvedDesign5Config: Design5Config = normalizeDesign5Config(
+    preferences.design5Config ?? DEFAULT_DESIGN5_CONFIG
+  );
+  const design5Tokens = deriveDesign5Tokens(
+    resolvedDesign5Config,
+    customThemeSettings.activeFor === 'design5'
+      ? (customThemeSettings.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE)
+      : null
+  );
+
+  const handleUpdateDesign5Color = (
+    field: 'accentColor' | 'baseColor',
+    rawHex: string,
+    immediate = false
+  ) => {
+    const cleaned = rawHex.trim().toUpperCase();
+    const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+    if (!/^#[0-9A-F]{6}$/.test(normalized)) {
+      setDesign5Drafts((prev) => ({ ...prev, [field]: rawHex }));
+      return;
+    }
+
+    setDesign5Drafts((prev) => {
+      if (!(field in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[field];
+      return copy;
+    });
+
+    const updatedBase = field === 'baseColor' ? normalized : resolvedDesign5Config.baseColor;
+    const updatedAccent = field === 'accentColor' ? normalized : resolvedDesign5Config.accentColor;
+    const harmoniousMap = resolvedDesign5Config.autoColorize
+      ? deriveHarmoniousTileColors(updatedBase, updatedAccent)
+      : null;
+
+    const nextConfig: Design5Config = normalizeDesign5Config({
+      ...resolvedDesign5Config,
+      [field]: normalized,
+      tiles: harmoniousMap
+        ? resolvedDesign5Config.tiles.map((t) => ({
+            ...t,
+            color: harmoniousMap[t.id] ?? t.color,
+          }))
+        : resolvedDesign5Config.tiles,
+      updatedAt: new Date().toISOString(),
+    });
+
+    const nextPrefs: UserPreferences = {
+      ...preferences,
+      design5Config: nextConfig,
+    };
+
+    const fieldLabel = field === 'accentColor' ? 'Akzentfarbe' : 'Grundfarbe';
+    const noticeText = `Design 5 ${fieldLabel} (${normalized}) gespeichert.`;
+
+    if (immediate) {
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+        customSaveTimerRef.current = null;
+      }
+      void persistPreferences(nextPrefs, noticeText);
+    } else {
+      scheduleCustomPrefsPersist(nextPrefs, noticeText);
+    }
+  };
+
+  const handleToggleDesign5AutoColorize = () => {
+    const nextAuto = !resolvedDesign5Config.autoColorize;
+    const harmoniousMap = nextAuto
+      ? deriveHarmoniousTileColors(
+          resolvedDesign5Config.baseColor,
+          resolvedDesign5Config.accentColor
+        )
+      : null;
+    const nextConfig: Design5Config = normalizeDesign5Config({
+      ...resolvedDesign5Config,
+      autoColorize: nextAuto,
+      tiles: harmoniousMap
+        ? resolvedDesign5Config.tiles.map((t) => ({
+            ...t,
+            color: harmoniousMap[t.id] ?? t.color,
+          }))
+        : resolvedDesign5Config.tiles,
+      updatedAt: new Date().toISOString(),
+    });
+    void persistPreferences(
+      {
+        ...preferences,
+        design5Config: nextConfig,
+      },
+      nextAuto
+        ? 'Design 5: Kacheln harmonisch passend zur Grundfarbe eingefärbt.'
+        : 'Design 5: Automatisches Einfärben deaktiviert (einzelne Kachelfarben bleiben frei).'
+    );
+  };
+
+  const handleResetDesign5Colors = () => {
+    setDesign5Drafts({});
+    const nextConfig: Design5Config = normalizeDesign5Config({
+      ...resolvedDesign5Config,
+      baseColor: DEFAULT_DESIGN5_CONFIG.baseColor,
+      accentColor: DEFAULT_DESIGN5_CONFIG.accentColor,
+      autoColorize: false,
+      tiles: resolvedDesign5Config.tiles.map((t) => {
+        const def = DEFAULT_DESIGN5_CONFIG.tiles.find((dt) => dt.id === t.id);
+        return def ? { ...t, color: def.color } : t;
+      }),
+      updatedAt: new Date().toISOString(),
+    });
+    void persistPreferences(
+      {
+        ...preferences,
+        design5Config: nextConfig,
+        customTheme: {
+          ...customThemeSettings,
+          design5: { ...DEFAULT_DESIGN5_CUSTOM_PALETTE },
+        },
+      },
+      'Design 5: Standardfarben wiederhergestellt.'
     );
   };
 
@@ -6127,6 +6313,538 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         Hinweis: Deine gewählte Grundfarbe ({design4Tokens.baseInput}) war für Nachtviolett zu hell und wurde automatisch auf {design4Tokens.bg} abgedunkelt, damit die TV-Oberfläche kontrastreich bleibt.
                       </p>
                     )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Design 5 — Kacheln */}
+            <div
+              className="rounded-xl p-4 space-y-3 border"
+              style={{
+                background: `linear-gradient(145deg, ${design5Tokens.surface} 0%, ${design5Tokens.bg} 100%)`,
+                borderColor: design5Tokens.border,
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4
+                    className="font-display text-xs sm:text-sm font-semibold"
+                    style={{ color: design5Tokens.accent }}
+                  >
+                    Design 5
+                  </h4>
+                  <p className="text-[11px] text-slate-300">
+                    Kacheln: reines Kachelraster auf allen Geräten — frei anordenbar, größenänderbar &amp; pro Kachel einfärbbar
+                  </p>
+                </div>
+                {((DESIGN_5_THEMES.some((t) => t.id === autoThemeEval.targetTheme) ||
+                  customThemeSettings.activeFor === 'design5' ||
+                  preferences.tvTheme === 'design5')) && (
+                  <span
+                    className="text-[11px] font-semibold"
+                    style={{ color: design5Tokens.accent }}
+                  >
+                    {preferences.tvTheme === 'design5' && preferences.theme !== 'design5'
+                      ? 'TV Aktiv'
+                      : 'Aktiv'}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {DESIGN_5_THEMES.map((themeOpt) => {
+                  const active =
+                    !autoThemeEval.isAutoActive &&
+                    preferences.theme === themeOpt.id &&
+                    customThemeSettings.activeFor === 'none';
+                  const autoApplied =
+                    autoThemeEval.isAutoActive && autoThemeEval.targetTheme === themeOpt.id;
+                  return (
+                    <button
+                      key={themeOpt.id}
+                      type="button"
+                      onClick={() => {
+                        setOpenDesign5ColorEditor(true);
+                        handleSelectTheme(themeOpt.id);
+                      }}
+                      aria-pressed={active || autoApplied}
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                        active || autoApplied
+                          ? 'text-white'
+                          : 'bg-[#090714]/85 border-[#322B56] hover:border-[#7DA2FF]/60 text-slate-200'
+                      }`}
+                      style={
+                        active || autoApplied
+                          ? {
+                              backgroundColor: design5Tokens.surface,
+                              borderColor: design5Tokens.accent,
+                            }
+                          : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="grid grid-cols-2 gap-0.5 p-1 rounded-lg border border-white/15 shrink-0"
+                          style={{ backgroundColor: design5Tokens.bg }}
+                        >
+                          <span className="w-2.5 h-2.5 rounded-sm bg-[#2D4FA8]" />
+                          <span className="w-2.5 h-2.5 rounded-sm bg-[#4B2A8F]" />
+                          <span className="w-2.5 h-2.5 rounded-sm bg-[#2A5FB0]" />
+                          <span
+                            className="w-2.5 h-2.5 rounded-sm"
+                            style={{ backgroundColor: design5Tokens.accent }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {(active || autoApplied) && (
+                        <span
+                          className="text-[11px] font-semibold whitespace-nowrap shrink-0"
+                          style={{ color: design5Tokens.accent }}
+                        >
+                          {autoApplied ? 'Auto aktiv' : 'Aktiv'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Freie Farbauswahl für Design 5 (6 Bereiche + Reset) */}
+              {(() => {
+                const target = 'design5' as const;
+                const palette =
+                  customThemeSettings.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE;
+                const isCustomActive = customThemeSettings.activeFor === target;
+                const isExpanded = openCustomPicker.design5;
+                return (
+                  <div className="rounded-xl border border-[#322B56] bg-[#090714]/85 overflow-hidden">
+                    <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenCustomPicker((prev) => ({
+                            ...prev,
+                            design5: !prev.design5,
+                          }))
+                        }
+                        aria-expanded={isExpanded}
+                        className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+                      >
+                        <div
+                          className="flex items-center gap-1 p-1 rounded-md border border-white/15 shrink-0"
+                          style={{ backgroundColor: palette.background }}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.surface }}
+                          />
+                          <span
+                            className="w-3 h-3 rounded-sm"
+                            style={{ backgroundColor: palette.accent }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              Freie Farbauswahl (Design 5)
+                            </span>
+                            {isCustomActive && (
+                              <span
+                                className="text-[10px] font-semibold"
+                                style={{ color: design5Tokens.accent }}
+                              >
+                                Aktiv
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            Alle 6 Farbbereiche (Hintergrund, Header, Karten, Akzent, Text, Rahmen) frei wählen
+                          </p>
+                        </div>
+                        <ChevronDown
+                          className={`w-4 h-4 text-slate-300 shrink-0 transition-transform ${
+                            isExpanded ? 'rotate-180' : ''
+                          }`}
+                        />
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleActivateCustomDesign(target)}
+                          className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors inline-flex items-center gap-1.5 ${
+                            isCustomActive
+                              ? 'bg-[#7DA2FF] text-[#0B0A22] border-[#7DA2FF]'
+                              : 'bg-[#1A1630] hover:bg-[#251F3D] text-slate-100 border-[#322B56]'
+                          }`}
+                        >
+                          <Pipette className="w-3 h-3" />
+                          <span>{isCustomActive ? 'Aktiviert' : 'Aktivieren'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResetCustomColors(target)}
+                          title="Freie Farbauswahl für Design 5 zurücksetzen"
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[#0E0B1A] hover:bg-[#1A1630] text-slate-300 border border-[#322B56] inline-flex items-center gap-1 transition-colors"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Standard</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {isExpanded && (
+                      <div className="px-3.5 pb-3.5 pt-3 border-t border-[#322B56] grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {CUSTOM_COLOR_COMPONENTS.map((comp) => {
+                          const currentHex = palette[comp.key];
+                          const draftKey = `${target}_${comp.key}`;
+                          const inputVal = hexDrafts[draftKey] ?? currentHex;
+                          return (
+                            <div
+                              key={comp.key}
+                              className="p-3 rounded-xl bg-[#1A1630]/85 border border-[#322B56] space-y-2.5"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-xs font-semibold text-white truncate">
+                                    {comp.label}
+                                  </p>
+                                  <p className="text-[10px] text-slate-400 truncate">
+                                    {comp.description}
+                                  </p>
+                                </div>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <label
+                                    title={`${comp.label}: Farbpalette öffnen`}
+                                    className="relative w-8 h-8 rounded-lg border border-white/25 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                                    style={{ backgroundColor: currentHex }}
+                                  >
+                                    <input
+                                      type="color"
+                                      value={currentHex}
+                                      onChange={(e) =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          e.target.value,
+                                          false
+                                        )
+                                      }
+                                      aria-label={`Design 5 ${comp.label} Farbwähler`}
+                                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                    />
+                                  </label>
+                                  <input
+                                    type="text"
+                                    value={inputVal}
+                                    onChange={(e) =>
+                                      handleUpdateCustomColor(
+                                        target,
+                                        comp.key,
+                                        e.target.value,
+                                        false
+                                      )
+                                    }
+                                    maxLength={7}
+                                    spellCheck={false}
+                                    aria-label={`Design 5 ${comp.label} Hex-Wert`}
+                                    className="w-[78px] px-2 py-1.5 rounded-lg bg-[#090714] border border-[#322B56] text-[11px] font-mono uppercase text-slate-200 focus:outline-none focus:border-[#7DA2FF]"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-12 gap-1">
+                                {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
+                                  const selected =
+                                    currentHex.toUpperCase() === swatchHex.toUpperCase();
+                                  return (
+                                    <button
+                                      key={swatchHex}
+                                      type="button"
+                                      onClick={() =>
+                                        handleUpdateCustomColor(
+                                          target,
+                                          comp.key,
+                                          swatchHex,
+                                          true
+                                        )
+                                      }
+                                      title={`${comp.label}: ${swatchHex}`}
+                                      aria-label={`${comp.label} ${swatchHex}`}
+                                      className={`h-5 rounded-md border transition-transform hover:scale-110 ${
+                                        selected
+                                          ? 'border-white ring-2 ring-[#7DA2FF] scale-105'
+                                          : 'border-white/15'
+                                      }`}
+                                      style={{ backgroundColor: swatchHex }}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Kachelfarben, „Automatisch einfärben“, Live-Vorschau & Zurücksetzen */}
+              <div className="rounded-xl border border-[#322B56] bg-[#090714]/85 overflow-hidden">
+                <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOpenDesign5ColorEditor((prev) => !prev)}
+                    aria-expanded={openDesign5ColorEditor}
+                    className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+                  >
+                    <Palette
+                      className="w-4 h-4 shrink-0"
+                      style={{ color: design5Tokens.accent }}
+                    />
+                    <div className="min-w-0">
+                      <span className="text-xs font-semibold text-white block">
+                        Kachel-Farbwelt &amp; Automatisch einfärben
+                      </span>
+                      <span className="text-[11px] text-slate-400 block truncate">
+                        Grund-/Akzentfarbe, harmonische Kachelfarben (WCAG 4,5:1) &amp; Live-Vorschau
+                      </span>
+                    </div>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-300 shrink-0 transition-transform ${
+                        openDesign5ColorEditor ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleResetDesign5Colors}
+                    title="Alle Design-5-Farben zurücksetzen"
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[#1A1630] hover:bg-[#251F3D] text-slate-200 border border-[#322B56] inline-flex items-center gap-1 transition-colors shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Farben zurücksetzen</span>
+                  </button>
+                </div>
+
+                {openDesign5ColorEditor && (
+                  <div className="px-3.5 pb-4 pt-3 border-t border-[#322B56] space-y-4">
+                    {/* Automatisch einfärben Schalter */}
+                    <div className="p-3.5 rounded-xl bg-[#1A1630]/85 border border-[#322B56] flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-semibold text-white">
+                          Automatisch einfärben
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Stimmt alle 12 Kachelfarben harmonisch auf deine gewählte Grund- und Akzentfarbe ab.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={Boolean(resolvedDesign5Config.autoColorize)}
+                        onClick={handleToggleDesign5AutoColorize}
+                        className={`px-3.5 py-2 rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                          resolvedDesign5Config.autoColorize
+                            ? 'bg-[#7DA2FF] border-[#7DA2FF] text-[#0B0A22]'
+                            : 'bg-[#090714] border-[#322B56] text-slate-200 hover:border-[#7DA2FF]/60'
+                        }`}
+                      >
+                        {resolvedDesign5Config.autoColorize ? 'Aktiv' : 'Ausgeschaltet'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {/* Akzentfarbe */}
+                      <div className="p-3.5 rounded-xl bg-[#1A1630]/85 border border-[#322B56] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white">Akzentfarbe</p>
+                            <p className="text-[10px] text-slate-400 truncate">
+                              Fokusrahmen, Fortschrittsbalken &amp; aktive Buttons
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <label
+                              title="Design 5 Akzentfarbe wählen"
+                              className="relative w-8 h-8 rounded-lg border border-white/25 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                              style={{ backgroundColor: resolvedDesign5Config.accentColor }}
+                            >
+                              <input
+                                type="color"
+                                value={resolvedDesign5Config.accentColor}
+                                onChange={(e) =>
+                                  handleUpdateDesign5Color('accentColor', e.target.value, false)
+                                }
+                                aria-label="Design 5 Akzentfarbe Farbwähler"
+                                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                              />
+                            </label>
+                            <input
+                              type="text"
+                              value={
+                                design5Drafts.accentColor ?? resolvedDesign5Config.accentColor
+                              }
+                              onChange={(e) =>
+                                handleUpdateDesign5Color('accentColor', e.target.value, false)
+                              }
+                              maxLength={7}
+                              spellCheck={false}
+                              aria-label="Design 5 Akzentfarbe Hex-Wert"
+                              className="w-[80px] px-2 py-1.5 rounded-lg bg-[#090714] border border-[#322B56] text-[11px] font-mono uppercase text-white focus:outline-none focus:border-[#7DA2FF]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {DESIGN5_ACCENT_SWATCHES.map((swatch) => {
+                            const selected =
+                              resolvedDesign5Config.accentColor.toUpperCase() ===
+                              swatch.hex.toUpperCase();
+                            return (
+                              <button
+                                key={`d5-acc-${swatch.id}`}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateDesign5Color('accentColor', swatch.hex, true)
+                                }
+                                title={`${swatch.label} (${swatch.hex})`}
+                                aria-label={`Design 5 Akzent ${swatch.label}`}
+                                className={`w-6 h-6 rounded-lg border transition-transform hover:scale-110 ${
+                                  selected
+                                    ? 'border-white ring-2 ring-white scale-105'
+                                    : 'border-white/20'
+                                }`}
+                                style={{ backgroundColor: swatch.hex }}
+                              />
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Grundfarbe */}
+                      <div className="p-3.5 rounded-xl bg-[#1A1630]/85 border border-[#322B56] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white">Grundfarbe</p>
+                            <p className="text-[10px] text-slate-400 truncate">
+                              Hintergrund — zu helle Farben werden automatisch abgedunkelt
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <label
+                              title="Design 5 Grundfarbe wählen"
+                              className="relative w-8 h-8 rounded-lg border border-white/25 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                              style={{ backgroundColor: resolvedDesign5Config.baseColor }}
+                            >
+                              <input
+                                type="color"
+                                value={resolvedDesign5Config.baseColor}
+                                onChange={(e) =>
+                                  handleUpdateDesign5Color('baseColor', e.target.value, false)
+                                }
+                                aria-label="Design 5 Grundfarbe Farbwähler"
+                                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                              />
+                            </label>
+                            <input
+                              type="text"
+                              value={design5Drafts.baseColor ?? resolvedDesign5Config.baseColor}
+                              onChange={(e) =>
+                                handleUpdateDesign5Color('baseColor', e.target.value, false)
+                              }
+                              maxLength={7}
+                              spellCheck={false}
+                              aria-label="Design 5 Grundfarbe Hex-Wert"
+                              className="w-[80px] px-2 py-1.5 rounded-lg bg-[#090714] border border-[#322B56] text-[11px] font-mono uppercase text-white focus:outline-none focus:border-[#7DA2FF]"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1.5">
+                          {DESIGN4_BASE_PRESETS.map((preset) => {
+                            const selected =
+                              resolvedDesign5Config.baseColor.toUpperCase() ===
+                              preset.hex.toUpperCase();
+                            return (
+                              <button
+                                key={`d5-base-${preset.id}`}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateDesign5Color('baseColor', preset.hex, true)
+                                }
+                                title={`${preset.label} (${preset.hex})`}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
+                                  selected
+                                    ? 'bg-[#251F3D] border-white text-white'
+                                    : 'bg-[#090714] border-[#322B56] text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                <span
+                                  className="w-3 h-3 rounded-full border border-white/20 shrink-0"
+                                  style={{ backgroundColor: preset.hex }}
+                                />
+                                <span>{preset.label.split(' ')[0]}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Live-Vorschau der Kacheln */}
+                    <div
+                      className="rounded-xl p-3 border space-y-2.5"
+                      style={{
+                        backgroundColor: design5Tokens.bg,
+                        borderColor: design5Tokens.border,
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-semibold text-white">Live-Kachelvorschau</span>
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          Akzent-Kontrast: {design5Tokens.accentContrastRatio.toFixed(1)}:1 ·{' '}
+                          {resolvedDesign5Config.autoColorize
+                            ? 'Harmonisch eingefärbt'
+                            : 'Individuelle Kachelfarben'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        {(['continue', 'movie', 'series', 'music'] as const).map((tid) => {
+                          const tileCfg = resolvedDesign5Config.tiles.find((t) => t.id === tid);
+                          const c = resolveTileAccessibleColors(tileCfg?.color ?? '#2D4FA8');
+                          return (
+                            <div
+                              key={`d5-prev-${tid}`}
+                              className="p-2.5 rounded-2xl border flex flex-col justify-between gap-2"
+                              style={{
+                                backgroundColor: c.bg,
+                                borderColor: c.border,
+                                color: c.text,
+                              }}
+                            >
+                              <span className="text-[11px] font-display font-bold truncate">
+                                {DESIGN5_TILE_META[tid].label}
+                              </span>
+                              <span className="text-[10px] font-mono opacity-85 tabular-nums">
+                                Kontrast {c.contrastRatio.toFixed(1)}:1
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   </div>
                 )}
               </div>

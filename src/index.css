@@ -1301,3 +1301,160 @@ html[data-design-variant='design4'][data-is-tv='true'] aside[data-app-sidebar] b
   background-color: var(--mc-d4-focused-row) !important;
 }
 
+/* ============================================================
+   Design 5: Kacheln (Reines Kachelraster, frei anordenbar & einfärbbar)
+   ============================================================ */
+
+html[data-design-variant='design5'] {
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+
+  --mc-d5-bg: #0e0b1a;
+  --mc-d5-sidebar: #090714;
+  --mc-d5-surface: #1a1630;
+  --mc-d5-surface-elevated: #241f42;
+  --mc-d5-accent: #7da2ff;
+  --mc-d5-on-accent: #0b0a22;
+  --mc-d5-text: #f1effa;
+  --mc-d5-text-muted: #b3b0cc;
+  --mc-d5-text-subtle: #cfcce3;
+  --mc-d5-border: #2e2854;
+
+  --mc-bg: var(--mc-d5-bg);
+  --mc-sidebar: var(--mc-d5-sidebar);
+  --mc-surface: var(--mc-d5-surface);
+  --mc-surface-elevated: var(--mc-d5-surface-elevated);
+
+  --color-amber-200: color-mix(in srgb, var(--mc-d5-accent) 45%, white);
+  --color-amber-300: color-mix(in srgb, var(--mc-d5-accent) 78%, white);
+  --color-amber-400: var(--mc-d5-accent);
+  --color-amber-500: color-mix(in srgb, var(--mc-d5-accent) 82%, black);
+}
+
+html[data-design-variant='design5'] body,
+html[data-design-variant='design5'] #root > .min-h-screen.bg-\[\#0B0E14\] {
+  background-color: var(--mc-d5-bg) !important;
+  background-image: none !important;
+  color: var(--mc-d5-text) !important;
+  font-family: var(--font-sans);
+}
+
+html[data-design-variant='design5'] h1,
+html[data-design-variant='design5'] h2,
+html[data-design-variant='design5'] h3,
+html[data-design-variant='design5'] .font-display {
+  font-family: var(--font-display);
+  font-weight: 700;
+}
+
+html[data-design-variant='design5'] aside[data-app-sidebar] {
+  background-color: var(--mc-d5-sidebar) !important;
+  border-color: color-mix(in srgb, var(--mc-d5-border) 75%, transparent) !important;
+}
+
+html[data-design-variant='design5'] header[data-app-header='true'] {
+  background-color: color-mix(in srgb, var(--mc-d5-bg) 92%, transparent) !important;
+  border-color: color-mix(in srgb, var(--mc-d5-border) 65%, transparent) !important;
+}
+
+html[data-design-variant='design5'] .bg-\[\#121722\],
+html[data-design-variant='design5'] .bg-\[\#101520\],
+html[data-design-variant='design5'] .bg-\[\#101622\],
+html[data-design-variant='design5'] .bg-\[\#131722\],
+html[data-design-variant='design5'] .bg-\[\#171E2C\],
+html[data-design-variant='design5'] .bg-\[\#0E131D\] {
+  background-color: var(--mc-d5-surface) !important;
+}
+
+html[data-design-variant='design5'] .bg-\[\#0F141E\],
+html[data-design-variant='design5'] .bg-\[\#0B0E14\],
+html[data-design-variant='design5'] .bg-\[\#0B0E14\]\/95,
+html[data-design-variant='design5'] .bg-\[\#0B0E14\]\/80,
+html[data-design-variant='design5'] .bg-\[\#0B0E14\]\/70,
+html[data-design-variant='design5'] .bg-\[\#0B0E14\]\/60 {
+  background-color: color-mix(in srgb, var(--mc-d5-sidebar) 94%, var(--mc-d5-bg)) !important;
+}
+
+html[data-design-variant='design5'] .border-slate-800,
+html[data-design-variant='design5'] .border-slate-800\/80,
+html[data-design-variant='design5'] .border-slate-800\/90,
+html[data-design-variant='design5'] .border-slate-800\/70,
+html[data-design-variant='design5'] .border-slate-800\/60,
+html[data-design-variant='design5'] .border-slate-700,
+html[data-design-variant='design5'] .border-slate-700\/80 {
+  border-color: color-mix(in srgb, var(--mc-d5-border) 82%, transparent) !important;
+}
+
+html[data-design-variant='design5'] .text-white,
+html[data-design-variant='design5'] .text-slate-100 {
+  color: var(--mc-d5-text) !important;
+}
+
+html[data-design-variant='design5'] .text-slate-200 {
+  color: var(--mc-d5-text-subtle) !important;
+}
+
+html[data-design-variant='design5'] .text-slate-300,
+html[data-design-variant='design5'] .text-slate-400,
+html[data-design-variant='design5'] .text-slate-500 {
+  color: var(--mc-d5-text-muted) !important;
+}
+
+html[data-design-variant='design5'] .bg-amber-400,
+html[data-design-variant='design5'] .mc-d5-accent-btn {
+  background-color: var(--mc-d5-accent) !important;
+  color: var(--mc-d5-on-accent) !important;
+}
+
+html[data-design-variant='design5'] .bg-amber-400 *,
+html[data-design-variant='design5'] .mc-d5-accent-btn * {
+  color: var(--mc-d5-on-accent) !important;
+}
+
+.mc-d5-tile {
+  border-radius: 20px !important;
+}
+
+.mc-d5-tile:focus,
+.mc-d5-tile:focus-visible {
+  outline: 4px solid var(--mc-d5-accent) !important;
+  outline-offset: 4px !important;
+  z-index: 10;
+}
+
+html[data-design-variant='design5'][data-is-tv='true'] .mc-d5-tile,
+html[data-design-variant='design5'][data-is-tv='true'] button,
+html[data-design-variant='design5'][data-is-tv='true'] a[href],
+html[data-design-variant='design5'][data-is-tv='true'] select,
+html[data-design-variant='design5'][data-is-tv='true'] input,
+html[data-design-variant='design5'][data-is-tv='true'] [role='button'],
+html[data-design-variant='design5'][data-is-tv='true'] article.mc-card-perf {
+  scroll-margin-top: calc(var(--app-tv-d4-overscan-y, 32px) + 1rem);
+  scroll-margin-bottom: calc(var(--app-tv-d4-overscan-y, 32px) + 1.25rem);
+  scroll-margin-left: calc(var(--app-tv-d4-overscan-x, 48px) + 1rem);
+  scroll-margin-right: calc(var(--app-tv-d4-overscan-x, 48px) + 1rem);
+}
+
+html[data-design-variant='design5'][data-is-tv='true'] button:focus,
+html[data-design-variant='design5'][data-is-tv='true'] button:focus-visible,
+html[data-design-variant='design5'][data-is-tv='true'] a[href]:focus,
+html[data-design-variant='design5'][data-is-tv='true'] a[href]:focus-visible,
+html[data-design-variant='design5'][data-is-tv='true'] select:focus,
+html[data-design-variant='design5'][data-is-tv='true'] select:focus-visible,
+html[data-design-variant='design5'][data-is-tv='true'] input:focus,
+html[data-design-variant='design5'][data-is-tv='true'] input:focus-visible,
+html[data-design-variant='design5'][data-is-tv='true'] [role='button']:focus,
+html[data-design-variant='design5'][data-is-tv='true'] [role='button']:focus-visible,
+html[data-design-variant='design5'][data-is-tv='true'] article.mc-card-perf:focus-within {
+  outline: 4px solid var(--mc-d5-accent) !important;
+  outline-offset: 4px !important;
+}
+
+/* Im TV-Modus für Design 5 mindestens 24px Lesbarkeit außerhalb kompakter 1x1 Kachel-Badges */
+html[data-design-variant='design5'][data-is-tv='true'] main[data-app-main='true'] :not([data-d5-grid-stage='true']) :is(p, span, a, label, li, button, input, select, textarea, h4, h5, h6),
+html[data-design-variant='design5'][data-is-tv='true'] [role='dialog'] :is(p, span, a, label, li, button, input, select, textarea, h4, h5, h6) {
+  font-size: max(24px, 1em);
+  line-height: 1.35;
+}
+
+

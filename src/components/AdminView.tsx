@@ -44,6 +44,8 @@ import {
   Check,
   Folder,
   ArrowUp,
+  ArrowDown,
+  LayoutGrid,
   MonitorSmartphone,
 } from 'lucide-react';
 import {
@@ -60,6 +62,14 @@ import {
   AdminMediaErrorReport,
   AdminNasCatalogItem,
   CloudStorageProvider,
+  DEFAULT_DESIGN5_CONFIG,
+  DESIGN5_DEFAULT_TILE_COLORS,
+  DESIGN5_TILE_IDS,
+  DESIGN5_TILE_SIZES,
+  Design5AdminConfig,
+  Design5Config,
+  Design5TileId,
+  Design5TileSize,
   EncryptedCloudVaultEnvelope,
   FSK_LEVELS,
   FskLevel,
@@ -80,7 +90,21 @@ import {
   UserDataStorageMode,
   UserDataVaultPreview,
   getGoogleTvEligibleRubrics,
+  normalizeDesign5Config,
+  normalizeDesign5Hex,
 } from '../types/marcente';
+import {
+  DESIGN5_ACCENT_SWATCHES,
+  DESIGN5_TILE_META,
+  DESIGN5_TILE_SWATCHES,
+} from '../lib/themeDesign5';
+import {
+  formatDesign5TileSizeLabel,
+  parseDesign5TileSize,
+  resetDesign5TilesToDefault,
+  resizeDesign5Tile,
+  setDesign5TileHidden,
+} from '../lib/design5Grid';
 import {
   CLOUD_VAULT_FILE_NAME,
   clearInMemoryDriveToken,
@@ -161,6 +185,7 @@ export type AdminSectionTab =
   | 'content'
   | 'profiles'
   | 'googleTv'
+  | 'design5'
   | 'network'
   | 'paths'
   | 'tmdb'
@@ -173,6 +198,7 @@ type CollapsibleAdminSectionKey =
   | 'assistant'
   | 'profiles'
   | 'googleTv'
+  | 'design5'
   | 'network'
   | 'paths'
   | 'tmdb'
@@ -189,6 +215,7 @@ const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = 
   assistant: false,
   profiles: false,
   googleTv: false,
+  design5: false,
   network: false,
   paths: false,
   tmdb: false,
@@ -374,6 +401,7 @@ interface AdminViewProps {
   onProfileUpdated: (newToken: string, updatedUser: NasUser) => void;
   onNasItemsAdded?: () => void;
   onPlayMediaId?: (mediaId: string) => void;
+  onDesign5Updated?: (appliedDefaultLayout?: Design5Config) => void;
   activeTab?: AdminSectionTab;
   onActiveTabChange?: (nextTab: AdminSectionTab) => void;
 }
@@ -387,6 +415,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   onProfileUpdated,
   onNasItemsAdded,
   onPlayMediaId,
+  onDesign5Updated,
   activeTab: controlledActiveTab,
   onActiveTabChange,
 }) => {
@@ -429,6 +458,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       assistant: collapsed,
       profiles: collapsed,
       googleTv: collapsed,
+      design5: collapsed,
       network: collapsed,
       paths: collapsed,
       tmdb: collapsed,
@@ -457,6 +487,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       setCollapsedSections((prev) => ({ ...prev, profiles: false }));
     } else if (nextTab === 'googleTv') {
       setCollapsedSections((prev) => ({ ...prev, googleTv: false }));
+    } else if (nextTab === 'design5') {
+      setCollapsedSections((prev) => ({ ...prev, design5: false }));
     } else if (nextTab === 'network') {
       setCollapsedSections((prev) => ({ ...prev, network: false }));
     } else if (nextTab === 'paths') {
@@ -497,6 +529,21 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const [googleTvNotice, setGoogleTvNotice] = useState<string | null>(null);
   const [savingGoogleTvDeviceId, setSavingGoogleTvDeviceId] = useState<string | null>(null);
   const [savingBlockedRubrics, setSavingBlockedRubrics] = useState(false);
+
+  // Design 5 ("Kachelraster"): Haushalts-Standardlayout & Kachel-Sperren
+  const [loadingDesign5Admin, setLoadingDesign5Admin] = useState(true);
+  const [savingDesign5Admin, setSavingDesign5Admin] = useState(false);
+  const [design5AdminError, setDesign5AdminError] = useState<string | null>(null);
+  const [design5AdminNotice, setDesign5AdminNotice] = useState<string | null>(null);
+  const [confirmApplyDesign5All, setConfirmApplyDesign5All] = useState(false);
+  const [draftDesign5DefaultLayout, setDraftDesign5DefaultLayout] = useState<Design5Config>(
+    () => normalizeDesign5Config(DEFAULT_DESIGN5_CONFIG)
+  );
+  const [draftDesign5GlobalBlocked, setDraftDesign5GlobalBlocked] = useState<Design5TileId[]>([]);
+  const [draftDesign5UserBlocked, setDraftDesign5UserBlocked] = useState<
+    Record<string, Design5TileId[]>
+  >({});
+  const [selectedDesign5User, setSelectedDesign5User] = useState<string>(user.username);
 
   const [profiles, setProfiles] = useState<AdminProfileEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -1678,6 +1725,198 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     [googleTvOverview?.blockedRubrics, token]
   );
 
+  const loadDesign5AdminConfig = useCallback(async () => {
+    if (user.role !== 'admin') {
+      setDesign5AdminError(null);
+      setLoadingDesign5Admin(false);
+      return;
+    }
+    if (isLocalFallbackToken(token)) {
+      setDesign5AdminError(
+        'Im lokalen Fallback-Modus ohne aktiven NAS-Server sind Design-5-Haushaltsregeln schreibgeschützt.'
+      );
+      setLoadingDesign5Admin(false);
+      return;
+    }
+    setLoadingDesign5Admin(true);
+    setDesign5AdminError(null);
+    try {
+      const res = await fetch('/api/nas/admin/design5', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(
+          errBody?.error || 'Design-5-Konfiguration konnte nicht vom NAS geladen werden.'
+        );
+      }
+      const data = (await res.json()) as Design5AdminConfig;
+      setDraftDesign5DefaultLayout(
+        normalizeDesign5Config(data.defaultLayout ?? DEFAULT_DESIGN5_CONFIG)
+      );
+      setDraftDesign5GlobalBlocked(
+        Array.isArray(data.globalBlockedTiles) ? data.globalBlockedTiles : []
+      );
+      setDraftDesign5UserBlocked(
+        data.userBlockedTiles && typeof data.userBlockedTiles === 'object'
+          ? data.userBlockedTiles
+          : {}
+      );
+    } catch (err) {
+      setDesign5AdminError(
+        err instanceof Error
+          ? err.message
+          : 'Design-5-Konfiguration konnte nicht geladen werden.'
+      );
+    } finally {
+      setLoadingDesign5Admin(false);
+    }
+  }, [token, user.role]);
+
+  const persistDesign5AdminStore = useCallback(
+    async (payload: {
+      defaultLayout?: Design5Config | null;
+      globalBlockedTiles?: Design5TileId[];
+      userBlockedTiles?: Record<string, Design5TileId[]>;
+      applyDefaultToAllProfiles?: boolean;
+      successMessage: string;
+    }) => {
+      if (isLocalFallbackToken(token)) {
+        setDesign5AdminError(
+          'Design-5-Haushaltseinstellungen können nur bei aktiver NAS-Serververbindung gespeichert werden.'
+        );
+        return false;
+      }
+      setSavingDesign5Admin(true);
+      setDesign5AdminError(null);
+      setDesign5AdminNotice(null);
+      try {
+        const res = await fetch('/api/nas/admin/design5', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            ...(payload.defaultLayout !== undefined
+              ? { defaultLayout: payload.defaultLayout }
+              : {}),
+            ...(payload.globalBlockedTiles !== undefined
+              ? { globalBlockedTiles: payload.globalBlockedTiles }
+              : {}),
+            ...(payload.userBlockedTiles !== undefined
+              ? { userBlockedTiles: payload.userBlockedTiles }
+              : {}),
+            ...(payload.applyDefaultToAllProfiles ? { applyDefaultToAllProfiles: true } : {}),
+          }),
+        });
+        const data = (await res.json().catch(() => null)) as
+          | (Design5AdminConfig & { error?: string })
+          | null;
+        if (!res.ok || !data) {
+          throw new Error(
+            data?.error || 'Design-5-Einstellungen konnten nicht gespeichert werden.'
+          );
+        }
+        const normalizedDefault = normalizeDesign5Config(
+          data.defaultLayout ?? DEFAULT_DESIGN5_CONFIG
+        );
+        setDraftDesign5DefaultLayout(normalizedDefault);
+        setDraftDesign5GlobalBlocked(
+          Array.isArray(data.globalBlockedTiles) ? data.globalBlockedTiles : []
+        );
+        setDraftDesign5UserBlocked(
+          data.userBlockedTiles && typeof data.userBlockedTiles === 'object'
+            ? data.userBlockedTiles
+            : {}
+        );
+        setDesign5AdminNotice(payload.successMessage);
+        setConfirmApplyDesign5All(false);
+        onDesign5Updated?.(payload.applyDefaultToAllProfiles ? normalizedDefault : undefined);
+        return true;
+      } catch (err) {
+        setDesign5AdminError(
+          err instanceof Error
+            ? err.message
+            : 'Design-5-Einstellungen konnten nicht gespeichert werden.'
+        );
+        return false;
+      } finally {
+        setSavingDesign5Admin(false);
+      }
+    },
+    [onDesign5Updated, token]
+  );
+
+  const handleMoveDesign5DefaultTile = (tileId: Design5TileId, direction: 'up' | 'down') => {
+    setDraftDesign5DefaultLayout((prev) => {
+      const idx = prev.tiles.findIndex((t) => t.id === tileId);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (targetIdx < 0 || targetIdx >= prev.tiles.length) return prev;
+      const nextTiles = prev.tiles.map((t) => ({ ...t }));
+      const [moved] = nextTiles.splice(idx, 1);
+      nextTiles.splice(targetIdx, 0, moved);
+      return { ...prev, tiles: nextTiles };
+    });
+  };
+
+  const handleResizeDesign5DefaultTile = (tileId: Design5TileId, nextSize: Design5TileSize) => {
+    setDraftDesign5DefaultLayout((prev) => ({
+      ...prev,
+      tiles: resizeDesign5Tile(prev.tiles, tileId, nextSize, 6),
+    }));
+  };
+
+  const handleToggleDesign5DefaultTileHidden = (tileId: Design5TileId) => {
+    setDraftDesign5DefaultLayout((prev) => {
+      const target = prev.tiles.find((t) => t.id === tileId);
+      if (!target) return prev;
+      return {
+        ...prev,
+        tiles: setDesign5TileHidden(prev.tiles, tileId, !target.hidden),
+      };
+    });
+  };
+
+  const handleToggleDesign5GlobalBlock = async (tileId: Design5TileId) => {
+    const isBlocked = draftDesign5GlobalBlocked.includes(tileId);
+    const nextGlobal = isBlocked
+      ? draftDesign5GlobalBlocked.filter((id) => id !== tileId)
+      : [...draftDesign5GlobalBlocked, tileId];
+    const label = DESIGN5_TILE_META[tileId]?.label ?? tileId;
+    await persistDesign5AdminStore({
+      globalBlockedTiles: nextGlobal,
+      successMessage: isBlocked
+        ? `Kachel „${label}“ global für Design 5 wieder freigegeben.`
+        : `Kachel „${label}“ global für alle Profile in Design 5 gesperrt.`,
+    });
+  };
+
+  const handleToggleDesign5UserBlock = async (tileId: Design5TileId) => {
+    const targetUsername = selectedDesign5User || user.username;
+    const currentList = draftDesign5UserBlocked[targetUsername] ?? [];
+    const isBlocked = currentList.includes(tileId);
+    const nextList = isBlocked
+      ? currentList.filter((id) => id !== tileId)
+      : [...currentList, tileId];
+    const nextMap: Record<string, Design5TileId[]> = {
+      ...draftDesign5UserBlocked,
+      [targetUsername]: nextList,
+    };
+    if (nextList.length === 0) {
+      delete nextMap[targetUsername];
+    }
+    const label = DESIGN5_TILE_META[tileId]?.label ?? tileId;
+    await persistDesign5AdminStore({
+      userBlockedTiles: nextMap,
+      successMessage: isBlocked
+        ? `Kachel „${label}“ für Profil @${targetUsername} wieder freigegeben.`
+        : `Kachel „${label}“ für Profil @${targetUsername} gesperrt.`,
+    });
+  };
+
   const initialLoadRunKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const loadKey = `${token}:${user.role}:${user.username}`;
@@ -1692,6 +1931,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     void loadAdminBroadcasts();
     void loadAdminErrorReports();
     void loadGoogleTvAdminOverview();
+    void loadDesign5AdminConfig();
   }, [
     token,
     user.role,
@@ -1705,6 +1945,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     loadAdminBroadcasts,
     loadAdminErrorReports,
     loadGoogleTvAdminOverview,
+    loadDesign5AdminConfig,
   ]);
 
   const handleBroadcastsChange = useCallback((nextBroadcasts: AdminBroadcastNotificationSummary[]) => {
@@ -3505,11 +3746,21 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const showContentSection = activeTab === 'all' || activeTab === 'content';
   const showProfilesSection = activeTab === 'all' || activeTab === 'profiles';
   const showGoogleTvSection = activeTab === 'all' || activeTab === 'googleTv';
+  const showDesign5Section = activeTab === 'all' || activeTab === 'design5';
   const showNetworkSection = activeTab === 'all' || activeTab === 'network';
   const showPathsSection = activeTab === 'all' || activeTab === 'paths';
   const showTmdbSection = activeTab === 'all' || activeTab === 'tmdb';
   const showAuthSection = activeTab === 'all' || activeTab === 'auth';
   const showStorageSection = activeTab === 'all' || activeTab === 'storage';
+
+  const design5OccupiedCells = useMemo(() => {
+    const blockedSet = new Set(draftDesign5GlobalBlocked);
+    return draftDesign5DefaultLayout.tiles.reduce((acc, tile) => {
+      if (tile.hidden || blockedSet.has(tile.id)) return acc;
+      const dim = parseDesign5TileSize(tile.size);
+      return acc + dim.w * dim.h;
+    }, 0);
+  }, [draftDesign5DefaultLayout.tiles, draftDesign5GlobalBlocked]);
 
   return (
     <div className="max-w-5xl mx-auto space-y-6 pb-[calc(2rem+var(--app-bottom-clearance,0px))]">
@@ -3610,6 +3861,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                 { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
                 { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
                 { id: 'googleTv', label: `Google TV & Geräte (${googleTvOverview?.devices.length ?? 0})` },
+                { id: 'design5', label: 'Design 5 — Kachelraster' },
                 { id: 'network', label: 'Netzwerk-Konfiguration' },
                 { id: 'paths', label: 'Pfad-Einstellungen' },
                 { id: 'tmdb', label: 'TMDB API' },
@@ -4691,6 +4943,572 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                     </button>
                   );
                 })}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+      )}
+
+      {/* Design 5 — Kachelraster: Haushalts-Standardlayout & Kachel-Sperren */}
+      {showDesign5Section && (
+      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+        <div
+          className={`px-6 py-5 flex flex-wrap items-center justify-between gap-4 ${
+            !collapsedSections.design5 ? 'border-b border-slate-800/80' : ''
+          }`}
+        >
+          <button
+            type="button"
+            aria-expanded={!collapsedSections.design5}
+            onClick={() => toggleSectionCollapse('design5')}
+            className="flex items-center gap-3.5 min-w-0 flex-1 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 rounded-xl p-1 -m-1"
+          >
+            <span className="w-10 h-10 rounded-xl bg-indigo-500/15 border border-indigo-400/40 text-indigo-300 flex items-center justify-center shrink-0">
+              <LayoutGrid className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <h2 className="font-display text-base sm:text-lg font-semibold text-white truncate">
+                Design 5 — Kachelraster
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Standard-Kachelraster für den Haushalt definieren, optional auf alle Profile
+                übertragen und einzelne Kacheln global oder je Profil sperren.
+              </p>
+            </div>
+          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadDesign5AdminConfig()}
+              disabled={loadingDesign5Admin}
+              title="Design-5-Einstellungen aktualisieren"
+              className="px-3 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-xs text-slate-200 flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loadingDesign5Admin ? 'animate-spin' : ''}`} />
+              <span>Aktualisieren</span>
+            </button>
+            <button
+              type="button"
+              aria-expanded={!collapsedSections.design5}
+              aria-label={
+                collapsedSections.design5
+                  ? 'Design-5-Bereich aufklappen'
+                  : 'Design-5-Bereich zuklappen'
+              }
+              onClick={() => toggleSectionCollapse('design5')}
+              className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
+              {collapsedSections.design5 ? (
+                <ChevronRight className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+          </div>
+        </div>
+
+        {!collapsedSections.design5 && (
+          <div className="p-6 space-y-6">
+            {design5AdminError && (
+              <div className="p-3.5 rounded-xl bg-rose-950/40 border border-rose-500/40 text-xs text-rose-200 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{design5AdminError}</span>
+              </div>
+            )}
+
+            {design5AdminNotice && (
+              <div className="p-3.5 rounded-xl bg-emerald-950/35 border border-emerald-500/40 text-xs text-emerald-200 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>{design5AdminNotice}</span>
+              </div>
+            )}
+
+            {/* Teil 1: Haushalts-Standardlayout */}
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    Haushalts-Standardlayout (Vorgabe für neue &amp; zurückgesetzte Profile)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Belegte Zellen im 6×4-TV-Raster:{' '}
+                    <span className="font-semibold text-white tabular-nums">
+                      {design5OccupiedCells} von 24
+                    </span>
+                    {design5OccupiedCells > 24 && (
+                      <span className="text-amber-300 ml-1">
+                        (über 24 Zellen — Raster scrollt automatisch nach unten)
+                      </span>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingDesign5Admin}
+                    onClick={() =>
+                      setDraftDesign5DefaultLayout((prev) => ({
+                        ...prev,
+                        tiles: resetDesign5TilesToDefault(),
+                        autoColorize: DEFAULT_DESIGN5_CONFIG.autoColorize,
+                        baseColor: DEFAULT_DESIGN5_CONFIG.baseColor,
+                        accentColor: DEFAULT_DESIGN5_CONFIG.accentColor,
+                      }))
+                    }
+                    className="px-3 py-2 rounded-xl bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>Standard wiederherstellen</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Farb-Vorgaben des Haushaltslayouts */}
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 p-4 rounded-xl bg-[#0B0E14] border border-slate-800">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-semibold text-white">Automatisch einfärben</p>
+                    <p className="text-[11px] text-slate-400">
+                      Harmonische Kachelfarben aus Grund- &amp; Akzentfarbe ableiten
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={draftDesign5DefaultLayout.autoColorize}
+                    onClick={() =>
+                      setDraftDesign5DefaultLayout((prev) => ({
+                        ...prev,
+                        autoColorize: !prev.autoColorize,
+                      }))
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                      draftDesign5DefaultLayout.autoColorize
+                        ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    {draftDesign5DefaultLayout.autoColorize ? 'Aktiv' : 'Manuell'}
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="admin-d5-base-color"
+                    className="block text-[11px] font-medium text-slate-300"
+                  >
+                    Grundfarbe (Hintergrund)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="admin-d5-base-color"
+                      type="color"
+                      value={draftDesign5DefaultLayout.baseColor}
+                      onChange={(e) =>
+                        setDraftDesign5DefaultLayout((prev) => ({
+                          ...prev,
+                          baseColor: normalizeDesign5Hex(
+                            e.target.value,
+                            DEFAULT_DESIGN5_CONFIG.baseColor
+                          ),
+                        }))
+                      }
+                      className="w-9 h-9 rounded-lg border border-slate-700 bg-transparent cursor-pointer shrink-0"
+                    />
+                    <span className="text-xs font-mono text-slate-200 uppercase">
+                      {draftDesign5DefaultLayout.baseColor}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="admin-d5-accent-color"
+                    className="block text-[11px] font-medium text-slate-300"
+                  >
+                    Akzent- &amp; Fokusfarbe
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {DESIGN5_ACCENT_SWATCHES.slice(0, 5).map((sw) => {
+                      const active =
+                        draftDesign5DefaultLayout.accentColor.toUpperCase() ===
+                        sw.hex.toUpperCase();
+                      return (
+                        <button
+                          key={sw.id}
+                          type="button"
+                          title={sw.label}
+                          aria-label={`Akzentfarbe ${sw.label}`}
+                          onClick={() =>
+                            setDraftDesign5DefaultLayout((prev) => ({
+                              ...prev,
+                              accentColor: sw.hex,
+                            }))
+                          }
+                          className={`w-6 h-6 rounded-full border-2 transition-transform focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                            active ? 'border-white scale-110' : 'border-slate-700'
+                          }`}
+                          style={{ backgroundColor: sw.hex }}
+                        />
+                      );
+                    })}
+                    <input
+                      id="admin-d5-accent-color"
+                      type="color"
+                      value={draftDesign5DefaultLayout.accentColor}
+                      onChange={(e) =>
+                        setDraftDesign5DefaultLayout((prev) => ({
+                          ...prev,
+                          accentColor: normalizeDesign5Hex(
+                            e.target.value,
+                            DEFAULT_DESIGN5_CONFIG.accentColor
+                          ),
+                        }))
+                      }
+                      className="w-7 h-7 rounded-lg border border-slate-700 bg-transparent cursor-pointer shrink-0"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Kachel-Liste des Haushaltslayouts */}
+              {loadingDesign5Admin ? (
+                <div className="py-6 text-center text-xs text-slate-400">
+                  Lade Design-5-Kachelraster...
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                  {draftDesign5DefaultLayout.tiles.map((tile, idx) => {
+                    const meta = DESIGN5_TILE_META[tile.id];
+                    const isGloballyBlocked = draftDesign5GlobalBlocked.includes(tile.id);
+                    const swatchHex =
+                      tile.color || DESIGN5_DEFAULT_TILE_COLORS[tile.id] || '#2D4FA8';
+                    return (
+                      <div
+                        key={tile.id}
+                        className={`p-3.5 rounded-xl border flex flex-wrap items-center justify-between gap-2.5 ${
+                          tile.hidden || isGloballyBlocked
+                            ? 'bg-[#0B0E14]/60 border-slate-800/70 opacity-75'
+                            : 'bg-[#0B0E14] border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                          <span
+                            className="w-4 h-4 rounded-md border border-white/20 shrink-0"
+                            style={{ backgroundColor: swatchHex }}
+                          />
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-xs font-semibold text-white truncate">
+                                {idx + 1}. {meta.label}
+                              </span>
+                              {isGloballyBlocked && (
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-400/40 text-[10px] font-semibold text-rose-200">
+                                  Global gesperrt
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-400 truncate">{meta.shortInfo}</p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <select
+                            aria-label={`Größe für ${meta.label}`}
+                            value={tile.size}
+                            onChange={(e) =>
+                              handleResizeDesign5DefaultTile(
+                                tile.id,
+                                e.target.value as Design5TileSize
+                              )
+                            }
+                            className="px-2 py-1.5 rounded-lg bg-[#121722] border border-slate-700 text-xs text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                          >
+                            {DESIGN5_TILE_SIZES.map((sz) => (
+                              <option key={sz} value={sz}>
+                                {formatDesign5TileSizeLabel(sz)}
+                              </option>
+                            ))}
+                          </select>
+
+                          <button
+                            type="button"
+                            onClick={() => handleToggleDesign5DefaultTileHidden(tile.id)}
+                            title={tile.hidden ? 'Kachel einblenden' : 'Kachel ausblenden'}
+                            aria-label={
+                              tile.hidden
+                                ? `${meta.label} einblenden`
+                                : `${meta.label} ausblenden`
+                            }
+                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                              tile.hidden
+                                ? 'bg-slate-900 border-slate-700 text-slate-400'
+                                : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                            }`}
+                          >
+                            {tile.hidden ? 'Ausgeblendet' : 'Sichtbar'}
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => handleMoveDesign5DefaultTile(tile.id, 'up')}
+                            title="Nach vorne verschieben"
+                            aria-label={`${meta.label} nach vorne verschieben`}
+                            className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 border border-slate-700 text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === draftDesign5DefaultLayout.tiles.length - 1}
+                            onClick={() => handleMoveDesign5DefaultTile(tile.id, 'down')}
+                            title="Nach hinten verschieben"
+                            aria-label={`${meta.label} nach hinten verschieben`}
+                            className="p-1.5 rounded-lg bg-[#121722] hover:bg-slate-800 disabled:opacity-35 border border-slate-700 text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Aktionsleiste Haushaltslayout */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={savingDesign5Admin || loadingDesign5Admin}
+                    onClick={() =>
+                      void persistDesign5AdminStore({
+                        defaultLayout: draftDesign5DefaultLayout,
+                        globalBlockedTiles: draftDesign5GlobalBlocked,
+                        userBlockedTiles: draftDesign5UserBlocked,
+                        successMessage:
+                          'Haushalts-Standardlayout für Design 5 gespeichert.',
+                      })
+                    }
+                    className="px-4 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 disabled:opacity-60 text-slate-950 font-semibold text-xs flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>Standardlayout speichern</span>
+                  </button>
+
+                  {!confirmApplyDesign5All ? (
+                    <button
+                      type="button"
+                      disabled={savingDesign5Admin || loadingDesign5Admin}
+                      onClick={() => setConfirmApplyDesign5All(true)}
+                      className="px-4 py-2.5 rounded-xl bg-indigo-500/20 hover:bg-indigo-500/30 disabled:opacity-60 border border-indigo-400/50 text-indigo-100 font-semibold text-xs flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    >
+                      <Users className="w-4 h-4" />
+                      <span>Auf alle Profile anwenden</span>
+                    </button>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl bg-indigo-950/60 border border-indigo-400/50">
+                      <span className="text-xs text-indigo-100">
+                        Kachelraster bei allen {profiles.length} Profilen überschreiben?
+                      </span>
+                      <button
+                        type="button"
+                        disabled={savingDesign5Admin}
+                        onClick={() =>
+                          void persistDesign5AdminStore({
+                            defaultLayout: draftDesign5DefaultLayout,
+                            globalBlockedTiles: draftDesign5GlobalBlocked,
+                            userBlockedTiles: draftDesign5UserBlocked,
+                            applyDefaultToAllProfiles: true,
+                            successMessage: `Haushalts-Standardlayout gespeichert und auf alle ${profiles.length} Profile übertragen.`,
+                          })
+                        }
+                        className="px-3 py-1.5 rounded-lg bg-indigo-400 hover:bg-indigo-300 text-slate-950 font-semibold text-xs"
+                      >
+                        Ja, anwenden
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmApplyDesign5All(false)}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs"
+                      >
+                        Abbrechen
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400 mr-1">Schnellfarben:</span>
+                  {DESIGN5_TILE_SWATCHES.slice(0, 6).map((sw) => (
+                    <span
+                      key={sw.id}
+                      title={`${sw.label} (${sw.hex})`}
+                      className="w-3.5 h-3.5 rounded-full border border-white/15 inline-block"
+                      style={{ backgroundColor: sw.hex }}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* Teil 2: Kachel-Sperren (Global & Pro Profil) */}
+            <div className="pt-5 border-t border-slate-800/80 space-y-5">
+              {/* 2a: Globale Sperren */}
+              <div className="space-y-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    Kacheln global sperren (alle Profile)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Global gesperrte Kacheln werden im Start-Raster von Design 5 für alle Profile
+                    ausgeblendet und lassen sich auch im Bearbeitungsmodus nicht wieder einblenden.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {DESIGN5_TILE_IDS.map((tileId) => {
+                    const meta = DESIGN5_TILE_META[tileId];
+                    const isBlocked = draftDesign5GlobalBlocked.includes(tileId);
+                    return (
+                      <button
+                        key={`d5-global-${tileId}`}
+                        type="button"
+                        role="switch"
+                        aria-checked={isBlocked}
+                        disabled={savingDesign5Admin}
+                        onClick={() => void handleToggleDesign5GlobalBlock(tileId)}
+                        className={`p-3.5 rounded-xl border text-left transition-colors flex items-center justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                          isBlocked
+                            ? 'bg-rose-950/25 border-rose-500/45 text-white'
+                            : 'bg-[#0B0E14] border-slate-800 text-slate-200 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            {isBlocked && <Lock className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
+                            <span className="text-xs font-semibold truncate">{meta.label}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                            {meta.shortInfo}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border shrink-0 ${
+                            isBlocked
+                              ? 'bg-rose-500/20 border-rose-400/50 text-rose-200'
+                              : 'bg-slate-900 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          {isBlocked ? 'Gesperrt' : 'Frei'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 2b: Kachel-Sperren pro Profil */}
+              <div className="pt-4 border-t border-slate-800/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">
+                      Kacheln pro Profil sperren
+                    </h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Sperre bestimmte Kacheln gezielt für ein einzelnes Profil (z. B. Assistent
+                      oder Einstellungen für Kinderprofile).
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor="admin-d5-profile-select"
+                      className="text-xs text-slate-300 whitespace-nowrap"
+                    >
+                      Profil auswählen:
+                    </label>
+                    <select
+                      id="admin-d5-profile-select"
+                      value={selectedDesign5User}
+                      onChange={(e) => setSelectedDesign5User(e.target.value)}
+                      className="px-3 py-2 rounded-xl bg-[#0B0E14] border border-slate-700 text-xs text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+                    >
+                      {(profiles.length > 0
+                        ? profiles
+                        : [
+                            {
+                              id: user.id,
+                              username: user.username,
+                              displayName: user.displayName,
+                              role: user.role,
+                              fskLimit: user.fskLimit ?? 18,
+                              avatarColor: user.avatarColor,
+                            },
+                          ]
+                      ).map((p) => (
+                        <option key={p.username} value={p.username}>
+                          {p.displayName} (@{p.username}) · FSK {p.fskLimit}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                  {DESIGN5_TILE_IDS.map((tileId) => {
+                    const meta = DESIGN5_TILE_META[tileId];
+                    const userBlockedList = draftDesign5UserBlocked[selectedDesign5User] ?? [];
+                    const isUserBlocked = userBlockedList.includes(tileId);
+                    const isGlobalBlocked = draftDesign5GlobalBlocked.includes(tileId);
+                    return (
+                      <button
+                        key={`d5-user-${selectedDesign5User}-${tileId}`}
+                        type="button"
+                        role="switch"
+                        aria-checked={isUserBlocked}
+                        disabled={savingDesign5Admin}
+                        onClick={() => void handleToggleDesign5UserBlock(tileId)}
+                        className={`p-3.5 rounded-xl border text-left transition-colors flex items-center justify-between gap-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+                          isUserBlocked || isGlobalBlocked
+                            ? 'bg-amber-950/20 border-amber-500/40 text-white'
+                            : 'bg-[#0B0E14] border-slate-800 text-slate-200 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            {(isUserBlocked || isGlobalBlocked) && (
+                              <Lock className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                            )}
+                            <span className="text-xs font-semibold truncate">{meta.label}</span>
+                          </div>
+                          <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                            {isGlobalBlocked
+                              ? 'Bereits global gesperrt'
+                              : isUserBlocked
+                                ? `Gesperrt für @${selectedDesign5User}`
+                                : 'Für dieses Profil sichtbar'}
+                          </p>
+                        </div>
+                        <span
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border shrink-0 ${
+                            isUserBlocked
+                              ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                              : isGlobalBlocked
+                                ? 'bg-rose-500/15 border-rose-400/40 text-rose-200'
+                                : 'bg-slate-900 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          {isUserBlocked ? 'Profil-Sperre' : isGlobalBlocked ? 'Global' : 'Frei'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>

@@ -878,6 +878,7 @@ export type ThemePresetId =
   | 'silver-glass'
   | 'obsidian-gold'
   | 'nachtviolett'
+  | 'design5'
   | 'light'
   | 'high-contrast';
 
@@ -891,7 +892,8 @@ export type AutoThemeNightTarget =
   | 'amethyst-studio'
   | 'silver-glass'
   | 'obsidian-gold'
-  | 'nachtviolett';
+  | 'nachtviolett'
+  | 'design5';
 
 export interface AutoThemeConfig {
   mode: AutoThemeMode;
@@ -927,10 +929,11 @@ export interface CustomThemePalette {
 }
 
 export interface CustomThemeSettings {
-  activeFor: 'none' | 'design1' | 'design2' | 'design3';
+  activeFor: 'none' | 'design1' | 'design2' | 'design3' | 'design5';
   design1: CustomThemePalette;
   design2: CustomThemePalette;
   design3: CustomThemePalette;
+  design5: CustomThemePalette;
 }
 
 export const DEFAULT_DESIGN1_CUSTOM_PALETTE: CustomThemePalette = {
@@ -960,11 +963,21 @@ export const DEFAULT_DESIGN3_CUSTOM_PALETTE: CustomThemePalette = {
   border: '#785A28',
 };
 
+export const DEFAULT_DESIGN5_CUSTOM_PALETTE: CustomThemePalette = {
+  background: '#0E0B1A',
+  sidebar: '#090714',
+  surface: '#1A1630',
+  accent: '#7DA2FF',
+  text: '#F1EFFA',
+  border: '#2E2854',
+};
+
 export const DEFAULT_CUSTOM_THEME_SETTINGS: CustomThemeSettings = {
   activeFor: 'none',
   design1: DEFAULT_DESIGN1_CUSTOM_PALETTE,
   design2: DEFAULT_DESIGN2_CUSTOM_PALETTE,
   design3: DEFAULT_DESIGN3_CUSTOM_PALETTE,
+  design5: DEFAULT_DESIGN5_CUSTOM_PALETTE,
 };
 
 export type Design3CategoryColorKey =
@@ -1034,6 +1047,163 @@ export function normalizeDesign4Colors(
   return {
     accentColor: cleanHex(raw?.accentColor, DEFAULT_DESIGN4_COLORS.accentColor),
     baseColor: cleanHex(raw?.baseColor, DEFAULT_DESIGN4_COLORS.baseColor),
+  };
+}
+
+export type Design5TileId =
+  | 'continue'
+  | 'movie'
+  | 'series'
+  | 'music'
+  | 'new_episodes'
+  | 'watchlist'
+  | 'calendar'
+  | 'image'
+  | 'downloads'
+  | 'recently_added'
+  | 'assistant'
+  | 'settings';
+
+export type Design5TileSize = '1x1' | '2x1' | '1x2' | '2x2' | '3x2';
+
+export const DESIGN5_TILE_IDS: ReadonlyArray<Design5TileId> = [
+  'continue',
+  'movie',
+  'series',
+  'music',
+  'new_episodes',
+  'watchlist',
+  'calendar',
+  'image',
+  'downloads',
+  'recently_added',
+  'assistant',
+  'settings',
+];
+
+export const DESIGN5_TILE_SIZES: ReadonlyArray<Design5TileSize> = [
+  '1x1',
+  '2x1',
+  '1x2',
+  '2x2',
+  '3x2',
+];
+
+export const DESIGN5_DEFAULT_TILE_COLORS: Record<Design5TileId, string> = {
+  continue: '#2D4FA8',
+  movie: '#4B2A8F',
+  series: '#6A35A8',
+  music: '#3B3A9E',
+  new_episodes: '#1F3F7A',
+  watchlist: '#5B2D8C',
+  calendar: '#3A2F8F',
+  image: '#2A5FB0',
+  downloads: '#7A3FB0',
+  recently_added: '#26215C',
+  assistant: '#251F3D',
+  settings: '#251F3D',
+};
+
+export interface Design5TileConfig {
+  id: Design5TileId;
+  size: Design5TileSize;
+  hidden?: boolean;
+  color?: string;
+}
+
+export interface Design5Config {
+  tiles: Design5TileConfig[];
+  autoColorize: boolean;
+  baseColor: string;
+  accentColor: string;
+  updatedAt?: string;
+}
+
+export interface Design5AdminConfig {
+  defaultLayout: Design5Config | null;
+  globalBlockedTiles: Design5TileId[];
+  userBlockedTiles: Record<string, Design5TileId[]>;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export const DEFAULT_DESIGN5_TILES: ReadonlyArray<Design5TileConfig> = [
+  { id: 'continue', size: '3x2', color: '#2D4FA8' },
+  { id: 'movie', size: '1x1', color: '#4B2A8F' },
+  { id: 'series', size: '1x1', color: '#6A35A8' },
+  { id: 'music', size: '1x2', color: '#3B3A9E' },
+  { id: 'new_episodes', size: '2x1', color: '#1F3F7A' },
+  { id: 'watchlist', size: '1x1', color: '#5B2D8C' },
+  { id: 'calendar', size: '2x1', color: '#3A2F8F' },
+  { id: 'image', size: '2x2', color: '#2A5FB0' },
+  { id: 'downloads', size: '1x1', color: '#7A3FB0' },
+  { id: 'recently_added', size: '2x1', color: '#26215C' },
+  { id: 'assistant', size: '1x1', color: '#251F3D' },
+  { id: 'settings', size: '1x1', color: '#251F3D' },
+];
+
+export const DEFAULT_DESIGN5_CONFIG: Design5Config = {
+  tiles: DEFAULT_DESIGN5_TILES.map((t) => ({ ...t })),
+  autoColorize: false,
+  baseColor: '#0E0B1A',
+  accentColor: '#7DA2FF',
+};
+
+export function normalizeDesign5Hex(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.trim().toUpperCase();
+  const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+  return /^#[0-9A-F]{6}$/.test(normalized) ? normalized : fallback;
+}
+
+export function normalizeDesign5Config(raw?: Partial<Design5Config> | null): Design5Config {
+  const validIds = new Set<Design5TileId>(DESIGN5_TILE_IDS);
+  const validSizes = new Set<Design5TileSize>(DESIGN5_TILE_SIZES);
+  const defaultMap = new Map<Design5TileId, Design5TileConfig>(
+    DEFAULT_DESIGN5_TILES.map((t) => [t.id, t])
+  );
+
+  const seen = new Set<Design5TileId>();
+  const tiles: Design5TileConfig[] = [];
+
+  if (Array.isArray(raw?.tiles)) {
+    for (const entry of raw.tiles) {
+      if (!entry || typeof entry !== 'object') continue;
+      const candidateId = (entry as Design5TileConfig).id;
+      if (!validIds.has(candidateId) || seen.has(candidateId)) continue;
+      seen.add(candidateId);
+      const def = defaultMap.get(candidateId)!;
+      const size = validSizes.has((entry as Design5TileConfig).size)
+        ? (entry as Design5TileConfig).size
+        : def.size;
+      const rawColor = (entry as Design5TileConfig).color;
+      const cleanColor =
+        typeof rawColor === 'string' && rawColor.trim()
+          ? normalizeDesign5Hex(rawColor, DESIGN5_DEFAULT_TILE_COLORS[candidateId])
+          : undefined;
+      tiles.push({
+        id: candidateId,
+        size,
+        ...(entry.hidden === true ? { hidden: true } : {}),
+        ...(cleanColor ? { color: cleanColor } : {}),
+      });
+    }
+  }
+
+  for (const def of DEFAULT_DESIGN5_TILES) {
+    if (!seen.has(def.id)) {
+      tiles.push({ ...def });
+    }
+  }
+
+  return {
+    tiles,
+    autoColorize: raw?.autoColorize === true,
+    baseColor: normalizeDesign5Hex(raw?.baseColor, DEFAULT_DESIGN5_CONFIG.baseColor),
+    accentColor: normalizeDesign5Hex(raw?.accentColor, DEFAULT_DESIGN5_CONFIG.accentColor),
+    ...(typeof raw?.updatedAt === 'string' && raw.updatedAt.trim()
+      ? { updatedAt: raw.updatedAt }
+      : {}),
   };
 }
 
@@ -1268,6 +1438,7 @@ export interface UserPreferences {
   customTheme?: CustomThemeSettings;
   design3CategoryColors?: Design3CategoryColors;
   design4Colors?: Design4ColorSelection;
+  design5Config?: Design5Config;
   autoTheme?: AutoThemeConfig;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
@@ -1435,6 +1606,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   customTheme: DEFAULT_CUSTOM_THEME_SETTINGS,
   design3CategoryColors: DEFAULT_DESIGN3_CATEGORY_COLORS,
   design4Colors: DEFAULT_DESIGN4_COLORS,
+  design5Config: DEFAULT_DESIGN5_CONFIG,
   autoTheme: DEFAULT_AUTO_THEME_CONFIG,
   homeSectionOrder: DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections: [],

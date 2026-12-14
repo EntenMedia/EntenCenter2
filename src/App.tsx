@@ -157,6 +157,11 @@ import {
   normalizeGoogleTvSelectedChannels,
   DEFAULT_DESIGN4_COLORS,
   normalizeDesign4Colors,
+  Design5Config,
+  Design5TileId,
+  DEFAULT_DESIGN5_CONFIG,
+  DEFAULT_DESIGN5_CUSTOM_PALETTE,
+  normalizeDesign5Config,
 } from './types/marcente';
 import {
   buildContentAwareRecommendations,
@@ -210,6 +215,7 @@ import {
   isNativeAndroidShell,
   mergeBridgeWatchHistoryRecords,
   mergeBridgeWalEventsIntoHistory,
+  nasFetch,
   type NativeServerDiagnosis,
   type NativeTvDeepLinkTarget,
   normalizeNasBaseUrl,
@@ -345,6 +351,11 @@ import {
   clearDesign4CssVars,
   writeEarlyThemeCache,
 } from './lib/themeDesign4';
+import {
+  applyDesign5CssVars,
+  clearDesign5CssVars,
+  writeDesign5EarlyThemeCache,
+} from './lib/themeDesign5';
 import {
   evaluateBatterySaverStatus,
   normalizeBatterySaverConfig,
@@ -650,7 +661,8 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
           activeFor:
             parsed.customTheme.activeFor === 'design1' ||
             parsed.customTheme.activeFor === 'design2' ||
-            parsed.customTheme.activeFor === 'design3'
+            parsed.customTheme.activeFor === 'design3' ||
+            parsed.customTheme.activeFor === 'design5'
               ? parsed.customTheme.activeFor
               : 'none',
           design1: {
@@ -665,6 +677,10 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
             ...DEFAULT_CUSTOM_THEME_SETTINGS.design3,
             ...(parsed.customTheme.design3 ?? {}),
           },
+          design5: {
+            ...DEFAULT_DESIGN5_CUSTOM_PALETTE,
+            ...(parsed.customTheme.design5 ?? {}),
+          },
         }
       : DEFAULT_CUSTOM_THEME_SETTINGS,
     autoTheme: normalizeAutoThemeConfig(
@@ -673,6 +689,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
     ),
     design3CategoryColors: normalizeDesign3CategoryColors(parsed.design3CategoryColors),
     design4Colors: normalizeDesign4Colors(parsed.design4Colors),
+    design5Config: normalizeDesign5Config(parsed.design5Config),
     homeSectionOrder:
       Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
         ? parsed.homeSectionOrder
@@ -890,8 +907,9 @@ function persistStoredPreferences(prefs: UserPreferences): void {
 
 function isThemeInCustomGroup(
   themeId: ThemePresetId,
-  group: 'design1' | 'design2' | 'design3'
+  group: 'design1' | 'design2' | 'design3' | 'design5'
 ): boolean {
+  if (group === 'design5') return themeId === 'design5';
   if (group === 'design3') return themeId === 'obsidian-gold';
   if (group === 'design2') return themeId === 'silver-glass';
   return (
@@ -2621,6 +2639,9 @@ export default function App() {
   } | null>(null);
   const autoPromptedTvApprovalKeysRef = useRef<Set<string>>(new Set());
   const refreshGoogleTvStateRef = useRef<() => Promise<GoogleTvStateResponse | null>>(async () => null);
+  const [design5BlockedTiles, setDesign5BlockedTiles] = useState<Design5TileId[]>([]);
+  const [design5AdminDefaultLayout, setDesign5AdminDefaultLayout] = useState<Design5Config | null>(null);
+  const refreshDesign5StateRef = useRef<() => Promise<void>>(async () => {});
   const [playbackHistory, setPlaybackHistory] = useState<NasMediaItem[]>([]);
   const playbackHistoryRef = useRef<NasMediaItem[]>(playbackHistory);
   playbackHistoryRef.current = playbackHistory;
@@ -2888,6 +2909,11 @@ export default function App() {
     [resolvedTargetTheme, customActiveForDevice]
   );
 
+  const isDesign5 = useMemo(
+    () => resolvedTargetTheme === 'design5' || customActiveForDevice === 'design5',
+    [resolvedTargetTheme, customActiveForDevice]
+  );
+
   const effectiveDesktopSidebarCollapsed =
     (isDesign4 && displayInfo.isTv) || isDesktopSidebarCollapsed;
 
@@ -2916,11 +2942,13 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    const designVariant: 'default' | 'design3' | 'design4' = isDesign4
-      ? 'design4'
-      : isDesign3
-        ? 'design3'
-        : 'default';
+    const designVariant: 'default' | 'design3' | 'design4' | 'design5' = isDesign5
+      ? 'design5'
+      : isDesign4
+        ? 'design4'
+        : isDesign3
+          ? 'design3'
+          : 'default';
     root.dataset.theme = resolvedTargetTheme;
     root.dataset.designVariant = designVariant;
     root.dataset.reduceMotion = preferences.reduceAnimations ? 'true' : 'false';
@@ -2929,20 +2957,41 @@ export default function App() {
     } else {
       clearDesign4CssVars();
     }
-    writeEarlyThemeCache(resolvedTargetTheme, designVariant, preferences.design4Colors);
+    if (isDesign5) {
+      const customD5Palette =
+        customActiveForDevice === 'design5' ? preferences.customTheme?.design5 : null;
+      applyDesign5CssVars(preferences.design5Config, customD5Palette);
+      writeDesign5EarlyThemeCache(
+        true,
+        resolvedTargetTheme,
+        preferences.design5Config,
+        customD5Palette
+      );
+    } else {
+      clearDesign5CssVars();
+      writeDesign5EarlyThemeCache(false, resolvedTargetTheme, null, null);
+    }
+    writeEarlyThemeCache(
+      resolvedTargetTheme,
+      designVariant === 'design5' ? 'default' : designVariant,
+      preferences.design4Colors
+    );
     const custom = preferences.customTheme;
     if (
       custom &&
       (customActiveForDevice === 'design1' ||
         customActiveForDevice === 'design2' ||
-        customActiveForDevice === 'design3')
+        customActiveForDevice === 'design3' ||
+        customActiveForDevice === 'design5')
     ) {
       const activePalette =
-        customActiveForDevice === 'design3'
-          ? custom.design3
-          : customActiveForDevice === 'design2'
-            ? custom.design2
-            : custom.design1;
+        customActiveForDevice === 'design5'
+          ? (custom.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE)
+          : customActiveForDevice === 'design3'
+            ? custom.design3
+            : customActiveForDevice === 'design2'
+              ? custom.design2
+              : custom.design1;
       root.dataset.customTheme = customActiveForDevice;
       root.style.setProperty('--mc-custom-bg', activePalette.background);
       root.style.setProperty('--mc-custom-sidebar', activePalette.sidebar);
@@ -2964,9 +3013,11 @@ export default function App() {
     customActiveForDevice,
     preferences.customTheme,
     preferences.design4Colors,
+    preferences.design5Config,
     preferences.reduceAnimations,
     isDesign3,
     isDesign4,
+    isDesign5,
   ]);
 
   // Device display & TV overscan CSS vars are synced automatically via useDeviceDisplay() above.
@@ -7121,6 +7172,10 @@ export default function App() {
             void refreshGoogleTvStateRef.current();
           }
 
+          if (msg.type === 'nas:design5_updated' || isExplicitPreferencesPush) {
+            void refreshDesign5StateRef.current();
+          }
+
           if (
             msg.type === 'nas:notifications_updated' ||
             msg.type === 'nas:scan_completed'
@@ -10448,6 +10503,36 @@ export default function App() {
     void refreshGoogleTvState();
   }, [refreshGoogleTvState, token, user]);
 
+  const refreshDesign5State = useCallback(async () => {
+    if (!token || !user || isLocalFallbackToken(token)) {
+      setDesign5BlockedTiles([]);
+      setDesign5AdminDefaultLayout(null);
+      return;
+    }
+    try {
+      const r = await nasFetch('/api/nas/design5/state', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        blockedTiles?: Design5TileId[];
+        defaultLayout?: Design5Config | null;
+      };
+      setDesign5BlockedTiles(Array.isArray(data.blockedTiles) ? data.blockedTiles : []);
+      setDesign5AdminDefaultLayout(
+        data.defaultLayout ? normalizeDesign5Config(data.defaultLayout) : null
+      );
+    } catch {
+      // ignoriere vorübergehenden Fehler
+    }
+  }, [token, user]);
+  refreshDesign5StateRef.current = refreshDesign5State;
+
+  useEffect(() => {
+    void refreshDesign5State();
+  }, [refreshDesign5State]);
+
   useEffect(() => {
     if (!isNativeAndroidShell()) return;
     const onChannelApprovalEvent = () => {
@@ -13186,6 +13271,16 @@ export default function App() {
   const handleOpenProfileSection = useCallback(() => setSection('profile'), []);
   const handleOpenDownloadsSection = useCallback(() => setSection('downloads'), []);
   const handleOpenStatisticsSection = useCallback(() => setSection('statistics'), []);
+  const handleToggleDesign5Notifications = useCallback(
+    () => setNotificationsOpen((o) => !o),
+    []
+  );
+  const handleUpdateDesign5Config = useCallback(
+    (nextConfig: Design5Config) => {
+      void handleUpdateEntenPlayerPreferences({ design5Config: nextConfig });
+    },
+    [handleUpdateEntenPlayerPreferences]
+  );
   const handleConsumePendingDetailRequest = useCallback(() => setPendingLibraryDetail(null), []);
   const handleConsumePendingAskDuckRequest = useCallback(() => setPendingAskDuckRequest(null), []);
   const handleStartPhotoSlideshow = useCallback(
@@ -14179,7 +14274,8 @@ export default function App() {
     >
       {!suspendMainShellDuringFullscreen && (
       <div className={playerFullscreenActive ? 'hidden' : 'contents'}>
-      {/* Desktop / Android TV Sidebar (auto icon-only rail when displayInfo.isTv is true, expandable by user) */}
+      {/* Desktop / Android TV Sidebar (ausgeblendet auf Design 5 Startseite, dort reines Kachelraster) */}
+      {!(isDesign5 && section === 'library') && (
       <aside
         data-app-sidebar="desktop"
         className={`${
@@ -14438,6 +14534,7 @@ export default function App() {
           </div>
         </div>
       </aside>
+      )}
 
       {/* Mobile Navigation Drawer */}
       {mobileMenuOpen && (
@@ -14525,18 +14622,21 @@ export default function App() {
       {/* Hauptbereich */}
       <div
         className={`flex-1 ${
-          displayInfo.isTv
-            ? isDesign4
-              ? 'pl-[calc(120px+var(--app-tv-d4-overscan-x,0px))]'
+          isDesign5 && section === 'library'
+            ? ''
+            : displayInfo.isTv
+              ? isDesign4
+                ? 'pl-[calc(120px+var(--app-tv-d4-overscan-x,0px))]'
+                : effectiveDesktopSidebarCollapsed
+                  ? 'pl-[calc(5.25rem+var(--app-tv-overscan-x,0px))]'
+                  : 'pl-[calc(15.5rem+var(--app-tv-overscan-x,0px))] lg:pl-[calc(17rem+var(--app-tv-overscan-x,0px))]'
               : effectiveDesktopSidebarCollapsed
-                ? 'pl-[calc(5.25rem+var(--app-tv-overscan-x,0px))]'
-                : 'pl-[calc(15.5rem+var(--app-tv-overscan-x,0px))] lg:pl-[calc(17rem+var(--app-tv-overscan-x,0px))]'
-            : effectiveDesktopSidebarCollapsed
-              ? 'lg:pl-[4.5rem]'
-              : 'lg:pl-64'
+                ? 'lg:pl-[4.5rem]'
+                : 'lg:pl-64'
         } flex flex-col min-w-0`}
       >
-        {/* Top Bar (strikt 3 Zonen; auf TV nicht sticky, damit Scroll-Rubriken oben niemals verdeckt werden) */}
+        {/* Top Bar (ausgeblendet auf Design 5 Startseite; auf TV nicht sticky) */}
+        {!(isDesign5 && section === 'library') && (
         <header
           data-app-header="true"
           className={`${
@@ -14786,6 +14886,7 @@ export default function App() {
             )}
           </div>
         </header>
+        )}
 
         <OfflineStatusBanner
           visible={isDeviceOffline}
@@ -14974,15 +15075,19 @@ export default function App() {
         <main
           data-app-main="true"
           className={`flex-1 ${
-            displayInfo.isTv
-              ? isDesign4
-                ? 'pl-7 pr-[calc(1.75rem+var(--app-tv-d4-overscan-x,0px))] pt-[calc(1rem+var(--app-tv-d4-overscan-y,0px))] pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-d4-overscan-y,0px))] space-y-5 max-w-[1680px]'
-                : displayInfo.tvScaleTier === 'compact'
-                  ? 'pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-3 pb-[calc(1.25rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-4 max-w-[1600px]'
-                  : 'pl-7 pr-[calc(1.75rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-5 max-w-[1600px]'
-              : isDesign4
-                ? 'px-4 sm:px-8 pt-6 lg:pt-8 pb-[calc(6rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] lg:pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
-                : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
+            isDesign5 && section === 'library'
+              ? displayInfo.isTv
+                ? 'p-0 w-full max-w-none'
+                : 'px-4 sm:px-6 pt-4 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-5 max-w-[1680px]'
+              : displayInfo.isTv
+                ? isDesign4
+                  ? 'pl-7 pr-[calc(1.75rem+var(--app-tv-d4-overscan-x,0px))] pt-[calc(1rem+var(--app-tv-d4-overscan-y,0px))] pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-d4-overscan-y,0px))] space-y-5 max-w-[1680px]'
+                  : displayInfo.tvScaleTier === 'compact'
+                    ? 'pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-3 pb-[calc(1.25rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-4 max-w-[1600px]'
+                    : 'pl-7 pr-[calc(1.75rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-5 max-w-[1600px]'
+                : isDesign4
+                  ? 'px-4 sm:px-8 pt-6 lg:pt-8 pb-[calc(6rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] lg:pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
+                  : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
           } w-full mx-auto`}
         >
           {handoverBannerNotice && (
@@ -15735,11 +15840,23 @@ export default function App() {
               onConsumePendingDetailRequest={handleConsumePendingDetailRequest}
               isDesign3={isDesign3}
               isDesign4={isDesign4}
+              isDesign5={isDesign5}
               design3CategoryColors={preferences.design3CategoryColors}
+              design5Config={preferences.design5Config}
+              design5CustomPalette={
+                customActiveForDevice === 'design5'
+                  ? (preferences.customTheme?.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE)
+                  : null
+              }
+              design5BlockedTiles={design5BlockedTiles}
+              design5AdminDefaultLayout={design5AdminDefaultLayout}
+              onUpdateDesign5Config={handleUpdateDesign5Config}
               userDisplayName={user.displayName || user.username}
               offlineDownloadsCount={offlineDownloadsList.length}
               onOpenDownloads={handleOpenDownloadsSection}
               onOpenStatistics={handleOpenStatisticsSection}
+              onToggleNotifications={handleToggleDesign5Notifications}
+              unreadNotificationsCount={unreadCount}
               pendingAskDuckRequest={pendingAskDuckRequest}
               onConsumePendingAskDuckRequest={handleConsumePendingAskDuckRequest}
               musicPlaylists={musicPlaylists}
@@ -16019,6 +16136,17 @@ export default function App() {
                 onProfileUpdated={handleAdminProfileUpdated}
                 onNasItemsAdded={handleAdminNasItemsAdded}
                 onPlayMediaId={handleAdminPlayMediaId}
+                onDesign5Updated={(appliedDefaultLayout) => {
+                  void refreshDesign5State();
+                  if (appliedDefaultLayout) {
+                    setPreferences((prev) =>
+                      normalizeUserPreferences({
+                        ...prev,
+                        design5Config: appliedDefaultLayout,
+                      })
+                    );
+                  }
+                }}
               />
             )}
 

@@ -513,6 +513,7 @@ type ThemePresetId =
   | 'silver-glass'
   | 'obsidian-gold'
   | 'nachtviolett'
+  | 'design5'
   | 'light'
   | 'high-contrast';
 
@@ -526,7 +527,8 @@ type AutoThemeNightTarget =
   | 'amethyst-studio'
   | 'silver-glass'
   | 'obsidian-gold'
-  | 'nachtviolett';
+  | 'nachtviolett'
+  | 'design5';
 
 interface AutoThemeConfigRecord {
   mode: AutoThemeMode;
@@ -631,10 +633,50 @@ interface CustomThemePaletteRecord {
 }
 
 interface CustomThemeSettingsRecord {
-  activeFor: 'none' | 'design1' | 'design2' | 'design3';
+  activeFor: 'none' | 'design1' | 'design2' | 'design3' | 'design5';
   design1: CustomThemePaletteRecord;
   design2: CustomThemePaletteRecord;
   design3: CustomThemePaletteRecord;
+  design5: CustomThemePaletteRecord;
+}
+
+type Design5TileIdRecord =
+  | 'continue'
+  | 'movie'
+  | 'series'
+  | 'music'
+  | 'new_episodes'
+  | 'watchlist'
+  | 'calendar'
+  | 'image'
+  | 'downloads'
+  | 'recently_added'
+  | 'assistant'
+  | 'settings';
+
+type Design5TileSizeRecord = '1x1' | '2x1' | '1x2' | '2x2' | '3x2';
+
+interface Design5TileConfigRecord {
+  id: Design5TileIdRecord;
+  size: Design5TileSizeRecord;
+  hidden?: boolean;
+  color?: string;
+}
+
+interface Design5ConfigRecord {
+  tiles: Design5TileConfigRecord[];
+  autoColorize: boolean;
+  baseColor: string;
+  accentColor: string;
+  updatedAt?: string;
+}
+
+interface Design5AdminConfigStore {
+  defaultLayout: Design5ConfigRecord | null;
+  globalBlockedTiles: Design5TileIdRecord[];
+  userBlockedTiles: Record<string, Design5TileIdRecord[]>;
+  updatedAt: string | null;
+  updatedBy: string | null;
 }
 
 interface BatterySaverConfigRecord {
@@ -650,6 +692,7 @@ interface UserPreferencesRecord {
   customTheme?: CustomThemeSettingsRecord;
   design3CategoryColors?: Design3CategoryColorsRecord;
   design4Colors?: Design4ColorSelectionRecord;
+  design5Config?: Design5ConfigRecord;
   autoTheme?: AutoThemeConfigRecord;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
@@ -744,6 +787,15 @@ const DEFAULT_DESIGN3_PALETTE: CustomThemePaletteRecord = {
   border: '#785A28',
 };
 
+const DEFAULT_DESIGN5_PALETTE: CustomThemePaletteRecord = {
+  background: '#0E0B1A',
+  sidebar: '#090714',
+  surface: '#1A1630',
+  accent: '#7DA2FF',
+  text: '#F1EFFA',
+  border: '#2E2854',
+};
+
 function sanitizeHexColor(val: unknown, fallback: string): string {
   if (typeof val === 'string' && /^#[0-9a-fA-F]{6}$/.test(val.trim())) {
     return val.trim().toUpperCase();
@@ -771,7 +823,8 @@ function sanitizeCustomTheme(
   const activeFor =
     raw?.activeFor === 'design1' ||
     raw?.activeFor === 'design2' ||
-    raw?.activeFor === 'design3'
+    raw?.activeFor === 'design3' ||
+    raw?.activeFor === 'design5'
       ? raw.activeFor
       : 'none';
   return {
@@ -779,6 +832,7 @@ function sanitizeCustomTheme(
     design1: sanitizePalette(raw?.design1, DEFAULT_DESIGN1_PALETTE),
     design2: sanitizePalette(raw?.design2, DEFAULT_DESIGN2_PALETTE),
     design3: sanitizePalette(raw?.design3, DEFAULT_DESIGN3_PALETTE),
+    design5: sanitizePalette(raw?.design5, DEFAULT_DESIGN5_PALETTE),
   };
 }
 
@@ -848,6 +902,155 @@ function sanitizeDesign4Colors(
   };
 }
 
+const VALID_DESIGN5_TILE_IDS = new Set<Design5TileIdRecord>([
+  'continue',
+  'movie',
+  'series',
+  'music',
+  'new_episodes',
+  'watchlist',
+  'calendar',
+  'image',
+  'downloads',
+  'recently_added',
+  'assistant',
+  'settings',
+]);
+
+const VALID_DESIGN5_TILE_SIZES = new Set<Design5TileSizeRecord>([
+  '1x1',
+  '2x1',
+  '1x2',
+  '2x2',
+  '3x2',
+]);
+
+const DEFAULT_DESIGN5_TILE_COLORS: Record<Design5TileIdRecord, string> = {
+  continue: '#2D4FA8',
+  movie: '#4B2A8F',
+  series: '#6A35A8',
+  music: '#3B3A9E',
+  new_episodes: '#1F3F7A',
+  watchlist: '#5B2D8C',
+  calendar: '#3A2F8F',
+  image: '#2A5FB0',
+  downloads: '#7A3FB0',
+  recently_added: '#26215C',
+  assistant: '#251F3D',
+  settings: '#251F3D',
+};
+
+const DEFAULT_DESIGN5_TILES: ReadonlyArray<Design5TileConfigRecord> = [
+  { id: 'continue', size: '3x2', color: '#2D4FA8' },
+  { id: 'movie', size: '1x1', color: '#4B2A8F' },
+  { id: 'series', size: '1x1', color: '#6A35A8' },
+  { id: 'music', size: '1x2', color: '#3B3A9E' },
+  { id: 'new_episodes', size: '2x1', color: '#1F3F7A' },
+  { id: 'watchlist', size: '1x1', color: '#5B2D8C' },
+  { id: 'calendar', size: '2x1', color: '#3A2F8F' },
+  { id: 'image', size: '2x2', color: '#2A5FB0' },
+  { id: 'downloads', size: '1x1', color: '#7A3FB0' },
+  { id: 'recently_added', size: '2x1', color: '#26215C' },
+  { id: 'assistant', size: '1x1', color: '#251F3D' },
+  { id: 'settings', size: '1x1', color: '#251F3D' },
+];
+
+const DEFAULT_DESIGN5_CONFIG: Design5ConfigRecord = {
+  tiles: DEFAULT_DESIGN5_TILES.map((t) => ({ ...t })),
+  autoColorize: false,
+  baseColor: '#0E0B1A',
+  accentColor: '#7DA2FF',
+};
+
+function sanitizeDesign5Config(
+  raw?: Partial<Design5ConfigRecord> | null
+): Design5ConfigRecord {
+  const defaultMap = new Map<Design5TileIdRecord, Design5TileConfigRecord>(
+    DEFAULT_DESIGN5_TILES.map((t) => [t.id, t])
+  );
+  const seen = new Set<Design5TileIdRecord>();
+  const tiles: Design5TileConfigRecord[] = [];
+  if (Array.isArray(raw?.tiles)) {
+    for (const entry of raw.tiles) {
+      if (!entry || typeof entry !== 'object') continue;
+      const id = (entry as Design5TileConfigRecord).id;
+      if (!VALID_DESIGN5_TILE_IDS.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      const def = defaultMap.get(id)!;
+      const size = VALID_DESIGN5_TILE_SIZES.has((entry as Design5TileConfigRecord).size)
+        ? (entry as Design5TileConfigRecord).size
+        : def.size;
+      const rawColor = (entry as Design5TileConfigRecord).color;
+      const cleanColor =
+        typeof rawColor === 'string' && rawColor.trim()
+          ? sanitizeHexColor(rawColor, DEFAULT_DESIGN5_TILE_COLORS[id])
+          : undefined;
+      tiles.push({
+        id,
+        size,
+        ...((entry as Design5TileConfigRecord).hidden === true ? { hidden: true } : {}),
+        ...(cleanColor ? { color: cleanColor } : {}),
+      });
+    }
+  }
+  for (const def of DEFAULT_DESIGN5_TILES) {
+    if (!seen.has(def.id)) {
+      tiles.push({ ...def });
+    }
+  }
+  return {
+    tiles,
+    autoColorize: raw?.autoColorize === true,
+    baseColor: sanitizeHexColor(raw?.baseColor, DEFAULT_DESIGN5_CONFIG.baseColor),
+    accentColor: sanitizeHexColor(raw?.accentColor, DEFAULT_DESIGN5_CONFIG.accentColor),
+    ...(typeof raw?.updatedAt === 'string' && raw.updatedAt.trim()
+      ? { updatedAt: raw.updatedAt.trim().slice(0, 64) }
+      : {}),
+  };
+}
+
+function normalizeBlockedDesign5TileIds(raw?: unknown): Design5TileIdRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<Design5TileIdRecord>();
+  const out: Design5TileIdRecord[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== 'string') continue;
+    const id = entry as Design5TileIdRecord;
+    if (VALID_DESIGN5_TILE_IDS.has(id) && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+function readDesign5AdminStore(): Design5AdminConfigStore {
+  const raw = readJsonFile<Partial<Design5AdminConfigStore>>('design5_admin_config.json', {});
+  const rawUserBlocked =
+    raw.userBlockedTiles && typeof raw.userBlockedTiles === 'object' ? raw.userBlockedTiles : {};
+  const cleanUserBlocked: Record<string, Design5TileIdRecord[]> = {};
+  for (const [uname, list] of Object.entries(rawUserBlocked)) {
+    const cleanList = normalizeBlockedDesign5TileIds(list);
+    if (cleanList.length > 0) {
+      cleanUserBlocked[uname] = cleanList;
+    }
+  }
+  return {
+    defaultLayout: raw.defaultLayout ? sanitizeDesign5Config(raw.defaultLayout) : null,
+    globalBlockedTiles: normalizeBlockedDesign5TileIds(raw.globalBlockedTiles),
+    userBlockedTiles: cleanUserBlocked,
+    updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null,
+    updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : null,
+  };
+}
+
+function writeDesign5AdminStore(store: Design5AdminConfigStore): void {
+  writeJsonAtomic('design5_admin_config.json', store, {
+    allowEmptyOverwrite: true,
+    allowShrink: true,
+  });
+}
+
 const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
   'cinema-amber',
   'nordic-cyan',
@@ -857,6 +1060,7 @@ const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
   'silver-glass',
   'obsidian-gold',
   'nachtviolett',
+  'design5',
 ]);
 
 function sanitizeTimeHHMM(val: unknown, fallback: string): string {
@@ -930,6 +1134,7 @@ const VALID_THEMES = new Set<ThemePresetId>([
   'silver-glass',
   'obsidian-gold',
   'nachtviolett',
+  'design5',
   'light',
   'high-contrast',
 ]);
@@ -1297,6 +1502,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     customTheme: sanitizeCustomTheme(input?.customTheme),
     design3CategoryColors: sanitizeDesign3CategoryColors(input?.design3CategoryColors),
     design4Colors: sanitizeDesign4Colors(input?.design4Colors),
+    design5Config: sanitizeDesign5Config(input?.design5Config),
     autoTheme: sanitizeAutoTheme(input?.autoTheme, theme),
     homeSectionOrder: ordered,
     hiddenHomeSections,
@@ -6312,7 +6518,14 @@ app.get('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   const username = req.nasUsername!;
   const store = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
   const userKey = resolveCaseInsensitiveUserKey(store.users, username) ?? username;
-  const prefs = sanitizePreferences(store.users[userKey]);
+  const rawUserPrefs = store.users[userKey];
+  const prefs = sanitizePreferences(rawUserPrefs);
+  if (!rawUserPrefs?.design5Config) {
+    const adminD5 = readDesign5AdminStore();
+    if (adminD5.defaultLayout) {
+      prefs.design5Config = sanitizeDesign5Config(adminD5.defaultLayout);
+    }
+  }
   res.json(prefs);
 });
 
@@ -6338,6 +6551,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
         : existing?.design3CategoryColors,
     design4Colors:
       body.design4Colors !== undefined ? body.design4Colors : existing?.design4Colors,
+    design5Config:
+      body.design5Config !== undefined ? body.design5Config : existing?.design5Config,
     autoTheme: body.autoTheme !== undefined ? body.autoTheme : existing?.autoTheme,
     homeSectionOrder: body.homeSectionOrder ?? existing?.homeSectionOrder,
     hiddenHomeSections:
@@ -17552,6 +17767,89 @@ app.put(
     res.json({ blockedRubrics: store.blockedRubrics });
   }
 );
+
+// Design 5: Haushalts-Standardlayout & pro-Profil Kachel-Sperren
+app.get('/api/nas/design5/state', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const store = readDesign5AdminStore();
+  const userKey = resolveCaseInsensitiveUserKey(store.userBlockedTiles, username) ?? username;
+  const perUser = store.userBlockedTiles[userKey] ?? [];
+  const blockedSet = new Set<Design5TileIdRecord>([...store.globalBlockedTiles, ...perUser]);
+  res.json({
+    blockedTiles: Array.from(blockedSet),
+    defaultLayout: store.defaultLayout,
+    updatedAt: store.updatedAt,
+  });
+});
+
+app.get('/api/nas/admin/design5', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const store = readDesign5AdminStore();
+  res.json(store);
+});
+
+app.put('/api/nas/admin/design5', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  if (!requireNasAdmin(req, res)) return;
+  const username = req.nasUsername!;
+  const body = (req.body ?? {}) as {
+    defaultLayout?: Partial<Design5ConfigRecord> | null;
+    globalBlockedTiles?: unknown;
+    userBlockedTiles?: Record<string, unknown>;
+    applyDefaultToAllProfiles?: boolean;
+  };
+  const existing = readDesign5AdminStore();
+  const nextDefaultLayout =
+    body.defaultLayout === null
+      ? null
+      : body.defaultLayout !== undefined
+        ? sanitizeDesign5Config(body.defaultLayout)
+        : existing.defaultLayout;
+  const nextGlobalBlocked =
+    body.globalBlockedTiles !== undefined
+      ? normalizeBlockedDesign5TileIds(body.globalBlockedTiles)
+      : existing.globalBlockedTiles;
+  let nextUserBlocked = existing.userBlockedTiles;
+  if (body.userBlockedTiles && typeof body.userBlockedTiles === 'object') {
+    const cleanMap: Record<string, Design5TileIdRecord[]> = {};
+    for (const [uname, list] of Object.entries(body.userBlockedTiles)) {
+      const cleanList = normalizeBlockedDesign5TileIds(list);
+      if (cleanList.length > 0) {
+        cleanMap[uname] = cleanList;
+      }
+    }
+    nextUserBlocked = cleanMap;
+  }
+
+  const nextStore: Design5AdminConfigStore = {
+    defaultLayout: nextDefaultLayout,
+    globalBlockedTiles: nextGlobalBlocked,
+    userBlockedTiles: nextUserBlocked,
+    updatedAt: new Date().toISOString(),
+    updatedBy: username,
+  };
+  writeDesign5AdminStore(nextStore);
+
+  if (body.applyDefaultToAllProfiles && nextDefaultLayout) {
+    const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+    const usersMap = readJsonFile<Record<string, StoredUser>>('users.json', {});
+    for (const uname of Object.keys(usersMap)) {
+      const userKey = resolveCaseInsensitiveUserKey(prefsStore.users, uname) ?? uname;
+      const prevPrefs = sanitizePreferences(prefsStore.users[userKey]);
+      prefsStore.users[userKey] = sanitizePreferences({
+        ...prevPrefs,
+        design5Config: sanitizeDesign5Config(nextDefaultLayout),
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    writeJsonAtomic('preferences.json', prefsStore, {
+      allowEmptyOverwrite: true,
+      allowShrink: true,
+    });
+  }
+
+  broadcastNasStatus('nas:design5_updated');
+  res.json(nextStore);
+});
 
 type UserDataStorageMode = 'nas' | 'cloud';
 type CloudStorageProvider = 'google_drive' | 'webdav';

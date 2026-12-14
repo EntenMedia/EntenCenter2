@@ -59,6 +59,7 @@ import {
   Disc,
   Mic2,
   ZoomIn,
+  ArrowLeft,
 } from 'lucide-react';
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
@@ -76,9 +77,12 @@ import {
   CalendarNotificationScope,
   CalendarNotificationSettings,
   CalendarRelease,
+  CustomThemePalette,
   DEFAULT_HOME_ROW_ORDER,
   DEFAULT_TV_HOME_ROW_ORDER,
   Design3CategoryColors,
+  Design5Config,
+  Design5TileId,
   DuckRecommendationData,
   FilmNotificationMode,
   FilmStartRelease,
@@ -162,6 +166,8 @@ import {
 } from '../lib/tmdbSecondaryMetadataFetcher';
 import { AppSkeleton } from './AppSkeleton';
 import { AppErrorBanner } from './AppErrorBanner';
+import { Design5HomeGrid } from './Design5HomeGrid';
+import { deriveDesign5Tokens } from '../lib/themeDesign5';
 
 const DE_COLLATOR = new Intl.Collator('de');
 
@@ -342,11 +348,19 @@ interface MediaLibraryViewProps {
   onConsumePendingDetailRequest?: () => void;
   isDesign3?: boolean;
   isDesign4?: boolean;
+  isDesign5?: boolean;
   design3CategoryColors?: Design3CategoryColors;
+  design5Config?: Design5Config | null;
+  design5CustomPalette?: CustomThemePalette | null;
+  design5BlockedTiles?: Design5TileId[];
+  design5AdminDefaultLayout?: Design5Config | null;
+  onUpdateDesign5Config?: (next: Design5Config) => Promise<void> | void;
   userDisplayName?: string;
   offlineDownloadsCount?: number;
   onOpenDownloads?: () => void;
   onOpenStatistics?: () => void;
+  onToggleNotifications?: () => void;
+  unreadNotificationsCount?: number;
   pendingAskDuckRequest?: { query: string; triggerVoice?: boolean; nonce: number } | null;
   onConsumePendingAskDuckRequest?: () => void;
   musicPlaylists?: NasMusicPlaylist[];
@@ -2150,11 +2164,19 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   onConsumePendingDetailRequest,
   isDesign3 = false,
   isDesign4 = false,
+  isDesign5 = false,
   design3CategoryColors,
+  design5Config,
+  design5CustomPalette,
+  design5BlockedTiles = [],
+  design5AdminDefaultLayout = null,
+  onUpdateDesign5Config,
   userDisplayName = '',
   offlineDownloadsCount = 0,
   onOpenDownloads,
   onOpenStatistics,
+  onToggleNotifications,
+  unreadNotificationsCount = 0,
   pendingAskDuckRequest = null,
   onConsumePendingAskDuckRequest,
   musicPlaylists = [],
@@ -2268,11 +2290,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const lastOpenedSeasonMediaIdRef = useRef<string | null>(initialUi?.selectedMediaId ?? null);
   const [recentlyQueuedKey, setRecentlyQueuedKey] = useState<string | null>(null);
   const [recentlyNextKey, setRecentlyNextKey] = useState<string | null>(null);
+  const [design5ChipFilter, setDesign5ChipFilter] = useState<
+    'all' | 'new' | 'unwatched' | 'favorites'
+  >('all');
 
   useEffect(() => {
     if (prevSelectedCategoryRef.current !== selectedCategory) {
       prevSelectedCategoryRef.current = selectedCategory;
       setSelectedInitialLetter(null);
+      setDesign5ChipFilter('all');
     }
   }, [selectedCategory]);
 
@@ -4770,16 +4796,65 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     );
   }, [focusedItems, selectedInitialLetter]);
 
+  const design5Tokens = useMemo(
+    () => deriveDesign5Tokens(design5Config, design5CustomPalette),
+    [design5Config, design5CustomPalette]
+  );
+
+  const design5ImageAlbumsCount = useMemo(
+    () =>
+      isDesign5 && selectedCategory === 'all'
+        ? groupPhotosByFolderAlbum(images).length
+        : photoAlbums.length,
+    [isDesign5, selectedCategory, images, photoAlbums.length]
+  );
+
+  const recentlyAddedIdSet = useMemo(
+    () => new Set(recentlyAdded.map((r) => r.id)),
+    [recentlyAdded]
+  );
+
+  const design5FilteredCategoryItems = useMemo(() => {
+    if (!isDesign5 || design5ChipFilter === 'all') return displayedCategoryItems;
+    const twoWeeksAgoMs = Date.now() - 14 * 24 * 60 * 60 * 1000;
+    return displayedCategoryItems.filter((item) => {
+      if (design5ChipFilter === 'new') {
+        if (recentlyAddedIdSet.has(item.id)) return true;
+        const ts = item.addedAt ? Date.parse(item.addedAt) : 0;
+        return ts > 0 && ts >= twoWeeksAgoMs;
+      }
+      if (design5ChipFilter === 'unwatched') {
+        if (item.kind === 'series') {
+          if (item.episodes && item.episodes.length > 0) {
+            return item.episodes.some((ep) => !isSeriesEpisodeWatched(item, ep));
+          }
+          return (item.episodesWatchedCount ?? 0) < (item.totalEpisodes ?? 1);
+        }
+        if (item.kind === 'movie' || item.kind === 'video') {
+          const dur = Math.max(1, item.totalDurationMinutes || 90);
+          return !item.watchedWithoutDate && (item.watchedMinutes ?? 0) < dur * 0.95;
+        }
+        return !item.watchedWithoutDate;
+      }
+      // favorites
+      return (
+        Boolean(item.inWatchlist) ||
+        (item.userRating ?? 0) >= 4 ||
+        favoritePhotoSet.has(item.id)
+      );
+    });
+  }, [isDesign5, design5ChipFilter, displayedCategoryItems, recentlyAddedIdSet, favoritePhotoSet]);
+
   const hiddenSet = useMemo(
     () => new Set<HomeToggleKey>(hiddenHomeSections),
     [hiddenHomeSections]
   );
 
   useEffect(() => {
-    if (selectedCategory !== 'all' && hiddenSet.has(selectedCategory)) {
+    if (!isDesign5 && selectedCategory !== 'all' && hiddenSet.has(selectedCategory)) {
       setSelectedCategory('all');
     }
-  }, [selectedCategory, hiddenSet]);
+  }, [isDesign5, selectedCategory, hiddenSet]);
 
   const normalizedOrder = useMemo(() => {
     const baseOrder = displayInfo.isTv ? DEFAULT_TV_HOME_ROW_ORDER : DEFAULT_HOME_ROW_ORDER;
@@ -5244,7 +5319,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [tvSpotlightItem, movies, series, items]
   );
 
-  if (loading && items.length === 0) {
+  if (loading && items.length === 0 && !(isDesign5 && selectedCategory === 'all' && !entityFilter)) {
     return (
       <AppSkeleton
         variant="library"
@@ -5254,7 +5329,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     );
   }
 
-  if (loadError && items.length === 0) {
+  if (loadError && items.length === 0 && !(isDesign5 && selectedCategory === 'all' && !entityFilter)) {
     return (
       <AppErrorBanner
         error={loadError}
@@ -7480,7 +7555,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         />
       )}
 
-      {userFskLimit < 18 && (
+      {userFskLimit < 18 && !(isDesign5 && selectedCategory === 'all' && !entityFilter) && (
         <div
           role="status"
           className="px-4 py-3 rounded-xl bg-sky-950/35 border border-sky-500/40 text-xs text-sky-100 flex items-center gap-2.5"
@@ -7496,7 +7571,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       )}
 
       {/* Steuerleiste: Rubrikenauswahl sowie Suche, Genre-Filter & Sortierung + Cover/Info-Abruf & NAS-Scan */}
-      {hasTopHomeControls && (
+      {hasTopHomeControls && !(isDesign5 && !entityFilter) && (
         <div
           data-dp-home-controls="true"
           className={`flex flex-col md:flex-row md:items-center ${
@@ -7849,7 +7924,49 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           </div>
         )
       ) : selectedCategory === 'all' ? (
-        visibleHomeSections.length === 0 ? (
+        isDesign5 ? (
+          <Design5HomeGrid
+            items={items}
+            loading={loading}
+            loadError={loadError}
+            onRetryLoad={onRetryLoad}
+            retryingLoad={retryingLoad}
+            autoRetryStatus={autoRetryStatus}
+            onReauth={onReauth}
+            reduceMotion={reduceMotion}
+            continueItems={continueItems}
+            moviesCount={movies.length}
+            seriesCount={series.length}
+            musicCount={musicItems.length}
+            imagesCount={images.length}
+            imageAlbumsCount={design5ImageAlbumsCount}
+            watchlistCount={watchlistItems.length}
+            recentlyAddedCount={recentlyAdded.length}
+            offlineDownloadsCount={offlineDownloadsCount}
+            calendarReleases={calendarReleases}
+            duckAssistantEnabled={duckAssistantEnabled}
+            userDisplayName={userDisplayName}
+            unreadNotificationsCount={unreadNotificationsCount}
+            design5Config={design5Config}
+            customPalette={design5CustomPalette}
+            blockedTiles={design5BlockedTiles}
+            adminDefaultLayout={design5AdminDefaultLayout}
+            onUpdateDesign5Config={
+              onUpdateDesign5Config ?? (() => {})
+            }
+            onOpenCategory={(cat) => setSelectedCategory(cat)}
+            onPlayContinueItem={(item) => {
+              const nextEp =
+                item.kind === 'series' ? getNextUnwatchedEpisode(item) : undefined;
+              onPlayItem(item, nextEp);
+            }}
+            onOpenCalendar={onOpenCalendar}
+            onOpenDownloads={onOpenDownloads}
+            onOpenAssistant={onOpenAssistant}
+            onOpenProfile={onOpenProfile}
+            onToggleNotifications={onToggleNotifications}
+          />
+        ) : visibleHomeSections.length === 0 ? (
           <div className="p-10 text-center bg-[#121722] border border-slate-800/80 rounded-2xl space-y-4">
             <SlidersHorizontal className="w-8 h-8 text-amber-400 mx-auto" />
             <div className="space-y-1">
@@ -8899,6 +9016,337 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               )}
           </div>
         )
+      ) : isDesign5 ? (
+        /* Design 5 Rubrik-Ansicht: Titel + Zähler, Filter-Chips, gleichmäßiges Kachelraster (2:3 Filme/Serien, 1:1 Musik/Fotos) */
+        (() => {
+          const currentRowMeta = rowMap[selectedCategory];
+          const isPortraitGrid =
+            selectedCategory === 'movie' ||
+            selectedCategory === 'series' ||
+            selectedCategory === 'continue' ||
+            selectedCategory === 'watchlist' ||
+            selectedCategory === 'recently_added';
+          const countWord =
+            selectedCategory === 'music' || selectedCategory === 'image' ? 'Einträge' : 'Titel';
+          const chipOptions: Array<{
+            id: 'all' | 'new' | 'unwatched' | 'favorites';
+            label: string;
+          }> = [
+            { id: 'all', label: 'Alle' },
+            { id: 'new', label: 'Neu' },
+            { id: 'unwatched', label: 'Ungesehen' },
+            { id: 'favorites', label: 'Favoriten' },
+          ];
+          const gridAspectClass = isPortraitGrid ? 'aspect-[2/3]' : 'aspect-square';
+          const fallbackPaletteColors = ['#2D4FA8', '#4B2A8F', '#6A35A8', '#3B3A9E', '#1F3F7A', '#2A5FB0'];
+
+          return (
+            <div
+              className={
+                displayInfo.isTv
+                  ? 'px-[5%] py-[3.5%] space-y-5'
+                  : 'space-y-5'
+              }
+            >
+              {/* Kopfzeile Rubrik */}
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="flex flex-wrap items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory('all')}
+                    className={`mc-d5-tile ${
+                      displayInfo.isTv ? 'min-h-[54px] px-5 py-2.5 text-[24px]' : 'min-h-[44px] px-4 py-2 text-sm'
+                    } rounded-[20px] font-bold flex items-center gap-2 border transition-transform shrink-0`}
+                    style={{
+                      backgroundColor: design5Tokens.surface,
+                      borderColor: design5Tokens.border,
+                      color: design5Tokens.text,
+                    }}
+                  >
+                    <ArrowLeft className={displayInfo.isTv ? 'w-6 h-6' : 'w-4 h-4'} />
+                    <span>Zurück</span>
+                  </button>
+
+                  <h2
+                    className={`font-display font-bold tracking-tight truncate ${
+                      displayInfo.isTv ? 'text-[28px]' : 'text-xl sm:text-2xl'
+                    }`}
+                    style={{ color: design5Tokens.text }}
+                  >
+                    {currentRowMeta?.label ?? 'Rubrik'} · {design5FilteredCategoryItems.length} {countWord}
+                  </h2>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {selectedCategory === 'image' && images.length > 0 && onStartPhotoSlideshow && (
+                    <button
+                      type="button"
+                      onClick={() => onStartPhotoSlideshow(images, 0)}
+                      className={`mc-d5-tile ${
+                        displayInfo.isTv ? 'min-h-[50px] px-4 py-2 text-[24px]' : 'min-h-[40px] px-3.5 py-1.5 text-sm'
+                      } rounded-[20px] font-semibold flex items-center gap-2 border`}
+                      style={{
+                        backgroundColor: design5Tokens.accent,
+                        borderColor: design5Tokens.accent,
+                        color: design5Tokens.onAccent,
+                      }}
+                    >
+                      <Images className={displayInfo.isTv ? 'w-5 h-5' : 'w-4 h-4'} />
+                      <span>Diashow</span>
+                    </button>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter-Chips">
+                    {chipOptions.map((chip) => {
+                      const activeChip = design5ChipFilter === chip.id;
+                      return (
+                        <button
+                          key={chip.id}
+                          type="button"
+                          aria-pressed={activeChip}
+                          onClick={() => setDesign5ChipFilter(chip.id)}
+                          className={`mc-d5-tile ${
+                            displayInfo.isTv
+                              ? 'min-h-[50px] px-4 py-2 text-[24px]'
+                              : 'min-h-[40px] px-3.5 py-1.5 text-sm'
+                          } rounded-[20px] font-semibold border transition-colors whitespace-nowrap`}
+                          style={
+                            activeChip
+                              ? {
+                                  backgroundColor: design5Tokens.accent,
+                                  borderColor: design5Tokens.accent,
+                                  color: design5Tokens.onAccent,
+                                }
+                              : {
+                                  backgroundColor: design5Tokens.surface,
+                                  borderColor: design5Tokens.border,
+                                  color: design5Tokens.text,
+                                }
+                          }
+                        >
+                          {chip.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {loading && design5FilteredCategoryItems.length === 0 ? (
+                <div
+                  aria-hidden="true"
+                  className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
+                >
+                  {Array.from({ length: displayInfo.isTv ? 12 : 12 }).map((_, idx) => (
+                    <div
+                      key={`d5-cat-skel-${idx}`}
+                      tabIndex={-1}
+                      className={`${gridAspectClass} rounded-[20px] ${
+                        reduceMotion ? '' : 'mc-skeleton-shimmer'
+                      }`}
+                      style={{
+                        backgroundColor: design5Tokens.surface,
+                        border: `1px solid ${design5Tokens.border}`,
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : loadError && design5FilteredCategoryItems.length === 0 ? (
+                <AppErrorBanner
+                  error={loadError}
+                  contextLabel={currentRowMeta?.label ?? 'Rubrik'}
+                  onRetry={onRetryLoad}
+                  retrying={retryingLoad}
+                  autoRetryStatus={autoRetryStatus}
+                  onReauth={onReauth}
+                />
+              ) : design5FilteredCategoryItems.length === 0 ? (
+                <div
+                  className="p-8 rounded-[20px] border text-center space-y-4"
+                  style={{
+                    backgroundColor: design5Tokens.surface,
+                    borderColor: design5Tokens.border,
+                    color: design5Tokens.text,
+                  }}
+                >
+                  <p className={displayInfo.isTv ? 'text-[24px] font-semibold' : 'text-base font-semibold'}>
+                    Keine passenden Einträge für diesen Filter gefunden.
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-3">
+                    {design5ChipFilter !== 'all' && (
+                      <button
+                        type="button"
+                        onClick={() => setDesign5ChipFilter('all')}
+                        className={`mc-d5-tile ${
+                          displayInfo.isTv ? 'min-h-[50px] px-5 py-2 text-[24px]' : 'min-h-[42px] px-4 py-2 text-sm'
+                        } rounded-[20px] font-bold`}
+                        style={{
+                          backgroundColor: design5Tokens.accent,
+                          color: design5Tokens.onAccent,
+                        }}
+                      >
+                        Alle anzeigen
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCategory('all')}
+                      className={`mc-d5-tile ${
+                        displayInfo.isTv ? 'min-h-[50px] px-5 py-2 text-[24px]' : 'min-h-[42px] px-4 py-2 text-sm'
+                      } rounded-[20px] font-semibold border`}
+                      style={{
+                        backgroundColor: design5Tokens.bg,
+                        borderColor: design5Tokens.border,
+                        color: design5Tokens.text,
+                      }}
+                    >
+                      Zurück zur Startseite
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  data-dp-grid="true"
+                  className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
+                >
+                  {design5FilteredCategoryItems.map((item, idx) => {
+                    const nextUnwatched =
+                      selectedCategory === 'continue' ? getNextUnwatchedEpisode(item) : undefined;
+                    const effectiveDur = Math.max(
+                      1,
+                      item.totalDurationMinutes || (item.kind === 'series' ? 42 : 90)
+                    );
+                    const isMovieDone =
+                      item.kind === 'movie' &&
+                      (Boolean(item.watchedWithoutDate) || item.watchedMinutes >= effectiveDur * 0.95);
+                    const isSeriesDone =
+                      item.kind === 'series' &&
+                      ((item.episodes &&
+                        item.episodes.length > 0 &&
+                        item.episodes.every((ep) => isSeriesEpisodeWatched(item, ep))) ||
+                        (Boolean(item.totalEpisodes) &&
+                          (item.episodesWatchedCount ?? 0) >= (item.totalEpisodes ?? 0)));
+                    const isDone = isMovieDone || isSeriesDone;
+                    const epPct = nextUnwatched
+                      ? getSeriesEpisodeProgressPct(item, nextUnwatched)
+                      : 0;
+                    const progressPct = isDone
+                      ? 100
+                      : epPct > 0
+                        ? epPct
+                        : Math.min(100, Math.round(((item.watchedMinutes ?? 0) / effectiveDur) * 100));
+                    const coverUrl = resolveEffectiveMediaCoverUrl(item);
+                    const hasRealCover =
+                      Boolean(coverUrl) && coverUrl !== MISSING_MEDIA_COVER_URL;
+                    const fallbackBg = fallbackPaletteColors[idx % fallbackPaletteColors.length];
+                    const aspectClass =
+                      item.kind === 'music' || item.kind === 'image' || item.kind === 'other'
+                        ? 'aspect-square'
+                        : isPortraitGrid
+                          ? 'aspect-[2/3]'
+                          : 'aspect-square';
+
+                    return (
+                      <button
+                        key={`d5-item-${item.id}`}
+                        type="button"
+                        data-dp-card-primary="true"
+                        onClick={() => {
+                          if (selectedCategory === 'continue' && (nextUnwatched || item.kind === 'movie')) {
+                            onPlayItem(item, nextUnwatched);
+                          } else {
+                            openMediaDetail(
+                              item.id,
+                              item.kind === 'series' ? 'episodes' : 'auto'
+                            );
+                          }
+                        }}
+                        className={`mc-d5-tile group relative ${aspectClass} w-full rounded-[20px] overflow-hidden border text-left flex flex-col justify-end transition-transform`}
+                        style={{
+                          backgroundColor: fallbackBg,
+                          borderColor: design5Tokens.border,
+                        }}
+                      >
+                        {hasRealCover ? (
+                          <img
+                            src={coverUrl}
+                            alt={item.title}
+                            referrerPolicy="no-referrer"
+                            loading={idx < 12 ? 'eager' : 'lazy'}
+                            decoding="async"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                            }}
+                            className="absolute inset-0 w-full h-full object-cover"
+                          />
+                        ) : null}
+
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent" />
+
+                        {isDone && (
+                          <span
+                            className="absolute top-3 left-3 px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1 shadow"
+                            style={{
+                              backgroundColor: design5Tokens.accent,
+                              color: design5Tokens.onAccent,
+                            }}
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Gesehen</span>
+                          </span>
+                        )}
+
+                        {!isDone && recentlyAddedIdSet.has(item.id) && (
+                          <span
+                            className="absolute top-3 right-3 px-2.5 py-1 rounded-lg text-xs font-bold shadow"
+                            style={{
+                              backgroundColor: design5Tokens.surface,
+                              color: design5Tokens.accent,
+                            }}
+                          >
+                            Neu
+                          </span>
+                        )}
+
+                        <div className="relative z-10 p-3.5 w-full space-y-1.5">
+                          <h3
+                            className={`font-display font-bold text-white line-clamp-2 leading-tight ${
+                              displayInfo.isTv ? 'text-[24px]' : 'text-sm sm:text-base'
+                            }`}
+                          >
+                            {item.title}
+                          </h3>
+                          <p
+                            className={`text-white/85 truncate tabular-nums ${
+                              displayInfo.isTv ? 'text-[24px]' : 'text-xs'
+                            }`}
+                          >
+                            {item.kind === 'series'
+                              ? `${item.year} · ${
+                                  new Set((item.episodes ?? []).map((e) => e.season)).size || 1
+                                } St.`
+                              : `${item.year}${item.genre ? ` · ${item.genre.split(',')[0]}` : ''}`}
+                          </p>
+                          {progressPct > 0 && progressPct < 100 && (
+                            <div className="w-full h-1.5 rounded-full overflow-hidden bg-black/50">
+                              <div
+                                className="h-full rounded-full"
+                                style={{
+                                  width: `${progressPct}%`,
+                                  backgroundColor: design5Tokens.accent,
+                                }}
+                              />
+                            </div>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()
       ) : (
         /* Fokus-Ansicht einer einzelnen Kategorie: Links Icon-Buttons + Rechts komplettes Cover-Grid */
         <div className={`flex flex-row ${displayInfo.isTv ? 'gap-4 sm:gap-6' : 'gap-2.5 sm:gap-6'} items-start min-w-0`}>
@@ -10034,18 +10482,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             aria-modal="true"
             aria-labelledby="library-detail-title"
             className={
-              isDesign4
-                ? 'w-full max-w-[min(84rem,calc(min(100vw,var(--app-vw,100vw))-1.25rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#0E0B1A] border border-[#322B56] rounded-[24px] shadow-2xl overflow-hidden flex flex-col box-border'
-                : infoCardLayout.dialogClass
+              isDesign5
+                ? 'w-full max-w-[min(84rem,calc(min(100vw,var(--app-vw,100vw))-1.25rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[var(--mc-d5-bg,#0E0B1A)] border border-[var(--mc-d5-border,#322B56)] rounded-[20px] shadow-2xl overflow-hidden flex flex-col box-border'
+                : isDesign4
+                  ? 'w-full max-w-[min(84rem,calc(min(100vw,var(--app-vw,100vw))-1.25rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#0E0B1A] border border-[#322B56] rounded-[24px] shadow-2xl overflow-hidden flex flex-col box-border'
+                  : infoCardLayout.dialogClass
             }
             onClick={(e) => e.stopPropagation()}
           >
             {/* Feste Kopfzeile des Detailfensters (bleibt beim Scrollen erreichbar) */}
             <div
               className={`shrink-0 px-3.5 sm:px-6 py-3 border-b ${
-                isDesign4
-                  ? 'border-[#322B56] bg-[#090714]'
-                  : 'border-slate-800/80 bg-[#0F141E]'
+                isDesign5
+                  ? 'border-[var(--mc-d5-border,#322B56)] bg-[var(--mc-d5-surface,#1A1630)]'
+                  : isDesign4
+                    ? 'border-[#322B56] bg-[#090714]'
+                    : 'border-slate-800/80 bg-[#0F141E]'
               } flex items-center justify-between gap-3 min-w-0`}
             >
               <div className="min-w-0 flex-1">
@@ -10102,11 +10554,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </button>
             </div>
 
-            {/* Einheitlich scrollbarer Modal-Inhalt (bei Design 4 zweispaltig auf Tablet/Desktop/TV) */}
+            {/* Einheitlich scrollbarer Modal-Inhalt (bei Design 4 & Design 5 zweispaltig auf Tablet/Desktop/TV) */}
             <div
               ref={detailScrollRef}
               className={`flex-1 min-h-0 min-w-0 overscroll-contain ${
-                isDesign4
+                isDesign4 || isDesign5
                   ? 'overflow-y-auto lg:overflow-hidden lg:grid lg:grid-cols-12'
                   : 'overflow-y-auto overflow-x-hidden'
               }`}
@@ -10114,14 +10566,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               {/* Oberer bzw. linker Info-Bereich mit Cover & Serien-/Filminfos */}
               <div
                 className={
-                  isDesign4
+                  isDesign4 || isDesign5
                     ? 'lg:col-span-5 lg:h-full lg:overflow-y-auto lg:border-r lg:border-[#322B56] flex flex-col border-b lg:border-b-0 border-[#322B56]'
                     : `${infoCardLayout.rowClass} border-b border-slate-800/80`
                 }
               >
                 <div
                   className={
-                    isDesign4
+                    isDesign4 || isDesign5
                       ? 'w-full aspect-video max-h-60 bg-[#090714] border-b border-[#322B56] overflow-hidden shrink-0'
                       : infoCardLayout.coverWrapClass
                   }
@@ -10141,7 +10593,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       }
                     }}
                     className={
-                      isDesign4
+                      isDesign4 || isDesign5
                         ? 'w-full h-full object-cover'
                         : infoCardLayout.coverImageClass
                     }
@@ -11272,7 +11724,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             {selectedMedia.kind === 'series' ? (
               <div
                 className={
-                  isDesign4
+                  isDesign4 || isDesign5
                     ? 'lg:col-span-7 lg:h-full lg:overflow-y-auto p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full'
                     : 'p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full'
                 }
@@ -11907,9 +12359,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   })()}
                 </div>
               </div>
-            ) : isDesign4 ? (
+            ) : isDesign4 || isDesign5 ? (
               <div className="lg:col-span-7 lg:h-full lg:overflow-y-auto p-3.5 sm:p-6 space-y-5 min-w-0 max-w-full">
-                <div className="rounded-2xl bg-[#1A1630] border border-[#322B56] p-4 sm:p-5 space-y-3">
+                <div
+                  className={
+                    isDesign5
+                      ? 'rounded-[20px] bg-[var(--mc-d5-surface,#1A1630)] border border-[var(--mc-d5-border,#322B56)] p-4 sm:p-5 space-y-3'
+                      : 'rounded-2xl bg-[#1A1630] border border-[#322B56] p-4 sm:p-5 space-y-3'
+                  }
+                >
                   <h4 className="font-display text-sm sm:text-base font-bold text-white">
                     Wiedergabe &amp; Medieninformationen
                   </h4>
@@ -11949,8 +12407,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </div>
             ) : null}
             </div>
-            {isDesign4 && (
-              <div className="shrink-0 px-4 sm:px-6 py-2.5 border-t border-[#322B56] bg-[#090714] flex flex-wrap items-center justify-between gap-3 text-xs text-[#B3B0CC]">
+            {(isDesign4 || isDesign5) && (
+              <div
+                className={`shrink-0 px-4 sm:px-6 py-2.5 border-t ${
+                  isDesign5
+                    ? 'border-[var(--mc-d5-border,#322B56)] bg-[var(--mc-d5-surface,#1A1630)]'
+                    : 'border-[#322B56] bg-[#090714]'
+                } flex flex-wrap items-center justify-between gap-3 text-xs text-[#B3B0CC]`}
+              >
                 <div className="flex flex-wrap items-center gap-4">
                   <span className="inline-flex items-center gap-2">
                     <kbd className="px-2 py-0.5 rounded-md bg-[#251F3D] border border-[var(--mc-d4-accent)]/45 text-white font-bold">
