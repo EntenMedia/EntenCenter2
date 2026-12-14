@@ -15,6 +15,7 @@ const DARK_THEME_NIGHT_TARGETS = new Set<AutoThemeNightTarget>([
   'amethyst-studio',
   'silver-glass',
   'obsidian-gold',
+  'nachtviolett',
 ]);
 
 const DAY_THEME_TARGETS = new Set<AutoThemeDayTarget>(['light', 'high-contrast']);

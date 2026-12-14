@@ -877,6 +877,7 @@ export type ThemePresetId =
   | 'amethyst-studio'
   | 'silver-glass'
   | 'obsidian-gold'
+  | 'nachtviolett'
   | 'light'
   | 'high-contrast';
 
@@ -889,7 +890,8 @@ export type AutoThemeNightTarget =
   | 'crimson-premiere'
   | 'amethyst-studio'
   | 'silver-glass'
-  | 'obsidian-gold';
+  | 'obsidian-gold'
+  | 'nachtviolett';
 
 export interface AutoThemeConfig {
   mode: AutoThemeMode;
@@ -1008,6 +1010,31 @@ export function normalizeDesign3CategoryColors(
     }
   });
   return out;
+}
+
+export interface Design4ColorSelection {
+  accentColor: string;
+  baseColor: string;
+}
+
+export const DEFAULT_DESIGN4_COLORS: Design4ColorSelection = {
+  accentColor: '#7DA2FF',
+  baseColor: '#0E0B1A',
+};
+
+export function normalizeDesign4Colors(
+  raw?: Partial<Design4ColorSelection> | null
+): Design4ColorSelection {
+  const cleanHex = (val: unknown, fallback: string): string => {
+    if (typeof val !== 'string') return fallback;
+    const cleaned = val.trim().toUpperCase();
+    const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+    return /^#[0-9A-F]{6}$/.test(normalized) ? normalized : fallback;
+  };
+  return {
+    accentColor: cleanHex(raw?.accentColor, DEFAULT_DESIGN4_COLORS.accentColor),
+    baseColor: cleanHex(raw?.baseColor, DEFAULT_DESIGN4_COLORS.baseColor),
+  };
 }
 
 export type HomeRowKey =
@@ -1240,6 +1267,7 @@ export interface UserPreferences {
   tvTheme?: ThemePresetId | null;
   customTheme?: CustomThemeSettings;
   design3CategoryColors?: Design3CategoryColors;
+  design4Colors?: Design4ColorSelection;
   autoTheme?: AutoThemeConfig;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
@@ -1406,6 +1434,7 @@ export const DEFAULT_USER_PREFERENCES: UserPreferences = {
   theme: 'cinema-amber',
   customTheme: DEFAULT_CUSTOM_THEME_SETTINGS,
   design3CategoryColors: DEFAULT_DESIGN3_CATEGORY_COLORS,
+  design4Colors: DEFAULT_DESIGN4_COLORS,
   autoTheme: DEFAULT_AUTO_THEME_CONFIG,
   homeSectionOrder: DEFAULT_HOME_ROW_ORDER,
   hiddenHomeSections: [],

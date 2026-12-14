@@ -373,9 +373,25 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
       Math.min(Math.round(effW * 0.39), Math.round(d3MaxPosterH * 1.14), 680)
     );
 
+    // Design 4 TV (Nachtviolett): 5% sicherer Overscan-Rand, 16:9-Karten & Hero mit Blick auf Reihe 2
+    const d4OverscanXPx = Math.max(24, Math.round(effW * 0.05));
+    const d4OverscanYPx = Math.max(18, Math.round(effH * 0.05));
+    const d4ContentW = Math.max(480, effW - 120 - d4OverscanXPx * 2);
+    const adaptiveD4CardW = Math.max(250, Math.min(390, Math.round(d4ContentW * 0.275)));
+    const d4HeroHeightPx =
+      snapshot.tvScaleTier === 'compact'
+        ? Math.max(230, Math.min(300, Math.round(effH * 0.39)))
+        : snapshot.tvScaleTier === 'standard'
+          ? Math.max(280, Math.min(370, Math.round(effH * 0.40)))
+          : Math.max(340, Math.min(450, Math.round(effH * 0.41)));
+
     root.style.setProperty('--app-tv-card-w', `${adaptiveCardW}px`);
     root.style.setProperty('--app-tv-d3-card-w', `${adaptiveD3CardW}px`);
     root.style.setProperty('--app-tv-d3-continue-w', `${adaptiveD3ContinueW}px`);
+    root.style.setProperty('--app-tv-d4-overscan-x', `${d4OverscanXPx}px`);
+    root.style.setProperty('--app-tv-d4-overscan-y', `${d4OverscanYPx}px`);
+    root.style.setProperty('--app-tv-d4-card-w', `${adaptiveD4CardW}px`);
+    root.style.setProperty('--app-tv-d4-hero-h', `${d4HeroHeightPx}px`);
     root.style.setProperty('--app-sticky-header-h', '0px');
     root.style.setProperty(
       '--app-tv-section-h',
@@ -397,6 +413,10 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     root.style.setProperty('--app-tv-card-w', '14rem');
     root.style.setProperty('--app-tv-d3-card-w', '14rem');
     root.style.setProperty('--app-tv-d3-continue-w', '18rem');
+    root.style.setProperty('--app-tv-d4-overscan-x', '0px');
+    root.style.setProperty('--app-tv-d4-overscan-y', '0px');
+    root.style.setProperty('--app-tv-d4-card-w', '18.5rem');
+    root.style.setProperty('--app-tv-d4-hero-h', 'auto');
     root.style.setProperty('--app-sticky-header-h', '4.5rem');
     root.style.setProperty('--app-tv-section-h', 'auto');
     root.style.setProperty('--app-tv-first-section-h', 'auto');

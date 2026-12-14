@@ -1066,3 +1066,238 @@ html[data-reduce-motion='true'] *::after {
     animation: none !important;
   }
 }
+
+/* ============================================================
+   Design 4: Nachtviolett (Smart-TV-optimiertes Violett & Blau)
+   ============================================================ */
+
+html[data-design-variant='design4'] {
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+
+  --mc-d4-bg: #0e0b1a;
+  --mc-d4-sidebar: #090714;
+  --mc-d4-menu-active: #251f3d;
+  --mc-d4-avatar-bg: #322a52;
+  --mc-d4-surface: #1a1630;
+  --mc-d4-surface-elevated: #231d40;
+  --mc-d4-focused-row: #2a2350;
+  --mc-d4-hero-shimmer: #4a3cc0;
+  --mc-d4-hero-from: #231a55;
+  --mc-d4-hero-to: #0f1233;
+  --mc-d4-text: #f1effa;
+  --mc-d4-text-muted: #b3b0cc;
+  --mc-d4-text-subtle: #cfcce3;
+  --mc-d4-watched: #a9b8ff;
+  --mc-d4-accent: #7da2ff;
+  --mc-d4-on-accent: #0b0a22;
+  --mc-d4-border: #322b56;
+
+  --mc-bg: var(--mc-d4-bg);
+  --mc-sidebar: var(--mc-d4-sidebar);
+  --mc-surface: var(--mc-d4-surface);
+  --mc-surface-elevated: var(--mc-d4-surface-elevated);
+
+  --color-amber-200: var(--mc-d4-watched);
+  --color-amber-300: color-mix(in srgb, var(--mc-d4-accent) 78%, white);
+  --color-amber-400: var(--mc-d4-accent);
+  --color-amber-500: color-mix(in srgb, var(--mc-d4-accent) 82%, black);
+}
+
+html[data-design-variant='design4'] body,
+html[data-design-variant='design4'] #root > .min-h-screen.bg-\[\#0B0E14\] {
+  background-color: var(--mc-d4-bg) !important;
+  background-image: none !important;
+  color: var(--mc-d4-text) !important;
+  font-family: var(--font-sans);
+}
+
+html[data-design-variant='design4'] h1,
+html[data-design-variant='design4'] h2,
+html[data-design-variant='design4'] h3,
+html[data-design-variant='design4'] .font-display {
+  font-family: var(--font-display);
+  font-weight: 700;
+}
+
+html[data-design-variant='design4'] aside[data-app-sidebar] {
+  background-color: var(--mc-d4-sidebar) !important;
+  border-color: color-mix(in srgb, var(--mc-d4-border) 75%, transparent) !important;
+}
+
+html[data-design-variant='design4'] header[data-app-header='true'] {
+  background-color: color-mix(in srgb, var(--mc-d4-bg) 92%, transparent) !important;
+  border-color: color-mix(in srgb, var(--mc-d4-border) 65%, transparent) !important;
+}
+
+html[data-design-variant='design4'] .bg-\[\#121722\],
+html[data-design-variant='design4'] .bg-\[\#101520\],
+html[data-design-variant='design4'] .bg-\[\#101622\],
+html[data-design-variant='design4'] .bg-\[\#131722\],
+html[data-design-variant='design4'] .bg-\[\#171E2C\],
+html[data-design-variant='design4'] .bg-\[\#0E131D\] {
+  background-color: var(--mc-d4-surface) !important;
+}
+
+html[data-design-variant='design4'] .bg-\[\#0F141E\],
+html[data-design-variant='design4'] .bg-\[\#0B0E14\],
+html[data-design-variant='design4'] .bg-\[\#0B0E14\]\/95,
+html[data-design-variant='design4'] .bg-\[\#0B0E14\]\/80,
+html[data-design-variant='design4'] .bg-\[\#0B0E14\]\/70,
+html[data-design-variant='design4'] .bg-\[\#0B0E14\]\/60 {
+  background-color: color-mix(in srgb, var(--mc-d4-sidebar) 94%, var(--mc-d4-bg)) !important;
+}
+
+html[data-design-variant='design4'] .border-slate-800,
+html[data-design-variant='design4'] .border-slate-800\/80,
+html[data-design-variant='design4'] .border-slate-800\/90,
+html[data-design-variant='design4'] .border-slate-800\/70,
+html[data-design-variant='design4'] .border-slate-800\/60,
+html[data-design-variant='design4'] .border-slate-700,
+html[data-design-variant='design4'] .border-slate-700\/80 {
+  border-color: color-mix(in srgb, var(--mc-d4-border) 85%, transparent) !important;
+}
+
+html[data-design-variant='design4'] .text-white,
+html[data-design-variant='design4'] .text-slate-100 {
+  color: var(--mc-d4-text) !important;
+}
+
+html[data-design-variant='design4'] .text-slate-200 {
+  color: var(--mc-d4-text-subtle) !important;
+}
+
+html[data-design-variant='design4'] .text-slate-300,
+html[data-design-variant='design4'] .text-slate-400,
+html[data-design-variant='design4'] .text-slate-500 {
+  color: var(--mc-d4-text-muted) !important;
+}
+
+html[data-design-variant='design4'] .bg-amber-400 {
+  background-color: var(--mc-d4-accent) !important;
+  color: var(--mc-d4-on-accent) !important;
+}
+
+html[data-design-variant='design4'] .bg-amber-400 *,
+html[data-design-variant='design4'] .mc-d4-accent-btn,
+html[data-design-variant='design4'] .mc-d4-accent-btn * {
+  color: var(--mc-d4-on-accent) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-accent-btn {
+  background-color: var(--mc-d4-accent) !important;
+  color: var(--mc-d4-on-accent) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-rail-btn-active {
+  background-color: var(--mc-d4-menu-active) !important;
+  color: var(--mc-d4-accent) !important;
+  border: 1px solid color-mix(in srgb, var(--mc-d4-accent) 42%, transparent) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-avatar-bg {
+  background-color: var(--mc-d4-avatar-bg) !important;
+  color: var(--mc-d4-text) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-hero {
+  border-radius: 28px !important;
+  background-color: var(--mc-d4-hero-to) !important;
+  background-image:
+    radial-gradient(circle at 86% 16%, color-mix(in srgb, var(--mc-d4-hero-shimmer) 72%, transparent) 0%, transparent 56%),
+    linear-gradient(135deg, var(--mc-d4-hero-from) 0%, var(--mc-d4-hero-to) 100%) !important;
+  border: 1px solid color-mix(in srgb, var(--mc-d4-accent) 26%, var(--mc-d4-border)) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-row-card {
+  background-color: var(--mc-d4-surface) !important;
+  border-color: color-mix(in srgb, var(--mc-d4-border) 88%, transparent) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-row-card:hover,
+html[data-design-variant='design4'] .mc-d4-row-card:focus-within {
+  background-color: var(--mc-d4-focused-row) !important;
+  border-color: var(--mc-d4-accent) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-episode-row {
+  background-color: var(--mc-d4-surface) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-episode-row:hover,
+html[data-design-variant='design4'] .mc-d4-episode-row:focus-within {
+  background-color: var(--mc-d4-focused-row) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-watched-pill {
+  background-color: color-mix(in srgb, var(--mc-d4-watched) 18%, var(--mc-d4-surface)) !important;
+  color: var(--mc-d4-watched) !important;
+  border: 1px solid color-mix(in srgb, var(--mc-d4-watched) 48%, transparent) !important;
+}
+
+html[data-design-variant='design4'] .mc-d4-bottom-nav {
+  background-color: color-mix(in srgb, var(--mc-d4-sidebar) 96%, transparent) !important;
+  border-top: 1px solid color-mix(in srgb, var(--mc-d4-border) 85%, transparent) !important;
+}
+
+/* Design 4 Smart-TV Ergonomie: 5 % Overscan, mindestens 24 px Schrift, 4 px Fokusrahmen mit Abstand */
+html[data-design-variant='design4'][data-is-tv='true'] button,
+html[data-design-variant='design4'][data-is-tv='true'] a[href],
+html[data-design-variant='design4'][data-is-tv='true'] select,
+html[data-design-variant='design4'][data-is-tv='true'] input,
+html[data-design-variant='design4'][data-is-tv='true'] textarea,
+html[data-design-variant='design4'][data-is-tv='true'] [role='button'],
+html[data-design-variant='design4'][data-is-tv='true'] article.mc-card-perf,
+html[data-design-variant='design4'][data-is-tv='true'] [data-dp-home-section='true'] {
+  scroll-margin-top: calc(var(--app-tv-d4-overscan-y, 32px) + 1rem);
+  scroll-margin-bottom: calc(var(--app-tv-d4-overscan-y, 32px) + 1.25rem);
+  scroll-margin-left: calc(var(--app-tv-d4-overscan-x, 48px) + 1rem);
+  scroll-margin-right: calc(var(--app-tv-d4-overscan-x, 48px) + 1rem);
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] button:focus,
+html[data-design-variant='design4'][data-is-tv='true'] button:focus-visible,
+html[data-design-variant='design4'][data-is-tv='true'] a[href]:focus,
+html[data-design-variant='design4'][data-is-tv='true'] a[href]:focus-visible,
+html[data-design-variant='design4'][data-is-tv='true'] select:focus,
+html[data-design-variant='design4'][data-is-tv='true'] select:focus-visible,
+html[data-design-variant='design4'][data-is-tv='true'] input:focus,
+html[data-design-variant='design4'][data-is-tv='true'] input:focus-visible,
+html[data-design-variant='design4'][data-is-tv='true'] textarea:focus,
+html[data-design-variant='design4'][data-is-tv='true'] textarea:focus-visible,
+html[data-design-variant='design4'][data-is-tv='true'] [role='button']:focus,
+html[data-design-variant='design4'][data-is-tv='true'] [role='button']:focus-visible {
+  outline: 4px solid var(--mc-d4-accent) !important;
+  outline-offset: 4px !important;
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] article.mc-card-perf:focus-within {
+  border-color: var(--mc-d4-accent) !important;
+  outline: 4px solid var(--mc-d4-accent) !important;
+  outline-offset: 4px !important;
+  background-color: var(--mc-d4-focused-row) !important;
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] article.mc-card-perf:focus-within h3,
+html[data-design-variant='design4'][data-is-tv='true'] article.mc-card-perf:focus-within h4 {
+  color: var(--mc-d4-text) !important;
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] main[data-app-main='true'] :is(p, span, a, label, li, button, input, select, textarea, h4, h5, h6),
+html[data-design-variant='design4'][data-is-tv='true'] [role='dialog'] :is(p, span, a, label, li, button, input, select, textarea, h4, h5, h6) {
+  font-size: max(24px, 1em);
+  line-height: 1.35;
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] main[data-app-main='true'] h1,
+html[data-design-variant='design4'][data-is-tv='true'] main[data-app-main='true'] h2,
+html[data-design-variant='design4'][data-is-tv='true'] main[data-app-main='true'] h3,
+html[data-design-variant='design4'][data-is-tv='true'] [role='dialog'] h3 {
+  font-size: max(26px, 1em);
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] aside[data-app-sidebar] button:not(.mc-d4-rail-btn-active):focus,
+html[data-design-variant='design4'][data-is-tv='true'] aside[data-app-sidebar] button:not(.mc-d4-rail-btn-active):focus-visible {
+  background-color: var(--mc-d4-focused-row) !important;
+}
+

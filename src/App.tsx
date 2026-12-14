@@ -155,6 +155,8 @@ import {
   normalizePlayerTopRow2DisplayMode,
   normalizeDesign3CategoryColors,
   normalizeGoogleTvSelectedChannels,
+  DEFAULT_DESIGN4_COLORS,
+  normalizeDesign4Colors,
 } from './types/marcente';
 import {
   buildContentAwareRecommendations,
@@ -338,6 +340,11 @@ import {
   shouldYieldNavigationKey,
 } from './lib/spatialNav';
 import { evaluateAutoTheme, normalizeAutoThemeConfig } from './lib/autoTheme';
+import {
+  applyDesign4CssVars,
+  clearDesign4CssVars,
+  writeEarlyThemeCache,
+} from './lib/themeDesign4';
 import {
   evaluateBatterySaverStatus,
   normalizeBatterySaverConfig,
@@ -665,6 +672,7 @@ function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): Use
       theme
     ),
     design3CategoryColors: normalizeDesign3CategoryColors(parsed.design3CategoryColors),
+    design4Colors: normalizeDesign4Colors(parsed.design4Colors),
     homeSectionOrder:
       Array.isArray(parsed.homeSectionOrder) && parsed.homeSectionOrder.length > 0
         ? parsed.homeSectionOrder
@@ -2875,6 +2883,14 @@ export default function App() {
     [resolvedTargetTheme, customActiveForDevice]
   );
 
+  const isDesign4 = useMemo(
+    () => resolvedTargetTheme === 'nachtviolett' && customActiveForDevice === 'none',
+    [resolvedTargetTheme, customActiveForDevice]
+  );
+
+  const effectiveDesktopSidebarCollapsed =
+    (isDesign4 && displayInfo.isTv) || isDesktopSidebarCollapsed;
+
   const resolvedCalendarScopes = useMemo(
     () => resolveCalendarNotificationSettings(preferences),
     [preferences]
@@ -2900,9 +2916,20 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
+    const designVariant: 'default' | 'design3' | 'design4' = isDesign4
+      ? 'design4'
+      : isDesign3
+        ? 'design3'
+        : 'default';
     root.dataset.theme = resolvedTargetTheme;
-    root.dataset.designVariant = isDesign3 ? 'design3' : 'default';
+    root.dataset.designVariant = designVariant;
     root.dataset.reduceMotion = preferences.reduceAnimations ? 'true' : 'false';
+    if (isDesign4) {
+      applyDesign4CssVars(preferences.design4Colors);
+    } else {
+      clearDesign4CssVars();
+    }
+    writeEarlyThemeCache(resolvedTargetTheme, designVariant, preferences.design4Colors);
     const custom = preferences.customTheme;
     if (
       custom &&
@@ -2936,8 +2963,10 @@ export default function App() {
     resolvedTargetTheme,
     customActiveForDevice,
     preferences.customTheme,
+    preferences.design4Colors,
     preferences.reduceAnimations,
     isDesign3,
+    isDesign4,
   ]);
 
   // Device display & TV overscan CSS vars are synced automatically via useDeviceDisplay() above.
@@ -13926,7 +13955,7 @@ export default function App() {
   ];
 
   const renderNavItems = (isMobile: boolean) => {
-    const iconOnly = !isMobile && isDesktopSidebarCollapsed;
+    const iconOnly = !isMobile && effectiveDesktopSidebarCollapsed;
     return navItems.map((item) => {
       const Icon = item.icon;
       if ('children' in item) {
@@ -13956,23 +13985,29 @@ export default function App() {
               onClick={toggleOpen}
               className={`relative w-full ${
                 iconOnly
-                  ? 'h-11 px-2 rounded-xl flex items-center justify-center'
+                  ? isDesign4 && displayInfo.isTv
+                    ? 'h-14 px-2 rounded-2xl flex items-center justify-center'
+                    : 'h-11 px-2 rounded-xl flex items-center justify-center'
                   : 'px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
               } transition-colors ${
                 hasActiveChild
-                  ? isDesign3
-                    ? 'mc-d3-nav-btn border-amber-400/50 text-amber-300'
-                    : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
-                  : isDesign3
-                    ? 'mc-d3-nav-btn text-slate-200 hover:text-white'
-                    : isMobile
-                      ? 'text-slate-300 hover:bg-slate-800'
-                      : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                  ? isDesign4
+                    ? 'mc-d4-rail-btn-active font-semibold'
+                    : isDesign3
+                      ? 'mc-d3-nav-btn border-amber-400/50 text-amber-300'
+                      : 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                  : isDesign4
+                    ? 'text-[#B3B0CC] hover:text-white hover:bg-[#2A2350]/70'
+                    : isDesign3
+                      ? 'mc-d3-nav-btn text-slate-200 hover:text-white'
+                      : isMobile
+                        ? 'text-slate-300 hover:bg-slate-800'
+                        : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
               }`}
             >
               {iconOnly ? (
                 <>
-                  <Icon className="w-5 h-5 shrink-0" />
+                  <Icon className={`${isDesign4 && displayInfo.isTv ? 'w-6 h-6' : 'w-5 h-5'} shrink-0`} />
                   {isOpen ? (
                     <ChevronDown className="w-3 h-3 absolute right-1 bottom-1 opacity-75 pointer-events-none" />
                   ) : (
@@ -14022,22 +14057,28 @@ export default function App() {
                       }}
                       className={`w-full ${
                         iconOnly
-                          ? displayInfo.isTv
-                            ? 'h-11 px-2 rounded-xl flex items-center justify-center'
-                            : 'h-9 px-1.5 rounded-lg flex items-center justify-center'
+                          ? isDesign4 && displayInfo.isTv
+                            ? 'h-12 px-2 rounded-xl flex items-center justify-center'
+                            : displayInfo.isTv
+                              ? 'h-11 px-2 rounded-xl flex items-center justify-center'
+                              : 'h-9 px-1.5 rounded-lg flex items-center justify-center'
                           : displayInfo.isTv
                             ? 'px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center gap-3 whitespace-nowrap'
                             : 'px-3 py-2 rounded-lg text-sm font-medium flex items-center gap-2.5 whitespace-nowrap'
                       } transition-colors ${
                         childActive
-                          ? isDesign3
-                            ? 'mc-d3-nav-btn-active text-slate-950 font-semibold'
-                            : 'bg-amber-400 text-slate-950 font-semibold'
-                          : isDesign3
-                            ? 'text-slate-300 hover:text-amber-300 hover:bg-slate-800/60'
-                            : isMobile
-                              ? 'text-slate-300 hover:bg-slate-800'
-                              : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+                          ? isDesign4
+                            ? 'mc-d4-rail-btn-active font-semibold'
+                            : isDesign3
+                              ? 'mc-d3-nav-btn-active text-slate-950 font-semibold'
+                              : 'bg-amber-400 text-slate-950 font-semibold'
+                          : isDesign4
+                            ? 'text-[#B3B0CC] hover:text-white hover:bg-[#2A2350]/70'
+                            : isDesign3
+                              ? 'text-slate-300 hover:text-amber-300 hover:bg-slate-800/60'
+                              : isMobile
+                                ? 'text-slate-300 hover:bg-slate-800'
+                                : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
                       }`}
                     >
                       <ChildIcon className={`${displayInfo.isTv ? 'w-5 h-5' : 'w-4 h-4'} shrink-0`} />
@@ -14066,26 +14107,32 @@ export default function App() {
           onClick={() => navigateToSection(item.id, isMobile)}
           className={`relative w-full ${
             iconOnly
-              ? displayInfo.isTv
-                ? 'h-12 px-2 rounded-xl flex items-center justify-center'
-                : 'h-11 px-2 rounded-xl flex items-center justify-center'
+              ? isDesign4 && displayInfo.isTv
+                ? 'h-14 px-2 rounded-2xl flex items-center justify-center'
+                : displayInfo.isTv
+                  ? 'h-12 px-2 rounded-xl flex items-center justify-center'
+                  : 'h-11 px-2 rounded-xl flex items-center justify-center'
               : displayInfo.isTv
                 ? 'px-4 py-3 rounded-xl text-base font-medium flex items-center justify-between gap-2 whitespace-nowrap'
                 : 'px-3.5 py-2.5 rounded-xl text-sm font-medium flex items-center justify-between gap-2 whitespace-nowrap'
           } transition-colors ${
             active
-              ? isDesign3
-                ? 'mc-d3-nav-btn-active text-slate-950 font-semibold'
-                : 'bg-amber-400 text-slate-950 font-semibold'
-              : isDesign3
-                ? 'mc-d3-nav-btn text-slate-200 hover:text-white'
-                : isMobile
-                  ? 'text-slate-300 hover:bg-slate-800'
-                  : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
+              ? isDesign4
+                ? 'mc-d4-rail-btn-active font-semibold'
+                : isDesign3
+                  ? 'mc-d3-nav-btn-active text-slate-950 font-semibold'
+                  : 'bg-amber-400 text-slate-950 font-semibold'
+              : isDesign4
+                ? 'text-[#B3B0CC] hover:text-white hover:bg-[#2A2350]/70'
+                : isDesign3
+                  ? 'mc-d3-nav-btn text-slate-200 hover:text-white'
+                  : isMobile
+                    ? 'text-slate-300 hover:bg-slate-800'
+                    : 'text-slate-400 hover:text-white hover:bg-slate-800/50'
           }`}
         >
           {iconOnly ? (
-            <Icon className={`${displayInfo.isTv ? 'w-5 h-5' : 'w-5 h-5'} shrink-0`} />
+            <Icon className={`${isDesign4 && displayInfo.isTv ? 'w-6 h-6' : 'w-5 h-5'} shrink-0`} />
           ) : (
             <span className="flex items-center gap-3 min-w-0">
               <Icon className={`${displayInfo.isTv ? 'w-5 h-5' : 'w-4 h-4'} shrink-0`} />
@@ -14096,15 +14143,19 @@ export default function App() {
             <span
               className={
                 iconOnly
-                  ? `absolute top-1 right-1 min-w-[16px] h-4 px-1 rounded-full text-[10px] leading-none flex items-center justify-center font-bold tabular-nums pointer-events-none ${
-                      active
-                        ? 'bg-slate-950 text-amber-300'
-                        : 'bg-amber-400 text-slate-950'
+                  ? `absolute top-1.5 right-1.5 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] leading-none flex items-center justify-center font-bold tabular-nums pointer-events-none ${
+                      isDesign4
+                        ? 'bg-[var(--mc-d4-accent)] text-[var(--mc-d4-on-accent)]'
+                        : active
+                          ? 'bg-slate-950 text-amber-300'
+                          : 'bg-amber-400 text-slate-950'
                     }`
                   : `px-1.5 py-0.5 rounded text-[11px] font-semibold tabular-nums ${
-                      active
-                        ? 'bg-slate-950/20 text-slate-950'
-                        : 'bg-amber-400/20 text-amber-300'
+                      isDesign4
+                        ? 'bg-[var(--mc-d4-accent)] text-[var(--mc-d4-on-accent)]'
+                        : active
+                          ? 'bg-slate-950/20 text-slate-950'
+                          : 'bg-amber-400/20 text-amber-300'
                     }`
               }
             >
@@ -14133,17 +14184,21 @@ export default function App() {
         data-app-sidebar="desktop"
         className={`${
           displayInfo.isTv
-            ? `${
-                isDesktopSidebarCollapsed
-                  ? 'w-[calc(5.25rem+var(--app-tv-overscan-x,0px))]'
-                  : 'w-[calc(15.5rem+var(--app-tv-overscan-x,0px))] lg:w-[calc(17rem+var(--app-tv-overscan-x,0px))]'
-              } flex flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]`
+            ? isDesign4
+              ? 'w-[calc(120px+var(--app-tv-d4-overscan-x,0px))] flex flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-d4-overscan-x,0px)] pt-[var(--app-tv-d4-overscan-y,0px)]'
+              : `${
+                  effectiveDesktopSidebarCollapsed
+                    ? 'w-[calc(5.25rem+var(--app-tv-overscan-x,0px))]'
+                    : 'w-[calc(15.5rem+var(--app-tv-overscan-x,0px))] lg:w-[calc(17rem+var(--app-tv-overscan-x,0px))]'
+                } flex flex-col fixed inset-y-0 left-0 pl-[var(--app-tv-overscan-x,0px)] pt-[var(--app-tv-overscan-y,0px)]`
             : `hidden lg:flex ${
-                isDesktopSidebarCollapsed ? 'lg:w-[4.5rem]' : 'lg:w-64'
+                effectiveDesktopSidebarCollapsed ? 'lg:w-[4.5rem]' : 'lg:w-64'
               } lg:flex-col lg:fixed lg:inset-y-0`
         } bg-[#0F141E] border-r border-slate-800/80 ${
           displayInfo.isTv
-            ? 'pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))]'
+            ? isDesign4
+              ? 'pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)+var(--app-tv-d4-overscan-y,0px))]'
+              : 'pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))]'
             : 'pb-[calc(var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
         }`}
       >
@@ -14151,8 +14206,8 @@ export default function App() {
           className={`${
             displayInfo.isTv && displayInfo.tvScaleTier === 'compact' ? 'min-h-14' : 'min-h-16'
           } ${
-            isDesktopSidebarCollapsed
-              ? 'px-2 py-2.5 flex-col justify-center gap-2'
+            effectiveDesktopSidebarCollapsed
+              ? 'px-2 py-3 flex-col justify-center gap-2'
               : 'px-4 flex-row justify-between gap-2'
           } pt-[calc(0.35rem+var(--app-top-clearance,0px))] pb-2 flex items-center border-b border-slate-800/80`}
         >
@@ -14162,17 +14217,29 @@ export default function App() {
             title="Zur EntenTheke (Startseite)"
             aria-label="Zur EntenTheke (Startseite)"
             className={`flex items-center ${
-              isDesktopSidebarCollapsed ? 'justify-center p-1.5' : 'gap-3 text-left py-1 -mx-1 px-1 min-w-0'
-            } rounded-lg hover:bg-slate-800/50 transition-colors`}
+              effectiveDesktopSidebarCollapsed
+                ? 'justify-center p-1.5'
+                : 'gap-3 text-left py-1 -mx-1 px-1 min-w-0'
+            } ${
+              isDesign4 ? 'rounded-2xl hover:bg-[#2A2350]/70' : 'rounded-lg hover:bg-slate-800/50'
+            } transition-colors`}
           >
             <img
               src={MARCENTE_ASSETS.duckMascot}
               alt="EntenCenter Gummi-Ente"
               referrerPolicy="no-referrer"
               decoding="async"
-              className={`${displayInfo.isTv ? 'w-10 h-10' : 'w-9 h-9'} rounded-lg object-cover border border-slate-700 shrink-0`}
+              className={`${
+                isDesign4 && displayInfo.isTv
+                  ? 'w-12 h-12 rounded-2xl p-0.5 bg-[var(--mc-d4-accent)]/20 border-2 border-[var(--mc-d4-accent)]'
+                  : displayInfo.isTv
+                    ? 'w-10 h-10 rounded-lg border border-slate-700'
+                    : isDesign4
+                      ? 'w-9 h-9 rounded-xl p-0.5 bg-[var(--mc-d4-accent)]/20 border border-[var(--mc-d4-accent)]'
+                      : 'w-9 h-9 rounded-lg border border-slate-700'
+              } object-cover shrink-0`}
             />
-            {!isDesktopSidebarCollapsed && (
+            {!effectiveDesktopSidebarCollapsed && (
               <div className="min-w-0">
                 <span className="block font-display text-lg font-bold tracking-tight text-white whitespace-nowrap truncate">
                   EntenCenter
@@ -14186,28 +14253,30 @@ export default function App() {
             )}
           </button>
 
-          <button
-            type="button"
-            onClick={() => setSidebarExpanded((prev) => !prev)}
-            aria-expanded={!isDesktopSidebarCollapsed}
-            aria-label={isDesktopSidebarCollapsed ? 'Menüleiste ausklappen' : 'Menüleiste einklappen'}
-            title={isDesktopSidebarCollapsed ? 'Menüleiste ausklappen' : 'Menüleiste einklappen'}
-            className={`${
-              isDesktopSidebarCollapsed
-                ? `w-full ${displayInfo.isTv ? 'h-10' : 'h-8'} rounded-lg bg-[#0B0E14]/80 border border-slate-800/80 flex items-center justify-center`
-                : 'p-1.5 rounded-lg shrink-0'
-            } text-slate-400 hover:text-white hover:bg-slate-800/60 transition-colors`}
-          >
-            {isDesktopSidebarCollapsed ? (
-              <PanelLeftOpen className="w-4 h-4" />
-            ) : (
-              <PanelLeftClose className="w-4 h-4" />
-            )}
-          </button>
+          {!(isDesign4 && displayInfo.isTv) && (
+            <button
+              type="button"
+              onClick={() => setSidebarExpanded((prev) => !prev)}
+              aria-expanded={!effectiveDesktopSidebarCollapsed}
+              aria-label={effectiveDesktopSidebarCollapsed ? 'Menüleiste ausklappen' : 'Menüleiste einklappen'}
+              title={effectiveDesktopSidebarCollapsed ? 'Menüleiste ausklappen' : 'Menüleiste einklappen'}
+              className={`${
+                effectiveDesktopSidebarCollapsed
+                  ? `w-full ${displayInfo.isTv ? 'h-10' : 'h-8'} rounded-lg bg-[#0B0E14]/80 border border-slate-800/80 flex items-center justify-center`
+                  : 'p-1.5 rounded-lg shrink-0'
+              } text-slate-400 hover:text-white hover:bg-slate-800/60 transition-colors`}
+            >
+              {effectiveDesktopSidebarCollapsed ? (
+                <PanelLeftOpen className="w-4 h-4" />
+              ) : (
+                <PanelLeftClose className="w-4 h-4" />
+              )}
+            </button>
+          )}
         </div>
 
         <nav
-          className={`flex-1 min-h-0 ${isDesktopSidebarCollapsed ? 'px-2' : 'px-3'} ${
+          className={`flex-1 min-h-0 ${effectiveDesktopSidebarCollapsed ? 'px-2.5' : 'px-3'} ${
             displayInfo.isTv
               ? displayInfo.tvScaleTier === 'compact'
                 ? 'py-2.5 space-y-1.5'
@@ -14223,7 +14292,7 @@ export default function App() {
 
         {/* Design 3: Kompaktes "Frag die Ente"-Dock links unter dem Menü */}
         {isDesign3 &&
-          !isDesktopSidebarCollapsed &&
+          !effectiveDesktopSidebarCollapsed &&
           !displayInfo.isTv &&
           preferences.duckAssistantEnabled !== false && (
             <div className="px-3 pb-3">
@@ -14295,10 +14364,10 @@ export default function App() {
           )}
 
         {/* Benutzer & manuelle Abmeldung */}
-        <div className={`${isDesktopSidebarCollapsed ? 'p-2.5' : 'p-4'} border-t border-slate-800/80`}>
+        <div className={`${effectiveDesktopSidebarCollapsed ? 'p-2.5' : 'p-4'} border-t border-slate-800/80`}>
           <div
             className={
-              isDesktopSidebarCollapsed
+              effectiveDesktopSidebarCollapsed
                 ? 'flex flex-col items-center gap-2'
                 : 'flex items-center justify-between gap-2'
             }
@@ -14309,10 +14378,16 @@ export default function App() {
               title={`${user.displayName} (@${user.username}) · Profil`}
               aria-label={`Profil von ${user.displayName} bearbeiten`}
               className={`${
-                isDesktopSidebarCollapsed
-                  ? 'p-1.5 rounded-xl flex items-center justify-center'
+                effectiveDesktopSidebarCollapsed
+                  ? 'p-1.5 rounded-2xl flex items-center justify-center'
                   : 'min-w-0 flex items-center gap-2.5 text-left rounded-lg px-2 py-1 -mx-2'
-              } hover:bg-slate-800/60 transition-colors`}
+              } ${
+                isDesign4
+                  ? section === 'profile'
+                    ? 'mc-d4-rail-btn-active'
+                    : 'hover:bg-[#2A2350]/70'
+                  : 'hover:bg-slate-800/60'
+              } transition-colors`}
             >
               {user.avatarUrl ? (
                 <img
@@ -14321,17 +14396,25 @@ export default function App() {
                   referrerPolicy="no-referrer"
                   loading="lazy"
                   decoding="async"
-                  className="w-8 h-8 rounded-full object-cover border border-slate-700 shrink-0"
+                  className={`${
+                    isDesign4 && displayInfo.isTv ? 'w-11 h-11' : 'w-8 h-8'
+                  } rounded-full object-cover border ${
+                    isDesign4 ? 'border-[#322A52]' : 'border-slate-700'
+                  } shrink-0`}
                 />
               ) : (
                 <span
-                  className="w-8 h-8 rounded-full flex items-center justify-center text-slate-950 font-display text-xs font-bold shrink-0"
-                  style={{ backgroundColor: user.avatarColor || '#F59E0B' }}
+                  className={`${
+                    isDesign4 && displayInfo.isTv ? 'w-11 h-11 text-base' : 'w-8 h-8 text-xs'
+                  } rounded-full flex items-center justify-center font-display font-bold shrink-0 ${
+                    isDesign4 ? 'mc-d4-avatar-bg border border-[var(--mc-d4-accent)]/40' : 'text-slate-950'
+                  }`}
+                  style={isDesign4 ? undefined : { backgroundColor: user.avatarColor || '#F59E0B' }}
                 >
                   {(user.displayName || user.username).slice(0, 1).toUpperCase()}
                 </span>
               )}
-              {!isDesktopSidebarCollapsed && (
+              {!effectiveDesktopSidebarCollapsed && (
                 <div className="min-w-0">
                   <p className="text-xs font-medium text-white truncate">{user.displayName}</p>
                   <p className="text-[11px] text-slate-400 truncate tabular-nums">
@@ -14346,9 +14429,11 @@ export default function App() {
               onClick={handleManualLogout}
               title="Selbst abmelden"
               aria-label="Abmelden"
-              className="p-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors shrink-0"
+              className={`${
+                isDesign4 && displayInfo.isTv ? 'p-3 rounded-xl' : 'p-2 rounded-lg'
+              } bg-[#0B0E14] hover:bg-slate-800 border border-slate-800 text-slate-300 hover:text-white transition-colors shrink-0`}
             >
-              <LogOut className="w-4 h-4" />
+              <LogOut className={`${isDesign4 && displayInfo.isTv ? 'w-5 h-5' : 'w-4 h-4'}`} />
             </button>
           </div>
         </div>
@@ -14441,10 +14526,12 @@ export default function App() {
       <div
         className={`flex-1 ${
           displayInfo.isTv
-            ? isDesktopSidebarCollapsed
-              ? 'pl-[calc(5.25rem+var(--app-tv-overscan-x,0px))]'
-              : 'pl-[calc(15.5rem+var(--app-tv-overscan-x,0px))] lg:pl-[calc(17rem+var(--app-tv-overscan-x,0px))]'
-            : isDesktopSidebarCollapsed
+            ? isDesign4
+              ? 'pl-[calc(120px+var(--app-tv-d4-overscan-x,0px))]'
+              : effectiveDesktopSidebarCollapsed
+                ? 'pl-[calc(5.25rem+var(--app-tv-overscan-x,0px))]'
+                : 'pl-[calc(15.5rem+var(--app-tv-overscan-x,0px))] lg:pl-[calc(17rem+var(--app-tv-overscan-x,0px))]'
+            : effectiveDesktopSidebarCollapsed
               ? 'lg:pl-[4.5rem]'
               : 'lg:pl-64'
         } flex flex-col min-w-0`}
@@ -14454,9 +14541,11 @@ export default function App() {
           data-app-header="true"
           className={`${
             displayInfo.isTv
-              ? displayInfo.tvScaleTier === 'compact'
-                ? 'min-h-14 pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.45rem+var(--app-tv-overscan-y,0px))] pb-2 relative'
-                : 'min-h-16 pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.55rem+var(--app-tv-overscan-y,0px))] pb-2.5 relative'
+              ? isDesign4
+                ? 'min-h-16 pl-7 pr-[calc(1.75rem+var(--app-tv-d4-overscan-x,0px))] pt-[calc(0.65rem+var(--app-tv-d4-overscan-y,0px))] pb-3 relative'
+                : displayInfo.tvScaleTier === 'compact'
+                  ? 'min-h-14 pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.45rem+var(--app-tv-overscan-y,0px))] pb-2 relative'
+                  : 'min-h-16 pl-6 pr-[calc(1.5rem+var(--app-tv-overscan-x,0px))] pt-[calc(0.55rem+var(--app-tv-overscan-y,0px))] pb-2.5 relative'
               : 'min-h-16 px-4 sm:px-8 pt-[calc(0.5rem+var(--app-top-clearance,0px))] pb-2.5 sticky top-0'
           } border-b border-slate-800/80 bg-[#0B0E14]/95 backdrop-blur-sm z-30 flex items-center justify-between gap-3 sm:gap-6`}
         >
@@ -14886,10 +14975,14 @@ export default function App() {
           data-app-main="true"
           className={`flex-1 ${
             displayInfo.isTv
-              ? displayInfo.tvScaleTier === 'compact'
-                ? 'pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-3 pb-[calc(1.25rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-4 max-w-[1600px]'
-                : 'pl-7 pr-[calc(1.75rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-5 max-w-[1600px]'
-              : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
+              ? isDesign4
+                ? 'pl-7 pr-[calc(1.75rem+var(--app-tv-d4-overscan-x,0px))] pt-[calc(1rem+var(--app-tv-d4-overscan-y,0px))] pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-d4-overscan-y,0px))] space-y-5 max-w-[1680px]'
+                : displayInfo.tvScaleTier === 'compact'
+                  ? 'pl-5 pr-[calc(1.25rem+var(--app-tv-overscan-x,0px))] pt-3 pb-[calc(1.25rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-4 max-w-[1600px]'
+                  : 'pl-7 pr-[calc(1.75rem+var(--app-tv-overscan-x,0px))] pt-4 pb-[calc(1.75rem+var(--app-bottom-clearance,0px)+var(--app-tv-overscan-y,0px))] space-y-5 max-w-[1600px]'
+              : isDesign4
+                ? 'px-4 sm:px-8 pt-6 lg:pt-8 pb-[calc(6rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] lg:pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
+                : 'px-4 sm:px-8 pt-8 pb-[calc(3rem+var(--app-bottom-clearance,0px))] space-y-6 max-w-7xl'
           } w-full mx-auto`}
         >
           {handoverBannerNotice && (
@@ -15641,6 +15734,7 @@ export default function App() {
               pendingDetailRequest={pendingLibraryDetail}
               onConsumePendingDetailRequest={handleConsumePendingDetailRequest}
               isDesign3={isDesign3}
+              isDesign4={isDesign4}
               design3CategoryColors={preferences.design3CategoryColors}
               userDisplayName={user.displayName || user.username}
               offlineDownloadsCount={offlineDownloadsList.length}
@@ -15932,6 +16026,53 @@ export default function App() {
           </Suspense>
         </main>
       </div>
+      {isDesign4 && !displayInfo.isTv && (
+        <nav
+          aria-label="Untere Schnellnavigation"
+          className="lg:hidden mc-d4-bottom-nav fixed bottom-0 inset-x-0 z-40 px-2 pt-1.5 pb-[calc(0.5rem+var(--app-safe-bottom,0px))] flex items-center justify-around gap-1 backdrop-blur-md"
+        >
+          {(
+            [
+              { id: 'library' as const, label: 'Start', icon: Film },
+              { id: 'calendar' as const, label: 'Kalender', icon: CalendarDays },
+              { id: 'chat' as const, label: 'Assistent', icon: MessageSquare },
+              { id: 'profile' as const, label: 'Profil', icon: UserCog },
+            ] as const
+          ).map((tab) => {
+            const TabIcon = tab.icon;
+            const isTabActive = section === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                aria-current={isTabActive ? 'page' : undefined}
+                onClick={() => navigateToSection(tab.id)}
+                className={`flex-1 max-w-[5.5rem] py-1.5 px-2 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                  isTabActive
+                    ? 'mc-d4-rail-btn-active font-semibold'
+                    : 'text-[#B3B0CC] hover:text-white'
+                }`}
+              >
+                <TabIcon className="w-5 h-5 shrink-0" />
+                <span className="truncate max-w-full">{tab.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Alle Menüpunkte öffnen"
+            className={`flex-1 max-w-[5.5rem] py-1.5 px-2 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+              mobileMenuOpen
+                ? 'mc-d4-rail-btn-active font-semibold'
+                : 'text-[#B3B0CC] hover:text-white'
+            }`}
+          >
+            <Menu className="w-5 h-5 shrink-0" />
+            <span>Menü</span>
+          </button>
+        </nav>
+      )}
       </div>
       )}
 
@@ -16059,7 +16200,11 @@ export default function App() {
       {activePlayerItem && isPlayerMinimized && activePlayerItem.kind === 'music' && (
         <div
           data-preserve-dark="true"
-          className="fixed bottom-[calc(0.75rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] right-4 left-4 lg:left-72 z-40 rounded-2xl bg-[#121722]/95 backdrop-blur-md border border-amber-400/55 shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-white"
+          className={`fixed ${
+            isDesign4 && !displayInfo.isTv
+              ? 'bottom-[calc(4.75rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))] lg:bottom-[calc(0.75rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
+              : 'bottom-[calc(0.75rem+var(--app-safe-bottom,0px)+var(--app-bottom-clearance,0px))]'
+          } right-4 left-4 lg:left-72 z-40 rounded-2xl bg-[#121722]/95 backdrop-blur-md border border-amber-400/55 shadow-2xl px-3.5 py-2.5 flex items-center justify-between gap-3 text-white`}
         >
           <div className="flex items-center gap-3 min-w-0 flex-1">
             <img

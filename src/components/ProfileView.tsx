@@ -83,11 +83,13 @@ import {
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
   DEFAULT_DESIGN3_CUSTOM_PALETTE,
   DEFAULT_DESIGN3_CATEGORY_COLORS,
+  DEFAULT_DESIGN4_COLORS,
   DEFAULT_TV_HOME_ROW_ORDER,
   DEFAULT_USER_PREFERENCES,
   DUCK_ASSISTANT_OPENING_WORD_PRESETS,
   Design3CategoryColorKey,
   Design3CategoryColors,
+  Design4ColorSelection,
   DiscoveredNasDevice,
   DiscoveredNasService,
   DuckAssistantToneStyle,
@@ -109,10 +111,16 @@ import {
   UserPreferences,
   getGoogleTvEligibleRubrics,
   normalizeDesign3CategoryColors,
+  normalizeDesign4Colors,
   normalizeDuckAssistantOpeningWord,
   normalizeDuckAssistantToneStyle,
   normalizeGoogleTvSelectedChannels,
 } from '../types/marcente';
+import {
+  DESIGN4_ACCENT_PRESETS,
+  DESIGN4_BASE_PRESETS,
+  deriveDesign4Tokens,
+} from '../lib/themeDesign4';
 import {
   type BatterySaverStatus,
   normalizeBatterySaverConfig,
@@ -273,7 +281,7 @@ interface ProfileViewProps {
 
 const THEME_OPTIONS: Array<{
   id: ThemePresetId;
-  group: 'design1' | 'design2' | 'design3' | 'daylight';
+  group: 'design1' | 'design2' | 'design3' | 'design4' | 'daylight';
   name: string;
   description: string;
   bgHex: string;
@@ -344,6 +352,15 @@ const THEME_OPTIONS: Array<{
     accentHex: '#F59E0B',
   },
   {
+    id: 'nachtviolett',
+    group: 'design4',
+    name: 'Design 4 — Nachtviolett',
+    description: 'Dunkles Violett & Blau, Smart-TV-optimiert',
+    bgHex: '#0E0B1A',
+    surfaceHex: '#1A1630',
+    accentHex: '#7DA2FF',
+  },
+  {
     id: 'light',
     group: 'daylight',
     name: 'Light Mode (Tageslicht)',
@@ -366,9 +383,14 @@ const THEME_OPTIONS: Array<{
 const DESIGN_1_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design1');
 const DESIGN_2_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design2');
 const DESIGN_3_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design3');
+const DESIGN_4_THEMES = THEME_OPTIONS.filter((t) => t.group === 'design4');
 const DAYLIGHT_THEMES = THEME_OPTIONS.filter((t) => t.group === 'daylight');
 const NIGHT_DARK_THEMES = THEME_OPTIONS.filter(
-  (t) => t.group === 'design1' || t.group === 'design2' || t.group === 'design3'
+  (t) =>
+    t.group === 'design1' ||
+    t.group === 'design2' ||
+    t.group === 'design3' ||
+    t.group === 'design4'
 );
 
 const CUSTOM_COLOR_COMPONENTS: Array<{
@@ -727,6 +749,12 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [hexDrafts, setHexDrafts] = useState<Record<string, string>>({});
   const [openDesign3CategoryColors, setOpenDesign3CategoryColors] = useState(false);
   const [categoryColorDrafts, setCategoryColorDrafts] = useState<Record<string, string>>({});
+  const [openDesign4ColorEditor, setOpenDesign4ColorEditor] = useState<boolean>(
+    () => preferences.theme === 'nachtviolett' || preferences.tvTheme === 'nachtviolett'
+  );
+  const [design4Drafts, setDesign4Drafts] = useState<{ accentColor?: string; baseColor?: string }>(
+    {}
+  );
   const customSaveTimerRef = useRef<number | null>(null);
   const [geoBusy, setGeoBusy] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
@@ -2852,6 +2880,66 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     );
   };
 
+  const resolvedDesign4Colors: Design4ColorSelection = normalizeDesign4Colors(
+    preferences.design4Colors
+  );
+  const design4Tokens = deriveDesign4Tokens(resolvedDesign4Colors);
+
+  const handleUpdateDesign4Color = (
+    field: 'accentColor' | 'baseColor',
+    rawHex: string,
+    immediate = false
+  ) => {
+    const cleaned = rawHex.trim().toUpperCase();
+    const normalized = cleaned.startsWith('#') ? cleaned : `#${cleaned}`;
+
+    if (!/^#[0-9A-F]{6}$/.test(normalized)) {
+      setDesign4Drafts((prev) => ({ ...prev, [field]: rawHex }));
+      return;
+    }
+
+    setDesign4Drafts((prev) => {
+      if (!(field in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[field];
+      return copy;
+    });
+
+    const nextDesign4Colors = normalizeDesign4Colors({
+      ...resolvedDesign4Colors,
+      [field]: normalized,
+    });
+
+    const nextPrefs: UserPreferences = {
+      ...preferences,
+      design4Colors: nextDesign4Colors,
+    };
+
+    const fieldLabel = field === 'accentColor' ? 'Akzentfarbe' : 'Dunkle Grundfarbe';
+    const noticeText = `Design 4 ${fieldLabel} (${normalized}) gespeichert.`;
+
+    if (immediate) {
+      if (customSaveTimerRef.current !== null) {
+        window.clearTimeout(customSaveTimerRef.current);
+        customSaveTimerRef.current = null;
+      }
+      void persistPreferences(nextPrefs, noticeText);
+    } else {
+      scheduleCustomPrefsPersist(nextPrefs, noticeText);
+    }
+  };
+
+  const handleResetDesign4Colors = () => {
+    setDesign4Drafts({});
+    void persistPreferences(
+      {
+        ...preferences,
+        design4Colors: { ...DEFAULT_DESIGN4_COLORS },
+      },
+      'Design 4: Standardfarben (#7DA2FF / #0E0B1A) wiederhergestellt.'
+    );
+  };
+
   const normalizeHomeOrderList = (
     rawOrder?: HomeRowKey[],
     allowTvSpotlight = false
@@ -4304,11 +4392,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 ).map((themeOpt) => {
                   const isTvSelected = preferences.tvTheme === themeOpt.id;
                   const designGroupLabel =
-                    themeOpt.group === 'design3'
-                      ? 'Design 3'
-                      : themeOpt.group === 'design2'
-                        ? 'Design 2'
-                        : 'Design 1';
+                    themeOpt.group === 'design4'
+                      ? 'Design 4'
+                      : themeOpt.group === 'design3'
+                        ? 'Design 3'
+                        : themeOpt.group === 'design2'
+                          ? 'Design 2'
+                          : 'Design 1';
                   return (
                     <button
                       key={`tv_theme_${themeOpt.id}`}
@@ -5685,6 +5775,358 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         </div>
                       );
                     })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Bereich Design 4: Nachtviolett (Smart TV Violett & Blau) + Farben anpassen */}
+            <div
+              className="rounded-xl p-4 space-y-3 border"
+              style={{
+                background: `linear-gradient(135deg, ${design4Tokens.heroFrom}44 0%, ${design4Tokens.bg} 100%)`,
+                borderColor: `${design4Tokens.accent}55`,
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4
+                    className="font-display text-xs sm:text-sm font-semibold"
+                    style={{ color: design4Tokens.accent }}
+                  >
+                    Design 4
+                  </h4>
+                  <p className="text-[11px] text-slate-300">
+                    Nachtviolett: dunkles Violett mit Blau, 120 px TV-Navigationsschiene, 16:9-Karten &amp; anpassbare Grund-/Akzentfarbe
+                  </p>
+                </div>
+                {((DESIGN_4_THEMES.some((t) => t.id === autoThemeEval.targetTheme) &&
+                  customThemeSettings.activeFor === 'none') ||
+                  preferences.tvTheme === 'nachtviolett') && (
+                  <span
+                    className="text-[11px] font-semibold"
+                    style={{ color: design4Tokens.accent }}
+                  >
+                    {preferences.tvTheme === 'nachtviolett' && preferences.theme !== 'nachtviolett'
+                      ? 'TV Aktiv'
+                      : 'Aktiv'}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                {DESIGN_4_THEMES.map((themeOpt) => {
+                  const active =
+                    !autoThemeEval.isAutoActive &&
+                    preferences.theme === themeOpt.id &&
+                    customThemeSettings.activeFor === 'none';
+                  const autoApplied =
+                    autoThemeEval.isAutoActive && autoThemeEval.targetTheme === themeOpt.id;
+                  return (
+                    <button
+                      key={themeOpt.id}
+                      type="button"
+                      onClick={() => {
+                        setOpenDesign4ColorEditor(true);
+                        handleSelectTheme(themeOpt.id);
+                      }}
+                      aria-pressed={active || autoApplied}
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
+                        active || autoApplied
+                          ? 'text-white'
+                          : 'bg-[#090714]/85 border-[#322B56] hover:border-[#7DA2FF]/60 text-slate-200'
+                      }`}
+                      style={
+                        active || autoApplied
+                          ? {
+                              backgroundColor: design4Tokens.surface,
+                              borderColor: design4Tokens.accent,
+                            }
+                          : undefined
+                      }
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-white/15 shrink-0"
+                          style={{ backgroundColor: design4Tokens.bg }}
+                        >
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm border border-white/15"
+                            style={{ backgroundColor: design4Tokens.surface }}
+                          />
+                          <span
+                            className="w-3.5 h-3.5 rounded-sm"
+                            style={{ backgroundColor: design4Tokens.accent }}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-semibold text-white truncate">
+                            {themeOpt.name}
+                          </p>
+                          <p className="text-[11px] text-slate-400 truncate">
+                            {themeOpt.description}
+                          </p>
+                        </div>
+                      </div>
+                      {(active || autoApplied) && (
+                        <span
+                          className="text-[11px] font-semibold whitespace-nowrap shrink-0"
+                          style={{ color: design4Tokens.accent }}
+                        >
+                          {autoApplied ? 'Auto aktiv' : 'Aktiv'}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Bereich: Farben anpassen für Design 4 */}
+              <div className="mt-3 rounded-xl border border-[#322B56] bg-[#090714]/85 overflow-hidden">
+                <div className="px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOpenDesign4ColorEditor((prev) => !prev)}
+                    aria-expanded={openDesign4ColorEditor}
+                    className="flex items-center gap-2.5 text-left min-w-0 flex-1"
+                  >
+                    <div className="flex items-center -space-x-1 shrink-0">
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/25"
+                        style={{ backgroundColor: design4Tokens.bg }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/25"
+                        style={{ backgroundColor: design4Tokens.surface }}
+                      />
+                      <span
+                        className="w-4 h-4 rounded-full border border-white/25"
+                        style={{ backgroundColor: design4Tokens.accent }}
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <span className="text-xs font-semibold text-white block">
+                        Farben anpassen
+                      </span>
+                      <span className="text-[11px] text-slate-400 block truncate">
+                        Akzentfarbe &amp; dunkle Grundfarbe frei wählen — Nebentöne &amp; Textkontrast werden automatisch berechnet
+                      </span>
+                    </div>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-300 shrink-0 transition-transform ${
+                        openDesign4ColorEditor ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleResetDesign4Colors}
+                    title="Standardfarben für Design 4 wiederherstellen"
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-[#1A1630] hover:bg-[#251F3D] text-slate-200 border border-[#322B56] inline-flex items-center gap-1 transition-colors shrink-0"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>Standardfarben</span>
+                  </button>
+                </div>
+
+                {openDesign4ColorEditor && (
+                  <div className="px-3.5 pb-4 pt-3 border-t border-[#322B56] space-y-4">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                      {/* 1. Akzentfarbe */}
+                      <div className="p-3.5 rounded-xl bg-[#1A1630]/85 border border-[#322B56] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white">Akzentfarbe</p>
+                            <p className="text-[10px] text-slate-400 truncate">
+                              Buttons, Fokusrahmen, Fortschrittsbalken &amp; Logo
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <label
+                              title="Akzentfarbe wählen"
+                              className="relative w-8 h-8 rounded-lg border border-white/25 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                              style={{ backgroundColor: resolvedDesign4Colors.accentColor }}
+                            >
+                              <input
+                                type="color"
+                                value={resolvedDesign4Colors.accentColor}
+                                onChange={(e) =>
+                                  handleUpdateDesign4Color('accentColor', e.target.value, false)
+                                }
+                                aria-label="Design 4 Akzentfarbe Farbwähler"
+                                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                              />
+                            </label>
+                            <input
+                              type="text"
+                              value={
+                                design4Drafts.accentColor ?? resolvedDesign4Colors.accentColor
+                              }
+                              onChange={(e) =>
+                                handleUpdateDesign4Color('accentColor', e.target.value, false)
+                              }
+                              maxLength={7}
+                              spellCheck={false}
+                              aria-label="Design 4 Akzentfarbe Hex-Wert"
+                              className="w-[80px] px-2 py-1.5 rounded-lg bg-[#090714] border border-[#322B56] text-[11px] font-mono uppercase text-white focus:outline-none focus:border-[#7DA2FF]"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {DESIGN4_ACCENT_PRESETS.map((preset) => {
+                            const selected =
+                              resolvedDesign4Colors.accentColor.toUpperCase() ===
+                              preset.hex.toUpperCase();
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateDesign4Color('accentColor', preset.hex, true)
+                                }
+                                title={`${preset.label} (${preset.hex})`}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
+                                  selected
+                                    ? 'bg-[#251F3D] border-white text-white'
+                                    : 'bg-[#090714] border-[#322B56] text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                <span
+                                  className="w-3 h-3 rounded-full shrink-0"
+                                  style={{ backgroundColor: preset.hex }}
+                                />
+                                <span>{preset.label.split(' ')[0]}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* 2. Dunkle Grundfarbe */}
+                      <div className="p-3.5 rounded-xl bg-[#1A1630]/85 border border-[#322B56] space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <p className="text-xs font-semibold text-white">Dunkle Grundfarbe</p>
+                            <p className="text-[10px] text-slate-400 truncate">
+                              Hintergrund — Seitenleiste, Karten &amp; Hero folgen automatisch
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <label
+                              title="Grundfarbe wählen"
+                              className="relative w-8 h-8 rounded-lg border border-white/25 overflow-hidden cursor-pointer shadow-inner shrink-0"
+                              style={{ backgroundColor: resolvedDesign4Colors.baseColor }}
+                            >
+                              <input
+                                type="color"
+                                value={resolvedDesign4Colors.baseColor}
+                                onChange={(e) =>
+                                  handleUpdateDesign4Color('baseColor', e.target.value, false)
+                                }
+                                aria-label="Design 4 Grundfarbe Farbwähler"
+                                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                              />
+                            </label>
+                            <input
+                              type="text"
+                              value={
+                                design4Drafts.baseColor ?? resolvedDesign4Colors.baseColor
+                              }
+                              onChange={(e) =>
+                                handleUpdateDesign4Color('baseColor', e.target.value, false)
+                              }
+                              maxLength={7}
+                              spellCheck={false}
+                              aria-label="Design 4 Grundfarbe Hex-Wert"
+                              className="w-[80px] px-2 py-1.5 rounded-lg bg-[#090714] border border-[#322B56] text-[11px] font-mono uppercase text-white focus:outline-none focus:border-[#7DA2FF]"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {DESIGN4_BASE_PRESETS.map((preset) => {
+                            const selected =
+                              resolvedDesign4Colors.baseColor.toUpperCase() ===
+                              preset.hex.toUpperCase();
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateDesign4Color('baseColor', preset.hex, true)
+                                }
+                                title={`${preset.label} (${preset.hex})`}
+                                className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
+                                  selected
+                                    ? 'bg-[#251F3D] border-white text-white'
+                                    : 'bg-[#090714] border-[#322B56] text-slate-300 hover:text-white'
+                                }`}
+                              >
+                                <span
+                                  className="w-3 h-3 rounded-full border border-white/20 shrink-0"
+                                  style={{ backgroundColor: preset.hex }}
+                                />
+                                <span>{preset.label.split(' ')[0]}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Live-Vorschau + Helligkeits- & Kontrastschutz */}
+                    <div
+                      className="rounded-xl p-3 border flex flex-wrap items-center justify-between gap-3"
+                      style={{
+                        backgroundColor: design4Tokens.bg,
+                        borderColor: design4Tokens.border,
+                      }}
+                    >
+                      <div className="flex flex-wrap items-center gap-2.5 text-[11px]">
+                        <span
+                          className="px-2.5 py-1 rounded-lg font-bold"
+                          style={{
+                            backgroundColor: design4Tokens.accent,
+                            color: design4Tokens.onAccent,
+                          }}
+                        >
+                          Button-Vorschau
+                        </span>
+                        <span
+                          className="px-2.5 py-1 rounded-lg font-semibold border"
+                          style={{
+                            backgroundColor: design4Tokens.surface,
+                            borderColor: design4Tokens.border,
+                            color: design4Tokens.text,
+                          }}
+                        >
+                          Kartenfläche
+                        </span>
+                        <span
+                          className="px-2 py-0.5 rounded-md font-semibold border"
+                          style={{
+                            backgroundColor: `${design4Tokens.watchedMarker}22`,
+                            borderColor: `${design4Tokens.watchedMarker}77`,
+                            color: design4Tokens.watchedMarker,
+                          }}
+                        >
+                          Gesehen
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-mono text-slate-300 tabular-nums">
+                        Kontrast: {design4Tokens.accentContrastRatio.toFixed(1)}:1 · Text{' '}
+                        {design4Tokens.onAccent}
+                      </span>
+                    </div>
+
+                    {design4Tokens.wasBaseDarkened && (
+                      <p
+                        role="status"
+                        className="text-[11px] text-amber-200 bg-amber-950/35 border border-amber-500/40 rounded-lg px-3 py-2"
+                      >
+                        Hinweis: Deine gewählte Grundfarbe ({design4Tokens.baseInput}) war für Nachtviolett zu hell und wurde automatisch auf {design4Tokens.bg} abgedunkelt, damit die TV-Oberfläche kontrastreich bleibt.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

@@ -512,6 +512,7 @@ type ThemePresetId =
   | 'amethyst-studio'
   | 'silver-glass'
   | 'obsidian-gold'
+  | 'nachtviolett'
   | 'light'
   | 'high-contrast';
 
@@ -524,7 +525,8 @@ type AutoThemeNightTarget =
   | 'crimson-premiere'
   | 'amethyst-studio'
   | 'silver-glass'
-  | 'obsidian-gold';
+  | 'obsidian-gold'
+  | 'nachtviolett';
 
 interface AutoThemeConfigRecord {
   mode: AutoThemeMode;
@@ -647,6 +649,7 @@ interface UserPreferencesRecord {
   tvTheme?: ThemePresetId | null;
   customTheme?: CustomThemeSettingsRecord;
   design3CategoryColors?: Design3CategoryColorsRecord;
+  design4Colors?: Design4ColorSelectionRecord;
   autoTheme?: AutoThemeConfigRecord;
   homeSectionOrder: HomeRowKey[];
   hiddenHomeSections: HomeToggleKey[];
@@ -826,6 +829,25 @@ function sanitizeDesign3CategoryColors(
   };
 }
 
+interface Design4ColorSelectionRecord {
+  accentColor: string;
+  baseColor: string;
+}
+
+const DEFAULT_DESIGN4_COLORS: Design4ColorSelectionRecord = {
+  accentColor: '#7DA2FF',
+  baseColor: '#0E0B1A',
+};
+
+function sanitizeDesign4Colors(
+  raw?: Partial<Design4ColorSelectionRecord> | null
+): Design4ColorSelectionRecord {
+  return {
+    accentColor: sanitizeHexColor(raw?.accentColor, DEFAULT_DESIGN4_COLORS.accentColor),
+    baseColor: sanitizeHexColor(raw?.baseColor, DEFAULT_DESIGN4_COLORS.baseColor),
+  };
+}
+
 const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
   'cinema-amber',
   'nordic-cyan',
@@ -834,6 +856,7 @@ const VALID_NIGHT_THEMES = new Set<AutoThemeNightTarget>([
   'amethyst-studio',
   'silver-glass',
   'obsidian-gold',
+  'nachtviolett',
 ]);
 
 function sanitizeTimeHHMM(val: unknown, fallback: string): string {
@@ -906,6 +929,7 @@ const VALID_THEMES = new Set<ThemePresetId>([
   'amethyst-studio',
   'silver-glass',
   'obsidian-gold',
+  'nachtviolett',
   'light',
   'high-contrast',
 ]);
@@ -1272,6 +1296,7 @@ function sanitizePreferences(input?: Partial<UserPreferencesRecord> | null): Use
     ...(tvTheme ? { tvTheme } : {}),
     customTheme: sanitizeCustomTheme(input?.customTheme),
     design3CategoryColors: sanitizeDesign3CategoryColors(input?.design3CategoryColors),
+    design4Colors: sanitizeDesign4Colors(input?.design4Colors),
     autoTheme: sanitizeAutoTheme(input?.autoTheme, theme),
     homeSectionOrder: ordered,
     hiddenHomeSections,
@@ -6311,6 +6336,8 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
       body.design3CategoryColors !== undefined
         ? body.design3CategoryColors
         : existing?.design3CategoryColors,
+    design4Colors:
+      body.design4Colors !== undefined ? body.design4Colors : existing?.design4Colors,
     autoTheme: body.autoTheme !== undefined ? body.autoTheme : existing?.autoTheme,
     homeSectionOrder: body.homeSectionOrder ?? existing?.homeSectionOrder,
     hiddenHomeSections:

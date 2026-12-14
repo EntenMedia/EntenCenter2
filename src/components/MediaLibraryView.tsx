@@ -199,6 +199,16 @@ function isSeriesEpisodeWatched(item: NasMediaItem, ep: NasSeriesEpisode): boole
   return Boolean(ep.watched);
 }
 
+function getSeriesEpisodeProgressPct(item: NasMediaItem, ep: NasSeriesEpisode): number {
+  if (isSeriesEpisodeWatched(item, ep)) return 100;
+  const paddedKey = `S${String(Math.max(1, ep.season)).padStart(2, '0')}E${String(Math.max(0, ep.episode)).padStart(2, '0')}`;
+  const unpaddedKey = `S${ep.season}E${ep.episode}`;
+  const rec = item.episodeWatches?.[paddedKey] ?? item.episodeWatches?.[unpaddedKey];
+  if (!rec || rec.unwatched || !rec.watchedMinutes || rec.watchedMinutes <= 0) return 0;
+  const dur = Math.max(1, ep.durationMinutes || item.totalDurationMinutes || 42);
+  return Math.min(99, Math.max(4, Math.round((rec.watchedMinutes / dur) * 100)));
+}
+
 function getEffectiveItemLastWatchedMs(item: NasMediaItem): number {
   let maxMs = 0;
   const pushTs = (iso?: string | null) => {
@@ -331,6 +341,7 @@ interface MediaLibraryViewProps {
   pendingDetailRequest?: { mediaId: string; season?: number; nonce: number } | null;
   onConsumePendingDetailRequest?: () => void;
   isDesign3?: boolean;
+  isDesign4?: boolean;
   design3CategoryColors?: Design3CategoryColors;
   userDisplayName?: string;
   offlineDownloadsCount?: number;
@@ -443,6 +454,7 @@ interface MediaPosterCardProps {
   isTvLayout?: boolean;
   compactTv?: boolean;
   largeDesign3Tv?: boolean;
+  isDesign4?: boolean;
   prioritizeImage?: boolean;
   mode: 'default' | 'continue';
   nextUnwatched?: NasSeriesEpisode;
@@ -476,6 +488,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     isTvLayout = false,
     compactTv = false,
     largeDesign3Tv = false,
+    isDesign4 = false,
     prioritizeImage = false,
     mode,
     nextUnwatched,
@@ -515,9 +528,17 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
         (Boolean(item.totalEpisodes) &&
           (item.episodesWatchedCount ?? 0) >= (item.totalEpisodes ?? 0)));
     const isFullyWatched = isMovieCompleted || isSeriesCompleted;
+    const episodeContinuePct =
+      nextUnwatched ? getSeriesEpisodeProgressPct(item, nextUnwatched) : 0;
     const pct = isFullyWatched
       ? 100
-      : Math.min(100, Math.round((item.watchedMinutes / effectiveDur) * 100));
+      : episodeContinuePct > 0
+        ? episodeContinuePct
+        : Math.min(100, Math.round((item.watchedMinutes / effectiveDur) * 100));
+    const design4ThumbSrc =
+      isDesign4 && mode === 'continue' && nextUnwatched?.screenshotUrl
+        ? nextUnwatched.screenshotUrl
+        : resolveEffectiveMediaCoverUrl(item);
     const seasonCount = item.episodes
       ? new Set(item.episodes.map((e) => e.season)).size
       : 1;
@@ -537,17 +558,25 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
 
     return (
       <article
-        className={`mc-card-perf group bg-[#121722] border rounded-xl overflow-hidden flex flex-col justify-between transition-colors min-w-0 max-w-full ${
+        className={`mc-card-perf group ${
+          isDesign4 ? 'mc-d4-row-card rounded-2xl' : 'bg-[#121722] rounded-xl'
+        } border overflow-hidden flex flex-col justify-between transition-colors min-w-0 max-w-full ${
           selectionMode && isSelected
             ? 'border-amber-400 ring-2 ring-amber-400/60'
-            : 'border-slate-800/80 hover:border-amber-400/60'
+            : isDesign4
+              ? 'border-[#322B56]/90'
+              : 'border-slate-800/80 hover:border-amber-400/60'
         } ${
           compactWidth
             ? isTvLayout
-              ? largeDesign3Tv
-                ? 'w-[var(--app-tv-d3-card-w,18rem)] shrink-0 snap-start'
-                : 'w-[var(--app-tv-card-w,11rem)] shrink-0 snap-start'
-              : 'w-44 sm:w-56 max-w-[75vw] shrink-0 snap-start'
+              ? isDesign4
+                ? 'w-[var(--app-tv-d4-card-w,18.5rem)] shrink-0 snap-start'
+                : largeDesign3Tv
+                  ? 'w-[var(--app-tv-d3-card-w,18rem)] shrink-0 snap-start'
+                  : 'w-[var(--app-tv-card-w,11rem)] shrink-0 snap-start'
+              : isDesign4
+                ? 'w-64 sm:w-72 max-w-[82vw] shrink-0 snap-start'
+                : 'w-44 sm:w-56 max-w-[75vw] shrink-0 snap-start'
             : 'w-full'
         }`}
       >
@@ -570,10 +599,10 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
         >
           <div
             data-preserve-dark="true"
-            className="relative aspect-[3/4] overflow-hidden bg-slate-900"
+            className={`relative ${isDesign4 ? 'aspect-video' : 'aspect-[3/4]'} overflow-hidden bg-slate-900`}
           >
             <img
-              src={resolveEffectiveMediaCoverUrl(item)}
+              src={design4ThumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
               loading={prioritizeImage ? 'eager' : 'lazy'}
@@ -599,6 +628,12 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               }`}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/20 to-transparent" />
+            {isDesign4 && isFullyWatched && (
+              <span className="mc-d4-watched-pill absolute top-2.5 left-2.5 z-10 px-2.5 py-0.5 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 shadow">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Gesehen</span>
+              </span>
+            )}
 
             {selectionMode ? (
               <>
@@ -878,11 +913,28 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               </>
             )}
 
-            {isStreamable && (item.watchedMinutes > 0 || isFullyWatched) && (
-              <div className={`absolute bottom-0 inset-x-0 ${isTvLayout ? 'h-1.5' : 'h-1'} bg-slate-800`}>
+            {isStreamable && (item.watchedMinutes > 0 || pct > 0 || isFullyWatched) && (
+              <div
+                className={`absolute bottom-0 inset-x-0 ${
+                  isTvLayout ? 'h-1.5' : 'h-1'
+                } ${isDesign4 ? 'bg-[#090714]/85' : 'bg-slate-800'}`}
+              >
                 <div
-                  className={`h-full ${isFullyWatched ? 'bg-emerald-400' : 'bg-amber-400'}`}
-                  style={{ width: `${isFullyWatched ? 100 : Math.max(4, pct)}%` }}
+                  className={
+                    isDesign4
+                      ? 'h-full transition-all'
+                      : `h-full ${isFullyWatched ? 'bg-emerald-400' : 'bg-amber-400'}`
+                  }
+                  style={{
+                    width: `${isFullyWatched ? 100 : Math.max(4, pct)}%`,
+                    ...(isDesign4
+                      ? {
+                          backgroundColor: isFullyWatched
+                            ? 'var(--mc-d4-watched)'
+                            : 'var(--mc-d4-accent)',
+                        }
+                      : {}),
+                  }}
                 />
               </div>
             )}
@@ -2097,6 +2149,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   pendingDetailRequest = null,
   onConsumePendingDetailRequest,
   isDesign3 = false,
+  isDesign4 = false,
   design3CategoryColors,
   userDisplayName = '',
   offlineDownloadsCount = 0,
@@ -4868,6 +4921,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         isTvLayout={displayInfo.isTv}
         compactTv={isCompactTv}
         largeDesign3Tv={largeDesign3Tv}
+        isDesign4={isDesign4}
         prioritizeImage={prioritizeImage}
         mode={mode}
         nextUnwatched={nextUnwatched}
@@ -5032,16 +5086,26 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     return getNextUnwatchedEpisode(tvSpotlightItem) ?? tvSpotlightItem.episodes?.[0];
   }, [tvSpotlightItem, getNextUnwatchedEpisode]);
 
+  const design4HeroItem = useMemo(
+    () => tvSpotlightItem ?? movies[0] ?? series[0] ?? items[0] ?? null,
+    [tvSpotlightItem, movies, series, items]
+  );
+
+  const design4HeroEpisode = useMemo(() => {
+    if (!design4HeroItem || design4HeroItem.kind !== 'series') return undefined;
+    return getNextUnwatchedEpisode(design4HeroItem) ?? design4HeroItem.episodes?.[0];
+  }, [design4HeroItem, getNextUnwatchedEpisode]);
+
   const visibleHomeSections = useMemo(
     () =>
       normalizedOrder.filter(
         (key) =>
           !hiddenSet.has(key) &&
-          (key !== 'tv_spotlight' || (displayInfo.isTv && Boolean(tvSpotlightItem))) &&
+          (key !== 'tv_spotlight' || (!isDesign4 && displayInfo.isTv && Boolean(tvSpotlightItem))) &&
           (key !== 'quick_tiles' || isDesign3) &&
           (duckAssistantEnabled || (key !== 'ask_duck' && key !== 'recommendations'))
       ),
-    [normalizedOrder, hiddenSet, displayInfo.isTv, tvSpotlightItem, isDesign3, duckAssistantEnabled]
+    [normalizedOrder, hiddenSet, displayInfo.isTv, tvSpotlightItem, isDesign3, isDesign4, duckAssistantEnabled]
   );
   visibleHomeSectionsCountRef.current = visibleHomeSections.length;
 
@@ -7381,7 +7445,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     stageKey: string,
     isFirst = false
   ): React.ReactNode => {
-    if (!node || !displayInfo.isTv) return node;
+    if (!node || !displayInfo.isTv || isDesign4) return node;
     const minHeightClass = isFirst
       ? hasTopHomeControls
         ? 'min-h-[var(--app-tv-first-controls-section-h)]'
@@ -7810,9 +7874,110 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         ) : (
           <div
             className={
-              isCompactTv ? 'space-y-3' : displayInfo.isTv ? 'space-y-4' : 'space-y-8'
+              isDesign4
+                ? displayInfo.isTv
+                  ? 'space-y-5'
+                  : 'space-y-6'
+                : isCompactTv
+                  ? 'space-y-3'
+                  : displayInfo.isTv
+                    ? 'space-y-4'
+                    : 'space-y-8'
             }
           >
+            {isDesign4 && design4HeroItem && (() => {
+              const heroProgressMin = design4HeroItem.watchedMinutes ?? 0;
+              const heroDur = Math.max(
+                1,
+                design4HeroItem.totalDurationMinutes || (design4HeroItem.kind === 'series' ? 42 : 90)
+              );
+              const heroCanContinue =
+                Boolean(design4HeroEpisode) ||
+                (!design4HeroItem.watchedWithoutDate &&
+                  heroProgressMin > 0 &&
+                  heroProgressMin < heroDur * 0.95);
+              return (
+                <section
+                  data-dp-home-section="true"
+                  aria-label="Design 4 Hero-Empfehlung"
+                  className={`mc-d4-hero overflow-hidden grid grid-cols-1 md:grid-cols-12 items-center gap-5 ${
+                    displayInfo.isTv
+                      ? 'min-h-[var(--app-tv-d4-hero-h,280px)] p-6 lg:p-8'
+                      : 'p-5 sm:p-7'
+                  }`}
+                >
+                  <div className="md:col-span-7 lg:col-span-8 flex flex-col justify-between gap-4 min-w-0">
+                    <div className="space-y-2.5 min-w-0">
+                      <p className="text-xs sm:text-sm font-semibold text-[var(--mc-d4-watched)] tracking-wide">
+                        {design4HeroEpisode
+                          ? `Weiterschauen · Staffel ${design4HeroEpisode.season}, Folge ${design4HeroEpisode.episode}`
+                          : heroCanContinue
+                            ? `Weiterschauen · ${heroProgressMin} / ${heroDur} Min.`
+                            : 'Aktuelle Empfehlung'}
+                      </p>
+                      <h2 className="font-display font-bold text-2xl sm:text-3xl lg:text-4xl text-white tracking-tight text-balance">
+                        {design4HeroItem.title}
+                      </h2>
+                      <p className="text-xs sm:text-sm text-[#B3B0CC] tabular-nums">
+                        {getCardKindLabel(design4HeroItem.kind)} · {design4HeroItem.year}
+                        {design4HeroItem.genre ? ` · ${design4HeroItem.genre}` : ''}
+                        {design4HeroItem.fsk !== undefined ? ` · FSK ${design4HeroItem.fsk}` : ''}
+                      </p>
+                      {design4HeroItem.synopsis && (
+                        <p className="text-sm sm:text-base text-[#CFCDE3] leading-relaxed line-clamp-2 max-w-2xl">
+                          {design4HeroItem.synopsis}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => onPlayItem(design4HeroItem, design4HeroEpisode)}
+                        className={`mc-d4-accent-btn ${
+                          displayInfo.isTv ? 'min-h-[52px] px-7 py-3 text-base' : 'min-h-[44px] px-5 py-2.5 text-sm'
+                        } rounded-xl font-bold flex items-center gap-2.5 transition-opacity hover:opacity-90 whitespace-nowrap shrink-0`}
+                      >
+                        <Play className="w-5 h-5 fill-current shrink-0" />
+                        <span>{heroCanContinue ? 'Fortsetzen' : 'Abspielen'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openMediaDetail(
+                            design4HeroItem.id,
+                            design4HeroItem.kind === 'series' ? 'episodes' : 'play'
+                          )
+                        }
+                        className={`${
+                          displayInfo.isTv ? 'min-h-[52px] px-6 py-3 text-base' : 'min-h-[44px] px-5 py-2.5 text-sm'
+                        } rounded-xl bg-[#1A1630]/90 hover:bg-[#2A2350] border border-[#322B56] text-[#F1EFFA] font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
+                      >
+                        <Info className="w-5 h-5 text-[var(--mc-d4-accent)] shrink-0" />
+                        <span>Details</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="hidden md:flex md:col-span-5 lg:col-span-4 justify-end">
+                    <div className="w-full max-w-[340px] aspect-video rounded-2xl overflow-hidden border border-white/15 bg-[#090714] shadow-2xl">
+                      <img
+                        src={
+                          design4HeroEpisode?.screenshotUrl ||
+                          resolveEffectiveMediaCoverUrl(design4HeroItem)
+                        }
+                        alt={design4HeroItem.title}
+                        referrerPolicy="no-referrer"
+                        loading="eager"
+                        decoding="async"
+                        className="w-full h-full object-cover"
+                      />
+                    </div>
+                  </div>
+                </section>
+              );
+            })()}
             {mountedHomeSections.map((sectionKey) => {
               const isFirstSection = firstVisibleHomeSectionKey === sectionKey;
               if (sectionKey === 'tv_spotlight') {
@@ -8076,6 +8241,113 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 row.rowItems.length > rowLimit
                   ? row.rowItems.slice(0, rowLimit)
                   : row.rowItems;
+
+              if (isDesign4) {
+                return (
+                  <section
+                    key={row.key}
+                    data-dp-home-section="true"
+                    className={displayInfo.isTv ? 'space-y-3' : 'space-y-2.5'}
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <button
+                        type="button"
+                        data-dp-row-opener="true"
+                        onClick={() => setSelectedCategory(row.key)}
+                        className="flex items-center gap-3 text-left group min-w-0"
+                      >
+                        <span className="w-9 h-9 rounded-xl bg-[#251F3D] border border-[var(--mc-d4-accent)]/40 text-[var(--mc-d4-accent)] flex items-center justify-center shrink-0">
+                          <Icon className="w-4 h-4" />
+                        </span>
+                        <h3 className="font-display text-lg sm:text-xl font-bold text-white truncate">
+                          {row.label}
+                        </h3>
+                        <span className="text-xs font-mono text-[#B3B0CC] tabular-nums shrink-0">
+                          ({row.rowItems.length})
+                        </span>
+                      </button>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        {row.key === 'image' && row.rowItems.length > 0 && onStartPhotoSlideshow && (
+                          <button
+                            type="button"
+                            onClick={() => onStartPhotoSlideshow(row.rowItems, 0)}
+                            className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#1A1630] hover:bg-[#2A2350] border border-[#322B56] text-[var(--mc-d4-accent)] text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                          >
+                            <Images className="w-4 h-4" />
+                            <span>Diashow</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setSelectedCategory(row.key)}
+                          className="px-3 py-1.5 rounded-xl bg-[#1A1630] hover:bg-[#2A2350] border border-[#322B56] text-xs font-semibold text-[var(--mc-d4-accent)] flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
+                        >
+                          <span>Alle</span>
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {row.rowItems.length === 0 ? (
+                      <div className="min-h-[140px] p-5 rounded-2xl bg-[#1A1630] border border-[#322B56] flex items-center justify-center text-sm text-[#B3B0CC]">
+                        Keine Einträge in der Kategorie „{row.label}“ gefunden.
+                      </div>
+                    ) : (
+                      <div
+                        data-dp-row-track="true"
+                        onFocusCapture={(ev) => {
+                          if (!displayInfo.isTv || visibleRowItems.length >= row.rowItems.length) {
+                            return;
+                          }
+                          const art = (ev.target as HTMLElement | null)?.closest('article');
+                          if (!art) return;
+                          const track = ev.currentTarget;
+                          const idx = Array.prototype.indexOf.call(track.children, art);
+                          if (idx >= visibleRowItems.length - 4) {
+                            const rowKey = row.key;
+                            const nextLimit = idx + 12;
+                            window.requestAnimationFrame(() => {
+                              startTransition(() => {
+                                expandTvRowLimit(rowKey, nextLimit);
+                              });
+                            });
+                          }
+                        }}
+                        onScroll={(ev) => {
+                          if (visibleRowItems.length >= row.rowItems.length) {
+                            return;
+                          }
+                          const track = ev.currentTarget;
+                          if (track.scrollWidth - track.clientWidth - track.scrollLeft < 520) {
+                            startTransition(() => {
+                              expandTvRowLimit(row.key, visibleRowItems.length + 16);
+                            });
+                          }
+                        }}
+                        className={`relative flex overflow-x-auto snap-x ${
+                          displayInfo.isTv ? 'py-2 px-1.5 -mx-1.5 gap-5' : 'pb-3 gap-4'
+                        }`}
+                      >
+                        {visibleRowItems.map((item, cardIdx) =>
+                          renderPosterCard(
+                            item,
+                            true,
+                            row.key === 'continue' ? 'continue' : 'default',
+                            row.key === 'series'
+                              ? 'episodes'
+                              : row.key === 'continue' || row.key === 'recent'
+                                ? 'play'
+                                : 'auto',
+                            false,
+                            isAboveFoldMediaRow && cardIdx < 6
+                          )
+                        )}
+                      </div>
+                    )}
+                  </section>
+                );
+              }
 
               if (isDesign3) {
                 const isContinueLandscape = row.key === 'continue';
@@ -9761,11 +10033,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby="library-detail-title"
-            className={infoCardLayout.dialogClass}
+            className={
+              isDesign4
+                ? 'w-full max-w-[min(84rem,calc(min(100vw,var(--app-vw,100vw))-1.25rem-var(--app-safe-left,0px)-var(--app-safe-right,0px)))] max-h-[calc(min(100dvh,var(--app-vh,100dvh))-1.5rem-var(--app-top-clearance,0px)-var(--app-bottom-clearance,0px))] bg-[#0E0B1A] border border-[#322B56] rounded-[24px] shadow-2xl overflow-hidden flex flex-col box-border'
+                : infoCardLayout.dialogClass
+            }
             onClick={(e) => e.stopPropagation()}
           >
             {/* Feste Kopfzeile des Detailfensters (bleibt beim Scrollen erreichbar) */}
-            <div className="shrink-0 px-3.5 sm:px-6 py-3 border-b border-slate-800/80 bg-[#0F141E] flex items-center justify-between gap-3 min-w-0">
+            <div
+              className={`shrink-0 px-3.5 sm:px-6 py-3 border-b ${
+                isDesign4
+                  ? 'border-[#322B56] bg-[#090714]'
+                  : 'border-slate-800/80 bg-[#0F141E]'
+              } flex items-center justify-between gap-3 min-w-0`}
+            >
               <div className="min-w-0 flex-1">
                 <p className="text-[11px] font-medium text-amber-400 truncate tabular-nums">
                   {getMediaDetailBadge(selectedMedia.kind)} · {selectedMedia.year} ·{' '}
@@ -9820,14 +10102,30 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </button>
             </div>
 
-            {/* Einheitlich scrollbarer Modal-Inhalt (Info-Bereich + Cover-Wahl + Manuelle Suche + alle Folgen) */}
+            {/* Einheitlich scrollbarer Modal-Inhalt (bei Design 4 zweispaltig auf Tablet/Desktop/TV) */}
             <div
               ref={detailScrollRef}
-              className="flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain"
+              className={`flex-1 min-h-0 min-w-0 overscroll-contain ${
+                isDesign4
+                  ? 'overflow-y-auto lg:overflow-hidden lg:grid lg:grid-cols-12'
+                  : 'overflow-y-auto overflow-x-hidden'
+              }`}
             >
-              {/* Oberer Info-Bereich mit Cover & Serien-/Filminfos */}
-              <div className={`${infoCardLayout.rowClass} border-b border-slate-800/80`}>
-                <div className={infoCardLayout.coverWrapClass}>
+              {/* Oberer bzw. linker Info-Bereich mit Cover & Serien-/Filminfos */}
+              <div
+                className={
+                  isDesign4
+                    ? 'lg:col-span-5 lg:h-full lg:overflow-y-auto lg:border-r lg:border-[#322B56] flex flex-col border-b lg:border-b-0 border-[#322B56]'
+                    : `${infoCardLayout.rowClass} border-b border-slate-800/80`
+                }
+              >
+                <div
+                  className={
+                    isDesign4
+                      ? 'w-full aspect-video max-h-60 bg-[#090714] border-b border-[#322B56] overflow-hidden shrink-0'
+                      : infoCardLayout.coverWrapClass
+                  }
+                >
                   <img
                     src={resolveEffectiveMediaCoverUrl(selectedMedia)}
                     alt={selectedMedia.title}
@@ -9842,7 +10140,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         e.currentTarget.src = MISSING_MEDIA_COVER_URL;
                       }
                     }}
-                    className={infoCardLayout.coverImageClass}
+                    className={
+                      isDesign4
+                        ? 'w-full h-full object-cover'
+                        : infoCardLayout.coverImageClass
+                    }
                   />
                 </div>
 
@@ -10966,9 +11268,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </div>
             </div>
 
-            {/* Folgen-Liste für Serien auf dem NAS + Nicht verfügbare Staffeln */}
-            {selectedMedia.kind === 'series' && (
-              <div className="p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full">
+            {/* Folgen-Liste für Serien auf dem NAS + Nicht verfügbare Staffeln (Design 4: rechte Spalte) */}
+            {selectedMedia.kind === 'series' ? (
+              <div
+                className={
+                  isDesign4
+                    ? 'lg:col-span-7 lg:h-full lg:overflow-y-auto p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full'
+                    : 'p-3.5 sm:p-6 space-y-6 min-w-0 max-w-full'
+                }
+              >
                 {(selectedMedia.episodes?.length ?? 0) > 0 && (() => {
                   const activeSeasonEpisodes = (selectedMedia.episodes ?? [])
                     .filter((ep) => ep.season === activeSeason)
@@ -11113,10 +11421,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       const epDownloadKey = makeOfflineDownloadKey(selectedMedia.id, ep);
                       const epOfflineEntry = offlineDownloads[epDownloadKey];
                       const epOfflineProgress = offlineProgressMap[epDownloadKey];
+                      const epProgressPct = getSeriesEpisodeProgressPct(selectedMedia, ep);
                       return (
                         <div
                           key={`S${ep.season}E${ep.episode}`}
-                          className="p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:bg-slate-900/50 transition-colors min-w-0"
+                          className={`p-3.5 sm:p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 transition-colors min-w-0 ${
+                            isDesign4
+                              ? 'mc-d4-episode-row'
+                              : 'hover:bg-slate-900/50'
+                          }`}
                         >
                           <div className="flex flex-col sm:flex-row gap-3.5 sm:gap-4 min-w-0 flex-1">
                             {/* 16:9 Episoden-Screenshot */}
@@ -11152,6 +11465,20 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 S{String(ep.season).padStart(2, '0')}E
                                 {String(ep.episode).padStart(2, '0')}
                               </span>
+                              {isDesign4 && epProgressPct > 0 && (
+                                <div className="absolute bottom-0 inset-x-0 h-1.5 bg-[#090714]/85">
+                                  <div
+                                    className="h-full"
+                                    style={{
+                                      width: `${epProgressPct}%`,
+                                      backgroundColor:
+                                        epProgressPct >= 100
+                                          ? 'var(--mc-d4-watched)'
+                                          : 'var(--mc-d4-accent)',
+                                    }}
+                                  />
+                                </div>
+                              )}
                             </button>
 
                             {/* Titel, Status & Kurzinformation */}
@@ -11167,7 +11494,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 {ep.watched && (
                                   <span
                                     title="Bereits auf NAS gesehen"
-                                    className="inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0"
+                                    className={
+                                      isDesign4
+                                        ? 'mc-d4-watched-pill inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold shrink-0'
+                                        : 'inline-flex items-center gap-1 text-[11px] text-emerald-400 shrink-0'
+                                    }
                                   >
                                     <CheckCircle2 className="w-3.5 h-3.5" />
                                     <span>Gesehen</span>
@@ -11184,6 +11515,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                   </span>
                                 )}
                               </div>
+                              {isDesign4 && !ep.watched && epProgressPct > 0 && (
+                                <div className="flex items-center gap-2 max-w-xs">
+                                  <div className="flex-1 h-1.5 rounded-full bg-[#090714] overflow-hidden">
+                                    <div
+                                      className="h-full rounded-full"
+                                      style={{
+                                        width: `${epProgressPct}%`,
+                                        backgroundColor: 'var(--mc-d4-accent)',
+                                      }}
+                                    />
+                                  </div>
+                                  <span className="text-[11px] font-mono text-[#B3B0CC] tabular-nums">
+                                    {epProgressPct}%
+                                  </span>
+                                </div>
+                              )}
 
                               {(() => {
                                 const cleanEpSummary = getCleanEpisodeSummary(ep.summary);
@@ -11560,8 +11907,89 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   })()}
                 </div>
               </div>
-            )}
+            ) : isDesign4 ? (
+              <div className="lg:col-span-7 lg:h-full lg:overflow-y-auto p-3.5 sm:p-6 space-y-5 min-w-0 max-w-full">
+                <div className="rounded-2xl bg-[#1A1630] border border-[#322B56] p-4 sm:p-5 space-y-3">
+                  <h4 className="font-display text-sm sm:text-base font-bold text-white">
+                    Wiedergabe &amp; Medieninformationen
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="p-3 rounded-xl bg-[#0E0B1A] border border-[#322B56]">
+                      <span className="text-[#B3B0CC] block">Typ &amp; Erscheinungsjahr</span>
+                      <span className="text-white font-semibold tabular-nums">
+                        {getMediaDetailBadge(selectedMedia.kind)} · {selectedMedia.year}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#0E0B1A] border border-[#322B56]">
+                      <span className="text-[#B3B0CC] block">Laufzeit / Größe</span>
+                      <span className="text-white font-semibold tabular-nums">
+                        {selectedMedia.kind === 'image' || selectedMedia.kind === 'other'
+                          ? selectedMedia.fileSize ?? selectedMedia.fileFormat ?? 'NAS-Datei'
+                          : `${selectedMedia.totalDurationMinutes} Min.`}
+                      </span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#0E0B1A] border border-[#322B56]">
+                      <span className="text-[#B3B0CC] block">Format / Codec</span>
+                      <span className="text-white font-mono">{selectedMedia.codec}</span>
+                    </div>
+                    <div className="p-3 rounded-xl bg-[#0E0B1A] border border-[#322B56]">
+                      <span className="text-[#B3B0CC] block">Fortschritt</span>
+                      <span className="text-[var(--mc-d4-watched)] font-semibold tabular-nums">
+                        {selectedMedia.watchedWithoutDate ||
+                        (selectedMedia.totalDurationMinutes > 0 &&
+                          selectedMedia.watchedMinutes >= selectedMedia.totalDurationMinutes * 0.95)
+                          ? 'Gesehen (100 %)'
+                          : selectedMedia.watchedMinutes > 0
+                            ? `${selectedMedia.watchedMinutes} Min. angesehen`
+                            : 'Noch nicht gestartet'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : null}
             </div>
+            {isDesign4 && (
+              <div className="shrink-0 px-4 sm:px-6 py-2.5 border-t border-[#322B56] bg-[#090714] flex flex-wrap items-center justify-between gap-3 text-xs text-[#B3B0CC]">
+                <div className="flex flex-wrap items-center gap-4">
+                  <span className="inline-flex items-center gap-2">
+                    <kbd className="px-2 py-0.5 rounded-md bg-[#251F3D] border border-[var(--mc-d4-accent)]/45 text-white font-bold">
+                      OK
+                    </kbd>
+                    <span>Auswählen / Abspielen</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedMediaId(null)}
+                    className="inline-flex items-center gap-2 hover:text-white transition-colors"
+                  >
+                    <kbd className="px-2 py-0.5 rounded-md bg-[#251F3D] border border-[#322B56] text-white font-bold">
+                      Zurück
+                    </kbd>
+                    <span>Schließen</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const btn =
+                        detailScrollRef.current?.querySelector<HTMLButtonElement>(
+                          '[data-tv-detail-play="true"]'
+                        );
+                      btn?.focus();
+                    }}
+                    className="inline-flex items-center gap-2 hover:text-white transition-colors"
+                  >
+                    <kbd className="px-2 py-0.5 rounded-md bg-[#251F3D] border border-[#322B56] text-white font-bold">
+                      Menü
+                    </kbd>
+                    <span>Aktionen &amp; Optionen</span>
+                  </button>
+                </div>
+                <span className="text-[11px] text-[#B3B0CC] hidden sm:inline">
+                  D-Pad Navigation aktiv
+                </span>
+              </div>
+            )}
           </div>
         </div>
       )}
