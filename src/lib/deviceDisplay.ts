@@ -364,13 +364,13 @@ export function applyDeviceDisplayCssVars(): DisplayInsetsSnapshot {
     // TV-Fläche innerhalb der Overscan-Schutzränder an, ohne oben, unten oder seitlich abzuschneiden.
     const d3VerticalOverhead =
       snapshot.tvScaleTier === 'compact' ? 220 : snapshot.tvScaleTier === 'standard' ? 255 : 275;
-    const d3MaxPosterH = Math.max(150, Math.round((effH - d3VerticalOverhead) * 0.8));
+    const d3MaxPosterH = Math.max(150, Math.round((effH - d3VerticalOverhead) * 0.72));
     const d3WidthByHeight = Math.round(d3MaxPosterH * 0.75);
-    const d3WidthCap = Math.max(175, Math.min(440, Math.round(effW * 0.225)));
+    const d3WidthCap = Math.max(175, Math.min(300, Math.round(effW * 0.21)));
     const adaptiveD3CardW = Math.max(168, Math.min(d3WidthCap, d3WidthByHeight));
     const adaptiveD3ContinueW = Math.max(
       260,
-      Math.min(Math.round(effW * 0.39), Math.round(d3MaxPosterH * 1.14), 680)
+      Math.min(Math.round(effW * 0.34), Math.round(d3MaxPosterH * 0.98), 440)
     );
 
     // Design 4 TV (Nachtviolett): 5% sicherer Overscan-Rand, 16:9-Karten & Hero mit Blick auf Reihe 2

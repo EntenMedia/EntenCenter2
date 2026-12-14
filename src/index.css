@@ -528,6 +528,30 @@ html[data-design-variant='design3'] .mc-d3-gold-frame {
     0 12px 32px -14px color-mix(in srgb, var(--color-amber-400) 24%, rgba(0, 0, 0, 0.85));
 }
 
+html[data-design-variant='design3'][data-is-tv='true'] aside[data-app-sidebar],
+html[data-design-variant='design3'][data-is-tv='true'] header[data-app-header='true'] {
+  background: var(--mc-sidebar) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+html[data-design-variant='design3'][data-is-tv='true'] .mc-d3-nav-btn {
+  background: var(--mc-surface) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+html[data-design-variant='design3'][data-is-tv='true'] .mc-d3-nav-btn-active {
+  background: var(--color-amber-400) !important;
+  background-image: none !important;
+  box-shadow: none !important;
+}
+
+html[data-design-variant='design3'][data-is-tv='true'] .mc-d3-gold-frame {
+  border-color: rgba(251, 191, 36, 0.42);
+  box-shadow: none !important;
+}
+
 /* Freie Farbauswahl (Design 1, Design 2 & Design 3) */
 html[data-custom-theme='design1'],
 html[data-custom-theme='design2'],
@@ -670,16 +694,25 @@ html[data-is-tv='true'] #root > .min-h-screen {
   background-attachment: scroll !important;
 }
 
+html[data-is-tv='true'] .shadow,
+html[data-is-tv='true'] .shadow-sm,
 html[data-is-tv='true'] .shadow-md,
 html[data-is-tv='true'] .shadow-lg,
 html[data-is-tv='true'] .shadow-xl,
 html[data-is-tv='true'] .shadow-2xl,
 html[data-is-tv='true'] aside,
 html[data-is-tv='true'] header,
+html[data-is-tv='true'] .mc-d3-gold-frame,
+html[data-is-tv='true'] .mc-d3-nav-btn,
+html[data-is-tv='true'] .mc-d3-nav-btn-active,
 html[data-is-tv='true'] .bg-\[\#121722\],
 html[data-is-tv='true'] .bg-\[\#0F141E\],
 html[data-is-tv='true'] .bg-\[\#0B0E14\] {
   box-shadow: none !important;
+}
+
+html[data-is-tv='true'] [data-dp-row-track='true'] {
+  contain: layout style;
 }
 
 html[data-is-tv='true'] .mc-card-perf img,

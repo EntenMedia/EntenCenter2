@@ -3691,6 +3691,10 @@ export default function App() {
         return;
       }
 
+      if (e.defaultPrevented) {
+        return;
+      }
+
       if (
         isTvMode &&
         isEnter &&
@@ -3703,11 +3707,6 @@ export default function App() {
         return;
       }
 
-      if (direction && shouldThrottleSpatialRepeat(e)) {
-        e.preventDefault();
-        return;
-      }
-
       const entenRoot = document.querySelector<HTMLElement>('[data-ententheke-root="true"]');
       const allDialogs = firstDialog
         ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
@@ -3716,6 +3715,15 @@ export default function App() {
 
       // 1. If an EntenTheke-owned modal is on top, MediaLibraryView handles it cleanly
       if (topDialog && entenRoot && entenRoot.contains(topDialog)) {
+        return;
+      }
+
+      if (!topDialog && activeEl && entenRoot?.contains(activeEl)) {
+        return;
+      }
+
+      if (direction && shouldThrottleSpatialRepeat(e)) {
+        e.preventDefault();
         return;
       }
 

@@ -46,6 +46,8 @@ export function isTvRemoteBusy(idleWindowMs = 4000): boolean {
   return getMsSinceTvRemoteActivity() < idleWindowMs;
 }
 
+const throttledEventDecisions = new WeakMap<KeyboardEvent, boolean>();
+
 /**
  * Throttles held D-Pad / arrow key auto-repeat events while keeping TV response snappy
  * and preventing multi-second event backlogs on Android TV / Google TV WebViews.
@@ -54,21 +56,28 @@ export function shouldThrottleSpatialRepeat(
   e: KeyboardEvent,
   minIntervalMs?: number
 ): boolean {
+  const cached = throttledEventDecisions.get(e);
+  if (cached !== undefined) {
+    return cached;
+  }
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   if (!e.repeat) {
     lastRepeatDirection = e.key;
     lastRepeatTimestampMs = now;
     lastTvRemoteActivityMs = now;
+    throttledEventDecisions.set(e, false);
     return false;
   }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 48 : 40);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 88 : 40);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
+    throttledEventDecisions.set(e, true);
     return true;
   }
   lastRepeatDirection = e.key;
   lastRepeatTimestampMs = now;
   lastTvRemoteActivityMs = now;
+  throttledEventDecisions.set(e, false);
   return false;
 }
 
@@ -396,19 +405,48 @@ function findFastStructuralGridNeighbor(
   }
 
   const items: HTMLElement[] = [];
-  const raw = sGrid.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
   let curIdx = -1;
+  const directChildren = sGrid.children;
+  let usedDirectChildren = false;
 
-  for (let i = 0; i < raw.length; i++) {
-    const el = raw[i];
-    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-      continue;
+  if (directChildren.length > 0 && current.parentElement === sGrid) {
+    for (let i = 0; i < directChildren.length; i++) {
+      const child = directChildren[i];
+      if (!(child instanceof HTMLElement)) continue;
+      if (child.tagName === 'BUTTON' || child.tagName === 'A' || child.getAttribute('role') === 'button') {
+        usedDirectChildren = true;
+        if (
+          child.hidden ||
+          child.hasAttribute('disabled') ||
+          child.getAttribute('aria-disabled') === 'true' ||
+          child.dataset.dpSkip === 'true' ||
+          child.dataset.dpSkipBrowse === 'true'
+        ) {
+          continue;
+        }
+        if (child === current) {
+          curIdx = items.length;
+        }
+        items.push(child);
+      }
     }
-    if (isInsideLockedTvGate(el)) continue;
-    if (el === current) {
-      curIdx = items.length;
+  }
+
+  if (!usedDirectChildren || curIdx === -1) {
+    items.length = 0;
+    curIdx = -1;
+    const raw = sGrid.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
+    for (let i = 0; i < raw.length; i++) {
+      const el = raw[i];
+      if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+        continue;
+      }
+      if (isInsideLockedTvGate(el)) continue;
+      if (el === current) {
+        curIdx = items.length;
+      }
+      items.push(el);
     }
-    items.push(el);
   }
 
   if (curIdx === -1 || items.length <= 1) {
@@ -1005,8 +1043,9 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const safeVerticalPad = Math.max(24, overscanY * 2 + 12);
     const safeHeight = Math.max(120, vh - safeVerticalPad);
     const sameHomeSection = Boolean(homeSection && homeSection === lastTvCenteredSection);
-    const homeSecHeight = homeSection ? homeSection.offsetHeight : 0;
-    const homeSecTop = homeSection && !sameHomeSection ? homeSection.offsetTop : 0;
+    const homeSecRect = homeSection ? homeSection.getBoundingClientRect() : null;
+    const homeSecHeight = homeSecRect ? homeSecRect.height : 0;
+    const homeSecAbsTop = homeSecRect ? homeSecRect.top + winScrollY : 0;
 
     try {
       target.focus({ preventScroll: true });
@@ -1038,18 +1077,23 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         return;
       }
 
-      if (homeSecTop <= safeHeight * 0.45 && homeSecTop + homeSecHeight <= vh - overscanY - 6) {
+      if (homeSecAbsTop <= safeHeight * 0.45 && homeSecAbsTop + homeSecHeight <= vh - overscanY - 6) {
         if (winScrollY > 0) {
           window.scrollTo(0, 0);
         }
         lastTvCenteredScrollY = 0;
+      } else if (homeSecHeight <= safeHeight + 8) {
+        const targetScrollY = Math.max(
+          0,
+          Math.round(homeSecAbsTop + (homeSecHeight - vh) * 0.5)
+        );
+        if (Math.abs(targetScrollY - winScrollY) > 4) {
+          window.scrollTo(0, targetScrollY);
+        }
+        lastTvCenteredScrollY = targetScrollY;
       } else {
         try {
-          if (homeSecHeight <= safeHeight + 8) {
-            homeSection.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'nearest' });
-          } else {
-            scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
-          }
+          scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
         } catch {
           scrollTarget.scrollIntoView();
         }
