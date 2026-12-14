@@ -37,6 +37,23 @@ import {
   resolveNasUrl,
 } from './nasClient';
 import { parseSeriesEpisodeInfo } from './mediaGrouping';
+import {
+  BRIDGE_FAVORITES_UPDATED_AT_KEY,
+  BRIDGE_FILM_PREFS_KEY,
+  BRIDGE_SERIES_MANUAL_KEY,
+  BRIDGE_SERIES_PREFS_KEY,
+  buildEmptyFavoritesState,
+  monotonicUpdatedAtIso,
+  normalizeFavoritesDbState,
+  readActiveSyncUsername,
+  readLocalUserCanonicalDb,
+  resolveCanonicalUsername,
+  saveLocalUserCanonicalDb,
+  toBridgeFavoritesSnapshot,
+  toSafeUserKey,
+  type UserCanonicalDatabase,
+  type UserFavoritesDbState,
+} from './userDatabaseSync';
 
 let metadataSearchAuthToken: string | null = null;
 
@@ -59,11 +76,7 @@ function getEffectiveBridgeTmdbCredentials(): { apiKey?: string; readToken?: str
 }
 
 const BRIDGE_FILMSTARTS_CACHE_KEY = 'entencenter_bridge_filmstarts_v1';
-const BRIDGE_FILM_PREFS_KEY = 'entencenter_bridge_film_prefs_v1';
 const BRIDGE_SERIES_CACHE_KEY = 'entencenter_bridge_series_calendar_v1';
-const BRIDGE_SERIES_MANUAL_KEY = 'entencenter_bridge_manual_series_v1';
-const BRIDGE_SERIES_PREFS_KEY = 'entencenter_bridge_series_prefs_v1';
-const BRIDGE_FAVORITES_UPDATED_AT_KEY = 'entencenter_bridge_favorites_updated_at_v1';
 const BRIDGE_NOTIFICATIONS_KEY = 'entencenter_bridge_notifications_v1';
 const BRIDGE_ADMIN_BROADCASTS_KEY = 'entencenter_bridge_admin_broadcasts_v1';
 const BRIDGE_DISMISSED_BROADCASTS_KEY = 'entencenter_bridge_dismissed_broadcasts_v1';
@@ -80,25 +93,57 @@ export interface BridgeSyncedFavoritesSnapshot {
   filmPinned: string[];
   filmMuted: string[];
   manualSeries: CalendarRelease[];
+  manualSeriesDeletedIds?: Record<string, string>;
+  seriesAuto?: Record<string, string>;
+  filmUnpinned?: Record<string, string>;
+  seriesPinnedTs?: Record<string, string>;
+  seriesMutedTs?: Record<string, string>;
+  filmPinnedTs?: Record<string, string>;
+  filmMutedTs?: Record<string, string>;
   updatedAt: string;
 }
 
-export function readBridgeFavoritesUpdatedAt(): string | null {
+function getScopedFavoriteStorageKey(baseKey: string, username?: string | null): string {
+  const safeUser = toSafeUserKey(resolveCanonicalUsername(username, readActiveSyncUsername()));
+  return `${baseKey}_${safeUser}`;
+}
+
+export function readBridgeFavoritesUpdatedAt(username?: string | null): string | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(BRIDGE_FAVORITES_UPDATED_AT_KEY);
-    return raw && raw.trim() ? raw.trim() : null;
+    const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
+    const localDb = readLocalUserCanonicalDb(resolvedUser);
+    if (localDb?.favorites?.updatedAt) {
+      return localDb.favorites.updatedAt;
+    }
+    const scopedRaw = window.localStorage.getItem(
+      getScopedFavoriteStorageKey(BRIDGE_FAVORITES_UPDATED_AT_KEY, resolvedUser)
+    );
+    if (scopedRaw && scopedRaw.trim()) return scopedRaw.trim();
+    if (!username) {
+      const raw = window.localStorage.getItem(BRIDGE_FAVORITES_UPDATED_AT_KEY);
+      return raw && raw.trim() ? raw.trim() : null;
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-export function saveBridgeFavoritesUpdatedAt(updatedAt: string | null): void {
+export function saveBridgeFavoritesUpdatedAt(
+  updatedAt: string | null,
+  username?: string | null
+): void {
   if (typeof window === 'undefined') return;
+  const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
+  const scopedKey = getScopedFavoriteStorageKey(BRIDGE_FAVORITES_UPDATED_AT_KEY, resolvedUser);
   try {
     if (updatedAt && updatedAt.trim()) {
-      window.localStorage.setItem(BRIDGE_FAVORITES_UPDATED_AT_KEY, updatedAt.trim());
+      const clean = updatedAt.trim();
+      window.localStorage.setItem(scopedKey, clean);
+      window.localStorage.setItem(BRIDGE_FAVORITES_UPDATED_AT_KEY, clean);
     } else {
+      window.localStorage.removeItem(scopedKey);
       window.localStorage.removeItem(BRIDGE_FAVORITES_UPDATED_AT_KEY);
     }
   } catch {
@@ -106,10 +151,23 @@ export function saveBridgeFavoritesUpdatedAt(updatedAt: string | null): void {
   }
 }
 
-function readFavoritePrefs(key: string): FavoritePrefsStore {
+function readFavoritePrefs(key: string, username?: string | null): FavoritePrefsStore {
   if (typeof window === 'undefined') return { pinned: [], muted: [] };
+  const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
+  const localDb = readLocalUserCanonicalDb(resolvedUser);
+  if (localDb && localDb.revision > 0) {
+    const snap = toBridgeFavoritesSnapshot(localDb.favorites);
+    if (key === BRIDGE_SERIES_PREFS_KEY) {
+      return { pinned: snap.seriesPinned, muted: snap.seriesMuted };
+    }
+    if (key === BRIDGE_FILM_PREFS_KEY) {
+      return { pinned: snap.filmPinned, muted: snap.filmMuted };
+    }
+  }
   try {
-    const raw = window.localStorage.getItem(key);
+    const raw =
+      window.localStorage.getItem(getScopedFavoriteStorageKey(key, resolvedUser)) ??
+      (!username ? window.localStorage.getItem(key) : null);
     if (!raw) return { pinned: [], muted: [] };
     const parsed = JSON.parse(raw) as Partial<FavoritePrefsStore>;
     return {
@@ -121,13 +179,112 @@ function readFavoritePrefs(key: string): FavoritePrefsStore {
   }
 }
 
-function saveFavoritePrefs(key: string, prefs: FavoritePrefsStore): void {
+function saveFavoritePrefs(
+  key: string,
+  prefs: FavoritePrefsStore,
+  username?: string | null
+): void {
   if (typeof window === 'undefined') return;
+  const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
   try {
-    window.localStorage.setItem(key, JSON.stringify(prefs));
+    const serialized = JSON.stringify(prefs);
+    window.localStorage.setItem(getScopedFavoriteStorageKey(key, resolvedUser), serialized);
+    window.localStorage.setItem(key, serialized);
   } catch {
     // ignore storage limits
   }
+}
+
+function readWorkingFavoritesDbState(username?: string | null): {
+  resolvedUser: string;
+  localDb: UserCanonicalDatabase | null;
+  favorites: UserFavoritesDbState;
+} {
+  const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
+  const localDb = readLocalUserCanonicalDb(resolvedUser);
+  if (localDb?.favorites) {
+    return {
+      resolvedUser,
+      localDb,
+      favorites: normalizeFavoritesDbState(localDb.favorites, localDb.favorites.updatedAt),
+    };
+  }
+  const series = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY, resolvedUser);
+  const film = readFavoritePrefs(BRIDGE_FILM_PREFS_KEY, resolvedUser);
+  const manualSeries = readManualSeriesBridge(resolvedUser);
+  const updatedAt = readBridgeFavoritesUpdatedAt(resolvedUser) ?? '';
+  return {
+    resolvedUser,
+    localDb: null,
+    favorites: normalizeFavoritesDbState(
+      {
+        seriesPinned: series.pinned,
+        seriesMuted: series.muted,
+        filmPinned: film.pinned,
+        filmMuted: film.muted,
+        manualSeries,
+        updatedAt:
+          updatedAt ||
+          (series.pinned.length ||
+          series.muted.length ||
+          film.pinned.length ||
+          film.muted.length ||
+          manualSeries.length
+            ? new Date().toISOString()
+            : ''),
+      },
+      updatedAt
+    ),
+  };
+}
+
+function commitWorkingFavoritesDbState(
+  resolvedUser: string,
+  localDb: UserCanonicalDatabase | null,
+  nextFavorites: UserFavoritesDbState
+): UserFavoritesDbState {
+  const normalized = normalizeFavoritesDbState(nextFavorites, nextFavorites.updatedAt);
+  const snap = toBridgeFavoritesSnapshot(normalized);
+  saveFavoritePrefs(
+    BRIDGE_SERIES_PREFS_KEY,
+    { pinned: snap.seriesPinned, muted: snap.seriesMuted },
+    resolvedUser
+  );
+  saveFavoritePrefs(
+    BRIDGE_FILM_PREFS_KEY,
+    { pinned: snap.filmPinned, muted: snap.filmMuted },
+    resolvedUser
+  );
+  saveManualSeriesBridge(snap.manualSeries, resolvedUser);
+  saveBridgeFavoritesUpdatedAt(normalized.updatedAt || null, resolvedUser);
+  if (localDb) {
+    saveLocalUserCanonicalDb({
+      ...localDb,
+      favorites: normalized,
+      updatedAt: monotonicUpdatedAtIso(normalized.updatedAt, localDb.updatedAt),
+    });
+  }
+  return normalized;
+}
+
+export function syncBridgeFavoritesCachesFromUserDb(
+  userDb: UserCanonicalDatabase,
+  libraryItems: NasMediaItem[],
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode,
+  filmNotificationMode: FilmNotificationMode
+): {
+  calendar: { releases: CalendarRelease[]; alerts: NasNotification[] };
+  filmStarts: FilmStartsResponse | null;
+} {
+  const normalized = normalizeFavoritesDbState(
+    userDb.favorites,
+    userDb.favorites.updatedAt || userDb.updatedAt
+  );
+  commitWorkingFavoritesDbState(userDb.username, userDb, normalized);
+  return {
+    calendar: readCachedSeriesCalendarBridge(libraryItems, modeOrSettings),
+    filmStarts: readCachedFilmstartsBridge(libraryItems, filmNotificationMode),
+  };
 }
 
 export async function fetchExternalText(
@@ -1783,14 +1940,15 @@ function matchFilmOnNas(title: string, libraryItems: NasMediaItem[]): FilmStartR
   };
 }
 
-function applyFilmPrefsAndAlerts(
+export function applyFavoriteRulesToFilmStarts(
   rawReleases: FilmStartRelease[],
   libraryItems: NasMediaItem[],
   notificationMode: FilmNotificationMode
 ): { releases: FilmStartRelease[]; alerts: NasNotification[] } {
-  const prefs = readFavoritePrefs(BRIDGE_FILM_PREFS_KEY);
-  const pinnedSet = new Set(prefs.pinned.map(normalizeTitleKey));
-  const mutedSet = new Set(prefs.muted.map(normalizeTitleKey));
+  const { favorites } = readWorkingFavoritesDbState();
+  const snap = toBridgeFavoritesSnapshot(favorites);
+  const pinnedSet = new Set(snap.filmPinned.map(normalizeTitleKey));
+  const mutedSet = new Set(snap.filmMuted.map(normalizeTitleKey));
   const newAlerts: NasNotification[] = [];
   const todayIso = getTodayLocalIsoDate();
 
@@ -1844,6 +2002,14 @@ function applyFilmPrefsAndAlerts(
 
   const alerts = newAlerts.length > 0 ? appendUniqueNotifications(newAlerts) : readBridgeNotifications();
   return { releases: updated, alerts };
+}
+
+function applyFilmPrefsAndAlerts(
+  rawReleases: FilmStartRelease[],
+  libraryItems: NasMediaItem[],
+  notificationMode: FilmNotificationMode
+): { releases: FilmStartRelease[]; alerts: NasNotification[] } {
+  return applyFavoriteRulesToFilmStarts(rawReleases, libraryItems, notificationMode);
 }
 
 export function readCachedFilmstartsBridge(
@@ -2292,24 +2458,32 @@ export function toggleFilmFavoriteBridge(
   notificationMode: FilmNotificationMode
 ): FilmStartsResponse {
   const key = normalizeTitleKey(filmTitle);
-  const prefs = readFavoritePrefs(BRIDGE_FILM_PREFS_KEY);
-  const pinned = new Set(prefs.pinned);
-  const muted = new Set(prefs.muted);
+  const { resolvedUser, localDb, favorites } = readWorkingFavoritesDbState();
+  const ts = monotonicUpdatedAtIso(undefined, favorites.updatedAt);
+  const filmPinned = { ...favorites.filmPinned };
+  const filmMuted = { ...favorites.filmMuted };
+  const filmUnpinned = { ...favorites.filmUnpinned };
 
   if (action === 'pin') {
-    muted.delete(key);
-    pinned.add(key);
+    filmPinned[key] = ts;
+    delete filmMuted[key];
+    delete filmUnpinned[key];
   } else if (action === 'unpin') {
-    pinned.delete(key);
+    filmUnpinned[key] = ts;
+    delete filmPinned[key];
   } else if (action === 'mute') {
-    pinned.delete(key);
-    muted.add(key);
+    filmMuted[key] = ts;
+    delete filmPinned[key];
+    delete filmUnpinned[key];
   }
-  saveFavoritePrefs(BRIDGE_FILM_PREFS_KEY, {
-    pinned: Array.from(pinned),
-    muted: Array.from(muted),
+
+  commitWorkingFavoritesDbState(resolvedUser, localDb, {
+    ...favorites,
+    filmPinned,
+    filmMuted,
+    filmUnpinned,
+    updatedAt: ts,
   });
-  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
 
   const cached = readCachedFilmstartsBridge(libraryItems, notificationMode);
   if (cached) {
@@ -2422,10 +2596,17 @@ function mapTvMazeStatus(status?: string): SeriesProductionStatus {
   return 'returning';
 }
 
-function readManualSeriesBridge(): CalendarRelease[] {
+export function readManualSeriesBridge(username?: string | null): CalendarRelease[] {
   if (typeof window === 'undefined') return [];
+  const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
+  const localDb = readLocalUserCanonicalDb(resolvedUser);
+  if (localDb && localDb.revision > 0) {
+    return localDb.favorites.manualSeries;
+  }
   try {
-    const raw = window.localStorage.getItem(BRIDGE_SERIES_MANUAL_KEY);
+    const raw =
+      window.localStorage.getItem(getScopedFavoriteStorageKey(BRIDGE_SERIES_MANUAL_KEY, resolvedUser)) ??
+      (!username ? window.localStorage.getItem(BRIDGE_SERIES_MANUAL_KEY) : null);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as CalendarRelease[]) : [];
@@ -2434,10 +2615,16 @@ function readManualSeriesBridge(): CalendarRelease[] {
   }
 }
 
-function saveManualSeriesBridge(list: CalendarRelease[]): void {
+function saveManualSeriesBridge(list: CalendarRelease[], username?: string | null): void {
   if (typeof window === 'undefined') return;
+  const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
   try {
-    window.localStorage.setItem(BRIDGE_SERIES_MANUAL_KEY, JSON.stringify(list));
+    const serialized = JSON.stringify(list);
+    window.localStorage.setItem(
+      getScopedFavoriteStorageKey(BRIDGE_SERIES_MANUAL_KEY, resolvedUser),
+      serialized
+    );
+    window.localStorage.setItem(BRIDGE_SERIES_MANUAL_KEY, serialized);
   } catch {
     // ignore
   }
@@ -2499,19 +2686,36 @@ function normalizeCalendarScopes(
   };
 }
 
-function applySeriesPrefsAndAlerts(
+export function applyFavoriteRulesToCalendarReleases(
   rawReleases: CalendarRelease[],
   libraryItems: NasMediaItem[],
   modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
   const scopes = normalizeCalendarScopes(modeOrSettings);
-  const prefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
-  const pinnedSet = new Set(prefs.pinned.map(normalizeTitleKey));
-  const mutedSet = new Set(prefs.muted.map(normalizeTitleKey));
+  const { favorites } = readWorkingFavoritesDbState();
+  const snap = toBridgeFavoritesSnapshot(favorites);
+  const pinnedSet = new Set(snap.seriesPinned.map(normalizeTitleKey));
+  const mutedSet = new Set(snap.seriesMuted.map(normalizeTitleKey));
   const newAlerts: NasNotification[] = [];
   const todayIso = getTodayLocalIsoDate();
 
-  const updated = rawReleases
+  const manualById = new Map<string, CalendarRelease>();
+  for (const m of snap.manualSeries) {
+    if (m?.id) manualById.set(m.id, m);
+  }
+  const combinedRaw = new Map<string, CalendarRelease>();
+  for (const m of manualById.values()) {
+    combinedRaw.set(m.id, m);
+  }
+  for (const rel of rawReleases) {
+    if (!rel?.id) continue;
+    if (favorites.manualSeriesDeletedIds[rel.id]) continue;
+    if (!combinedRaw.has(rel.id)) {
+      combinedRaw.set(rel.id, rel);
+    }
+  }
+
+  const updated = Array.from(combinedRaw.values())
     .filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate))
     .map((rel) => {
       const key = normalizeTitleKey(rel.seriesTitle);
@@ -2574,6 +2778,14 @@ function applySeriesPrefsAndAlerts(
 
   const alerts = newAlerts.length > 0 ? appendUniqueNotifications(newAlerts) : readBridgeNotifications();
   return { releases: updated, alerts };
+}
+
+function applySeriesPrefsAndAlerts(
+  rawReleases: CalendarRelease[],
+  libraryItems: NasMediaItem[],
+  modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
+): { releases: CalendarRelease[]; alerts: NasNotification[] } {
+  return applyFavoriteRulesToCalendarReleases(rawReleases, libraryItems, modeOrSettings);
 }
 
 export function readCachedSeriesCalendarBridge(
@@ -3049,19 +3261,32 @@ export function addManualSeriesBridge(
     },
   };
 
+  const { resolvedUser, localDb, favorites } = readWorkingFavoritesDbState();
+  const ts = monotonicUpdatedAtIso(undefined, favorites.updatedAt);
+  const seriesPinned = { ...favorites.seriesPinned };
+  const seriesMuted = { ...favorites.seriesMuted };
+  const seriesAuto = { ...favorites.seriesAuto };
+  const manualSeriesDeletedIds = { ...favorites.manualSeriesDeletedIds };
+  delete manualSeriesDeletedIds[id];
+
   if (input.pinAsFavorite) {
-    const prefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
     const key = normalizeTitleKey(cleanTitle);
-    if (!prefs.pinned.includes(key)) {
-      prefs.pinned.push(key);
+    if (key) {
+      seriesPinned[key] = ts;
+      delete seriesMuted[key];
+      delete seriesAuto[key];
     }
-    prefs.muted = prefs.muted.filter((m) => m !== key);
-    saveFavoritePrefs(BRIDGE_SERIES_PREFS_KEY, prefs);
   }
 
-  const manualList = readManualSeriesBridge();
-  saveManualSeriesBridge([entry, ...manualList]);
-  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
+  commitWorkingFavoritesDbState(resolvedUser, localDb, {
+    ...favorites,
+    seriesPinned,
+    seriesMuted,
+    seriesAuto,
+    manualSeries: [entry, ...favorites.manualSeries.filter((r) => r.id !== id)],
+    manualSeriesDeletedIds,
+    updatedAt: ts,
+  });
   return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
@@ -3070,8 +3295,17 @@ export function deleteManualSeriesBridge(
   libraryItems: NasMediaItem[],
   modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
-  saveManualSeriesBridge(readManualSeriesBridge().filter((r) => r.id !== releaseId));
-  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
+  const { resolvedUser, localDb, favorites } = readWorkingFavoritesDbState();
+  const ts = monotonicUpdatedAtIso(undefined, favorites.updatedAt);
+  commitWorkingFavoritesDbState(resolvedUser, localDb, {
+    ...favorites,
+    manualSeries: favorites.manualSeries.filter((r) => r.id !== releaseId),
+    manualSeriesDeletedIds: {
+      ...favorites.manualSeriesDeletedIds,
+      [releaseId]: ts,
+    },
+    updatedAt: ts,
+  });
   return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
@@ -3082,39 +3316,39 @@ export function toggleSeriesFavoriteBridge(
   modeOrSettings: CalendarNotificationSettings | CalendarNotificationMode
 ): { releases: CalendarRelease[]; alerts: NasNotification[] } {
   const key = normalizeTitleKey(seriesTitle);
-  const prefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
-  const pinned = new Set(prefs.pinned);
-  const muted = new Set(prefs.muted);
+  const { resolvedUser, localDb, favorites } = readWorkingFavoritesDbState();
+  const ts = monotonicUpdatedAtIso(undefined, favorites.updatedAt);
+  const seriesPinned = { ...favorites.seriesPinned };
+  const seriesMuted = { ...favorites.seriesMuted };
+  const seriesAuto = { ...favorites.seriesAuto };
+
   if (action === 'pin') {
-    muted.delete(key);
-    pinned.add(key);
+    seriesPinned[key] = ts;
+    delete seriesMuted[key];
+    delete seriesAuto[key];
   } else if (action === 'mute') {
-    pinned.delete(key);
-    muted.add(key);
+    seriesMuted[key] = ts;
+    delete seriesPinned[key];
+    delete seriesAuto[key];
   } else {
-    pinned.delete(key);
-    muted.delete(key);
+    seriesAuto[key] = ts;
+    delete seriesPinned[key];
+    delete seriesMuted[key];
   }
-  saveFavoritePrefs(BRIDGE_SERIES_PREFS_KEY, {
-    pinned: Array.from(pinned),
-    muted: Array.from(muted),
+
+  commitWorkingFavoritesDbState(resolvedUser, localDb, {
+    ...favorites,
+    seriesPinned,
+    seriesMuted,
+    seriesAuto,
+    updatedAt: ts,
   });
-  saveBridgeFavoritesUpdatedAt(new Date().toISOString());
   return readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
 }
 
 export function readBridgeFavoritesSnapshot(): BridgeSyncedFavoritesSnapshot {
-  const seriesPrefs = readFavoritePrefs(BRIDGE_SERIES_PREFS_KEY);
-  const filmPrefs = readFavoritePrefs(BRIDGE_FILM_PREFS_KEY);
-  const manualSeries = readManualSeriesBridge();
-  return {
-    seriesPinned: seriesPrefs.pinned,
-    seriesMuted: seriesPrefs.muted,
-    filmPinned: filmPrefs.pinned,
-    filmMuted: filmPrefs.muted,
-    manualSeries,
-    updatedAt: readBridgeFavoritesUpdatedAt() ?? new Date().toISOString(),
-  };
+  const { favorites } = readWorkingFavoritesDbState();
+  return toBridgeFavoritesSnapshot(favorites);
 }
 
 export function mergeBridgeFavoritesSnapshot(
@@ -3134,20 +3368,21 @@ export function mergeBridgeFavoritesSnapshot(
       filmStarts: readCachedFilmstartsBridge(libraryItems, filmNotificationMode),
     };
   }
-  const remoteTsStr =
-    typeof remote.updatedAt === 'string' && remote.updatedAt.trim()
-      ? remote.updatedAt.trim()
-      : null;
-  const remoteTsMs = remoteTsStr ? Date.parse(remoteTsStr) : NaN;
-  const localTsStr = readBridgeFavoritesUpdatedAt();
-  const localTsMs = localTsStr ? Date.parse(localTsStr) : NaN;
+  const { resolvedUser, localDb, favorites } = readWorkingFavoritesDbState();
+  const remoteNorm = normalizeFavoritesDbState(
+    remote,
+    typeof remote.updatedAt === 'string' ? remote.updatedAt : ''
+  );
+  const remoteTsMs = remoteNorm.updatedAt ? Date.parse(remoteNorm.updatedAt) : NaN;
+  const localTsMs = favorites.updatedAt ? Date.parse(favorites.updatedAt) : NaN;
 
   const hasRemoteContent =
-    (Array.isArray(remote.seriesPinned) && remote.seriesPinned.length > 0) ||
-    (Array.isArray(remote.seriesMuted) && remote.seriesMuted.length > 0) ||
-    (Array.isArray(remote.filmPinned) && remote.filmPinned.length > 0) ||
-    (Array.isArray(remote.filmMuted) && remote.filmMuted.length > 0) ||
-    (Array.isArray(remote.manualSeries) && remote.manualSeries.length > 0);
+    Object.keys(remoteNorm.seriesPinned).length > 0 ||
+    Object.keys(remoteNorm.seriesMuted).length > 0 ||
+    Object.keys(remoteNorm.filmPinned).length > 0 ||
+    Object.keys(remoteNorm.filmMuted).length > 0 ||
+    remoteNorm.manualSeries.length > 0 ||
+    Object.keys(remoteNorm.manualSeriesDeletedIds).length > 0;
 
   const shouldApply =
     (Number.isFinite(remoteTsMs) && (!Number.isFinite(localTsMs) || remoteTsMs > localTsMs)) ||
@@ -3161,33 +3396,10 @@ export function mergeBridgeFavoritesSnapshot(
     };
   }
 
-  const normalizeKeyList = (arr: unknown): string[] =>
-    Array.isArray(arr)
-      ? Array.from(
-          new Set(
-            arr
-              .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
-              .map((v) => v.trim())
-          )
-        )
-      : [];
-
-  saveFavoritePrefs(BRIDGE_SERIES_PREFS_KEY, {
-    pinned: normalizeKeyList(remote.seriesPinned),
-    muted: normalizeKeyList(remote.seriesMuted),
-  });
-  saveFavoritePrefs(BRIDGE_FILM_PREFS_KEY, {
-    pinned: normalizeKeyList(remote.filmPinned),
-    muted: normalizeKeyList(remote.filmMuted),
-  });
-  if (Array.isArray(remote.manualSeries)) {
-    const validManual = remote.manualSeries.filter(
-      (entry): entry is CalendarRelease =>
-        Boolean(entry && typeof entry === 'object' && typeof entry.id === 'string' && typeof entry.seriesTitle === 'string')
-    );
-    saveManualSeriesBridge(validManual);
-  }
-  saveBridgeFavoritesUpdatedAt(remoteTsStr ?? new Date().toISOString());
+  const nextFavorites = remoteNorm.updatedAt
+    ? remoteNorm
+    : { ...buildEmptyFavoritesState(new Date().toISOString()), ...remoteNorm };
+  commitWorkingFavoritesDbState(resolvedUser, localDb, nextFavorites);
 
   const calendar = readCachedSeriesCalendarBridge(libraryItems, modeOrSettings);
   const filmStarts = readCachedFilmstartsBridge(libraryItems, filmNotificationMode);

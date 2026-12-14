@@ -294,32 +294,72 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun dispatchTvChannelApprovalEvent(
+        channelKey: String,
+        approved: Boolean,
+        unsupportedSystemDialog: Boolean = false,
+        reason: String? = null
+    ) {
+        val payload = JSONObject()
+            .put("channelKey", channelKey)
+            .put("approved", approved)
+            .put("unsupportedSystemDialog", unsupportedSystemDialog)
+        if (!reason.isNullOrBlank()) {
+            payload.put("reason", reason)
+        }
+        val detailJson = payload.toString()
+        if (::webView.isInitialized && !isDestroyed && !isFinishing) {
+            webView.post {
+                if (!isDestroyed && !isFinishing) {
+                    webView.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('entencenter-tv-channel-approval',{detail:$detailJson}));",
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isTvChannelBrowsableNow(channelId: Long): Boolean {
+        if (channelId <= 0L || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return runCatching {
+            contentResolver.query(
+                TvContractCompat.buildChannelUri(channelId),
+                arrayOf(TvContractCompat.Channels.COLUMN_BROWSABLE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(TvContractCompat.Channels.COLUMN_BROWSABLE)
+                    idx >= 0 && cursor.getInt(idx) == 1
+                } else {
+                    false
+                }
+            } ?: false
+        }.getOrDefault(false)
+    }
+
     private val channelBrowsableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val channelKey = pendingApprovalChannelKey
         pendingApprovalChannelKey = ""
-        val approved = result.resultCode == RESULT_OK
         if (channelKey.isNotEmpty()) {
+            val channelId = GoogleTvHomeSyncWorker.getChannelIdForKey(applicationContext, channelKey)
+            val approved = result.resultCode == RESULT_OK ||
+                (channelId != null && isTvChannelBrowsableNow(channelId))
             if (approved) {
                 GoogleTvHomeSyncWorker.clearChannelDeclined(applicationContext, channelKey)
             } else {
                 GoogleTvHomeSyncWorker.markChannelDeclined(applicationContext, channelKey)
             }
-            val detailJson = JSONObject()
-                .put("channelKey", channelKey)
-                .put("approved", approved)
-                .toString()
-            if (::webView.isInitialized && !isDestroyed && !isFinishing) {
-                webView.post {
-                    if (!isDestroyed && !isFinishing) {
-                        webView.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('entencenter-tv-channel-approval',{detail:$detailJson}));",
-                            null
-                        )
-                    }
-                }
-            }
+            dispatchTvChannelApprovalEvent(
+                channelKey = channelKey,
+                approved = approved,
+                unsupportedSystemDialog = false,
+                reason = if (approved) null else "declined_or_cancelled"
+            )
         }
     }
 
@@ -1020,16 +1060,54 @@ class MainActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         val cleanKey = channelKey.trim()
         if (cleanKey.isEmpty()) return false
-        val channelId = GoogleTvHomeSyncWorker.getChannelIdForKey(applicationContext, cleanKey) ?: return false
+        val channelId = GoogleTvHomeSyncWorker.getChannelIdForKey(applicationContext, cleanKey)
+        if (channelId == null || channelId <= 0L) {
+            mainHandler.post {
+                dispatchTvChannelApprovalEvent(
+                    channelKey = cleanKey,
+                    approved = false,
+                    unsupportedSystemDialog = true,
+                    reason = "missing_channel"
+                )
+            }
+            return false
+        }
         mainHandler.post {
-            runCatching {
-                pendingApprovalChannelKey = cleanKey
-                val intent = Intent(TvContractCompat.ACTION_REQUEST_CHANNEL_BROWSABLE).apply {
-                    putExtra(TvContractCompat.EXTRA_CHANNEL_ID, channelId)
+            val intent = Intent(TvContractCompat.ACTION_REQUEST_CHANNEL_BROWSABLE).apply {
+                putExtra(TvContractCompat.EXTRA_CHANNEL_ID, channelId)
+            }
+            val resolvedActivity = runCatching { intent.resolveActivity(packageManager) }.getOrNull()
+            if (resolvedActivity != null) {
+                runCatching {
+                    pendingApprovalChannelKey = cleanKey
+                    channelBrowsableLauncher.launch(intent)
+                }.onFailure {
+                    pendingApprovalChannelKey = ""
+                    runCatching { TvContractCompat.requestChannelBrowsable(applicationContext, channelId) }
+                    val approvedNow = isTvChannelBrowsableNow(channelId)
+                    if (approvedNow) {
+                        GoogleTvHomeSyncWorker.clearChannelDeclined(applicationContext, cleanKey)
+                    }
+                    dispatchTvChannelApprovalEvent(
+                        channelKey = cleanKey,
+                        approved = approvedNow,
+                        unsupportedSystemDialog = !approvedNow,
+                        reason = if (approvedNow) null else "launcher_unsupported"
+                    )
                 }
-                channelBrowsableLauncher.launch(intent)
-            }.onFailure {
-                pendingApprovalChannelKey = ""
+            } else {
+                // Google TV LauncherX unterstützt den System-Dialog ACTION_REQUEST_CHANNEL_BROWSABLE häufig nicht direkt
+                runCatching { TvContractCompat.requestChannelBrowsable(applicationContext, channelId) }
+                val approvedNow = isTvChannelBrowsableNow(channelId)
+                if (approvedNow) {
+                    GoogleTvHomeSyncWorker.clearChannelDeclined(applicationContext, cleanKey)
+                }
+                dispatchTvChannelApprovalEvent(
+                    channelKey = cleanKey,
+                    approved = approvedNow,
+                    unsupportedSystemDialog = !approvedNow,
+                    reason = if (approvedNow) null else "launcher_unsupported"
+                )
             }
         }
         return true
@@ -3667,6 +3745,19 @@ class MainActivity : ComponentActivity() {
         fun requestTvChannelConfirmation(channelKey: String?): Boolean {
             val clean = channelKey?.trim() ?: return false
             return requestTvChannelConfirmationInternal(clean)
+        }
+
+        @Keep
+        @JavascriptInterface
+        fun openTvLauncherHome(): Boolean {
+            return runCatching {
+                val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_HOME)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(homeIntent)
+                true
+            }.getOrDefault(false)
         }
 
         @Keep

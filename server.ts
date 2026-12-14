@@ -6734,6 +6734,7 @@ app.put('/api/nas/preferences', requireNasAuth, (req: AuthedRequest, res: Respon
   writeJsonAtomic('preferences.json', store);
   syncUserProfileDataSnapshot(username);
   bumpNasSyncRevision('preferences', username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   appendWal('USER_PREFERENCES_UPDATED', username, {
     theme: merged.theme,
     ...(merged.tvTheme ? { tvTheme: merged.tvTheme } : {}),
@@ -7906,11 +7907,12 @@ app.post('/api/nas/library/items/:id/rating', requireNasAuth, (req: AuthedReques
   );
 
   bumpNasSyncRevision('history', username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   appendWal('NAS_MEDIA_RATED', username, {
     mediaId: targetId,
     rating: requestedRating,
   });
-  broadcastNasStatus('nas:history_updated');
+  broadcastNasStatus('nas:history_updated', username);
 
   res.json({
     ok: true,
@@ -8950,7 +8952,8 @@ app.post('/api/nas/watchlist', requireNasAuth, (req: AuthedRequest, res: Respons
   }
 
   const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
-  const currentList = new Set(watchlist.users[username] ?? []);
+  const wlUserKey = resolveCaseInsensitiveUserKey(watchlist.users, username) ?? username;
+  const currentList = new Set(watchlist.users[wlUserKey] ?? []);
 
   let inWatchlist: boolean;
   if (action === 'add') {
@@ -8967,9 +8970,10 @@ app.post('/api/nas/watchlist', requireNasAuth, (req: AuthedRequest, res: Respons
     inWatchlist = true;
   }
 
-  watchlist.users[username] = Array.from(currentList);
+  watchlist.users[wlUserKey] = Array.from(currentList);
   writeJsonAtomic('watchlist.json', watchlist);
   syncUserProfileDataSnapshot(username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   if (inWatchlist) {
     recordUserAction(username, {
       type: 'watchlist_add',
@@ -8984,11 +8988,12 @@ app.post('/api/nas/watchlist', requireNasAuth, (req: AuthedRequest, res: Respons
     title: media.title,
     inWatchlist,
   });
+  broadcastNasStatus('nas:user_db_updated', username);
 
   res.json({
     mediaId,
     inWatchlist,
-    watchlistIds: watchlist.users[username],
+    watchlistIds: watchlist.users[wlUserKey],
   });
 });
 
@@ -9006,7 +9011,8 @@ app.post('/api/nas/watchlist/batch', requireNasAuth, (req: AuthedRequest, res: R
   const userFskLimit = getUserFskLimit(username);
 
   const watchlist = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
-  const currentList = new Set(watchlist.users[username] ?? []);
+  const wlUserKey = resolveCaseInsensitiveUserKey(watchlist.users, username) ?? username;
+  const currentList = new Set(watchlist.users[wlUserKey] ?? []);
 
   let addedCount = 0;
   for (const rawId of mediaIds) {
@@ -9020,14 +9026,16 @@ app.post('/api/nas/watchlist/batch', requireNasAuth, (req: AuthedRequest, res: R
     }
   }
 
-  watchlist.users[username] = Array.from(currentList);
+  watchlist.users[wlUserKey] = Array.from(currentList);
   writeJsonAtomic('watchlist.json', watchlist);
   syncUserProfileDataSnapshot(username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   appendWal('WATCHLIST_BATCH_ADDED', username, { addedCount, totalRequested: mediaIds.length });
+  broadcastNasStatus('nas:user_db_updated', username);
 
   res.json({
     addedCount,
-    watchlistIds: watchlist.users[username],
+    watchlistIds: watchlist.users[wlUserKey],
   });
 });
 
@@ -9100,7 +9108,8 @@ app.post('/api/nas/collections', requireNasAuth, (req: AuthedRequest, res: Respo
   }
 
   const store = readJsonFile<CollectionsStore>('collections.json', { users: {} });
-  const userCollections = store.users[username] ?? [];
+  const colUserKey = resolveCaseInsensitiveUserKey(store.users, username) ?? username;
+  const userCollections = store.users[colUserKey] ?? [];
 
   const newCollection: NasSavedCollectionRecord = {
     id: `col-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -9116,9 +9125,10 @@ app.post('/api/nas/collections', requireNasAuth, (req: AuthedRequest, res: Respo
     createdAt: new Date().toISOString(),
   };
 
-  store.users[username] = [newCollection, ...userCollections].slice(0, 50);
+  store.users[colUserKey] = [newCollection, ...userCollections].slice(0, 50);
   writeJsonAtomic('collections.json', store);
   syncUserProfileDataSnapshot(username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   recordUserAction(username, {
     type: 'collection_save',
     title: newCollection.title,
@@ -9130,10 +9140,11 @@ app.post('/api/nas/collections', requireNasAuth, (req: AuthedRequest, res: Respo
     title: newCollection.title,
     count: cleanMediaIds.length,
   });
+  broadcastNasStatus('nas:user_db_updated', username);
 
   res.json({
     collection: newCollection,
-    collections: filterCollectionsForUser(username, store.users[username]),
+    collections: filterCollectionsForUser(username, store.users[colUserKey]),
   });
 });
 
@@ -9141,16 +9152,22 @@ app.delete('/api/nas/collections/:id', requireNasAuth, (req: AuthedRequest, res:
   const username = req.nasUsername!;
   const collectionId = req.params.id;
   const store = readJsonFile<CollectionsStore>('collections.json', { users: {} });
-  const existing = store.users[username] ?? [];
+  const colUserKey = resolveCaseInsensitiveUserKey(store.users, username) ?? username;
+  const existing = store.users[colUserKey] ?? [];
   const next = existing.filter((c) => c.id !== collectionId);
   if (next.length === existing.length) {
     res.status(404).json({ error: 'Sammlung nicht gefunden.' });
     return;
   }
-  store.users[username] = next;
+  store.users[colUserKey] = next;
   writeJsonAtomic('collections.json', store, { allowEmptyOverwrite: true, allowShrink: true });
   syncUserProfileDataSnapshot(username);
+  assembleServerUserCanonicalDatabase(username, {
+    bumpRevision: true,
+    deletedCollectionId: collectionId,
+  });
   appendWal('DUCK_COLLECTION_DELETED', username, { id: collectionId });
+  broadcastNasStatus('nas:user_db_updated', username);
   res.json({
     collections: filterCollectionsForUser(username, next),
   });
@@ -9994,6 +10011,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   writeJsonAtomic('history.json', history);
   bumpNasSyncRevision('history', username);
   syncUserProfileDataSnapshot(username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   recordUserAction(username, {
     type: 'progress',
     mediaId: media.id,
@@ -10412,6 +10430,7 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
   writeJsonAtomic('history.json', history, { allowEmptyOverwrite: true, allowShrink: true });
   bumpNasSyncRevision('history', username);
   syncUserProfileDataSnapshot(username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   if (watched) {
     recordUserAction(username, {
       type: 'mark_watched',
@@ -10942,6 +10961,7 @@ app.post('/api/nas/calendar/favorite', requireNasAuth, (req: AuthedRequest, res:
   writeJsonAtomic('favorites.json', favs);
   syncUserProfileDataSnapshot(username);
   bumpNasSyncRevision('favorites', username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   appendWal('FAVORITE_RULE_UPDATED', username, { seriesTitle, action });
 
   const result = syncCalendarAndAlerts(username);
@@ -13835,7 +13855,8 @@ app.post('/api/nas/calendar/manual-series', requireNasAuth, (req: AuthedRequest,
     writeJsonAtomic('favorites.json', favs);
   }
 
-  bumpNasSyncRevision('favorites');
+  bumpNasSyncRevision('favorites', username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   appendWal('MANUAL_SERIES_ADDED', username, {
     title: cleanTitle,
     season: seasonNum,
@@ -13873,7 +13894,11 @@ app.delete(
     }
 
     writeJsonAtomic('calendar.json', calendar, { allowShrink: true });
-    bumpNasSyncRevision('favorites');
+    bumpNasSyncRevision('favorites', username);
+    assembleServerUserCanonicalDatabase(username, {
+      bumpRevision: true,
+      deletedManualSeriesId: releaseId,
+    });
     appendWal('MANUAL_SERIES_DELETED', username, { releaseId });
     const result = syncCalendarAndAlerts(username);
     broadcastNasStatus('nas:favorites_updated');
@@ -15752,6 +15777,7 @@ app.post('/api/nas/filmstarts/favorite', requireNasAuth, (req: AuthedRequest, re
   writeJsonAtomic('favorites.json', favs);
   syncUserProfileDataSnapshot(username);
   bumpNasSyncRevision('favorites', username);
+  assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   appendWal('FILMSTART_FAVORITE_UPDATED', username, { filmTitle: cleanTitle, action });
 
   const result = syncFilmStartAlerts(username);
@@ -19646,6 +19672,7 @@ let serverCatalogUpdatedAt = new Date().toISOString();
 const serverHistoryUpdatedAtByUser = new Map<string, string | null>();
 const serverPreferencesUpdatedAtByUser = new Map<string, string | null>();
 const serverFavoritesUpdatedAtByUser = new Map<string, string | null>();
+const serverUserDbRevisionByUser = new Map<string, number>();
 let serverGlobalFavoritesUpdatedAt: string | null = null;
 
 function getServerHistoryUpdatedAt(username?: string): string | null {
@@ -19718,6 +19745,703 @@ function bumpNasSyncRevision(
   }
 }
 
+interface ServerUserWatchlistDbState {
+  ids: string[];
+  paths: string[];
+  addedIds: Record<string, string>;
+  removedIds: Record<string, string>;
+  addedPaths: Record<string, string>;
+  removedPaths: Record<string, string>;
+  updatedAt: string;
+}
+
+interface ServerUserFavoritesDbState {
+  seriesPinned: Record<string, string>;
+  seriesMuted: Record<string, string>;
+  seriesAuto: Record<string, string>;
+  filmPinned: Record<string, string>;
+  filmMuted: Record<string, string>;
+  filmUnpinned: Record<string, string>;
+  manualSeries: CalendarReleaseRecord[];
+  manualSeriesDeletedIds: Record<string, string>;
+  updatedAt: string;
+}
+
+interface ServerUserCanonicalDatabase {
+  version: 2;
+  username: string;
+  safeUsername: string;
+  revision: number;
+  updatedAt: string;
+  lastWriterDeviceId: string;
+  preferences: UserPreferencesRecord;
+  preferencesUpdatedAt: string;
+  watchHistory: RemoteBridgeWatchRecordPayload[];
+  watchHistoryUpdatedAt: string;
+  watchlist: ServerUserWatchlistDbState;
+  favorites: ServerUserFavoritesDbState;
+  collections: NasSavedCollectionRecord[];
+  collectionsDeletedIds: Record<string, string>;
+  collectionsUpdatedAt: string;
+}
+
+function resolveCanonicalSafeUserKey(username: string): string {
+  const clean = (username || '').trim().toLowerCase().replace(/[^\w.-]/g, '_');
+  return clean || 'admin';
+}
+
+function resolveServerUserDbFilePath(username: string): string {
+  return path.join(NAS_DATA_DIR, 'users', resolveCanonicalSafeUserKey(username), 'user-db.json');
+}
+
+function readStoredServerUserDb(username: string): ServerUserCanonicalDatabase | null {
+  try {
+    const filePath = resolveServerUserDbFilePath(username);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    if (!raw.trim()) return null;
+    const parsed = JSON.parse(raw) as Partial<ServerUserCanonicalDatabase>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    return parsed as ServerUserCanonicalDatabase;
+  } catch {
+    return null;
+  }
+}
+
+function writeServerUserDbFile(username: string, db: ServerUserCanonicalDatabase): void {
+  ensureNasDataDir();
+  const filePath = resolveServerUserDbFilePath(username);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${Date.now()}.${crypto.randomBytes(3).toString('hex')}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filePath);
+}
+
+function getServerUserDbRevision(username?: string): number {
+  if (!username) return 0;
+  const userKey = username.trim().toLowerCase();
+  const cached = serverUserDbRevisionByUser.get(userKey);
+  if (typeof cached === 'number') return cached;
+  const disk = readStoredServerUserDb(username);
+  const rev = typeof disk?.revision === 'number' && disk.revision > 0 ? disk.revision : 0;
+  serverUserDbRevisionByUser.set(userKey, rev);
+  return rev;
+}
+
+function parseIsoMsServer(iso?: string | null): number {
+  if (!iso || typeof iso !== 'string') return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function mergeServerTimestampMaps(
+  a?: Record<string, string> | null,
+  b?: Record<string, string> | null
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const src of [a, b]) {
+    if (!src || typeof src !== 'object') continue;
+    for (const [k, ts] of Object.entries(src)) {
+      if (!k || typeof ts !== 'string' || !ts.trim()) continue;
+      const existingTs = out[k];
+      if (!existingTs || parseIsoMsServer(ts) > parseIsoMsServer(existingTs)) {
+        out[k] = ts;
+      }
+    }
+  }
+  return out;
+}
+
+function assembleServerUserCanonicalDatabase(
+  username: string,
+  options?: {
+    bumpRevision?: boolean;
+    deletedCollectionId?: string;
+    deletedManualSeriesId?: string;
+  }
+): ServerUserCanonicalDatabase {
+  const safeUsername = resolveCanonicalSafeUserKey(username);
+  const userKey = username.trim().toLowerCase();
+  const existingDb = readStoredServerUserDb(username);
+  const nowIso = new Date().toISOString();
+
+  const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+  const prefKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+  const prefs = sanitizePreferences(prefsStore.users[prefKey]);
+  const prefsUpdatedAt = prefs.updatedAt ?? existingDb?.preferencesUpdatedAt ?? nowIso;
+
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const catalogById = new Map(catalog.map((c) => [c.id, c]));
+  const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+  const ratingsMap = getUserRatingsMap(username);
+
+  const watchRecords: RemoteBridgeWatchRecordPayload[] = [];
+  const activeHistoryIds = new Set<string>();
+  let latestHistMs = parseIsoMsServer(existingDb?.watchHistoryUpdatedAt);
+  let latestHistIso = existingDb?.watchHistoryUpdatedAt ?? '';
+
+  for (const w of history.watches) {
+    if (w.username.trim().toLowerCase() !== userKey) continue;
+    activeHistoryIds.add(w.mediaId);
+    const cat = catalogById.get(w.mediaId);
+    const rating = ratingsMap.get(w.mediaId);
+    const snap = buildWatchHistoryMediaSnapshot(cat ?? w);
+    const updIso = w.updatedAt || w.lastWatchedAt || nowIso;
+    const updMs = parseIsoMsServer(updIso);
+    if (updMs > latestHistMs) {
+      latestHistMs = updMs;
+      latestHistIso = updIso;
+    }
+    const episodePaths = cat?.episodes
+      ?.map((ep) => ep.nasPath)
+      .filter((p): p is string => Boolean(p))
+      .slice(0, 60);
+    watchRecords.push({
+      mediaId: w.mediaId,
+      tmdbId: cat?.tmdbId ?? w.tmdbId,
+      title: w.title,
+      originalTitle: cat?.originalTitle ?? w.originalTitle,
+      mediaType: w.mediaType,
+      genre: cat?.genre ?? w.genre ?? 'Allgemein',
+      year: cat?.year ?? w.year ?? new Date().getFullYear(),
+      coverUrl: cat?.customCoverUrl || cat?.coverUrl || w.coverUrl,
+      watchedMinutes: w.watchedMinutes ?? 0,
+      episodesWatched: w.episodesWatched ?? 0,
+      ...(w.currentSeason !== undefined ? { currentSeason: w.currentSeason } : {}),
+      ...(w.currentEpisode !== undefined ? { currentEpisode: w.currentEpisode } : {}),
+      ...(w.currentEpisodeTitle ? { currentEpisodeTitle: w.currentEpisodeTitle } : {}),
+      ...(w.watchedEpisodeKeys ? { watchedEpisodeKeys: w.watchedEpisodeKeys } : {}),
+      ...(w.episodeWatches ? { episodeWatches: w.episodeWatches } : {}),
+      ...(w.watchedExternalSeasons ? { watchedExternalSeasons: w.watchedExternalSeasons } : {}),
+      timestamp: w.watchedWithoutDate ? null : (w.lastWatchedAt ?? null),
+      watchedWithoutDate: Boolean(w.watchedWithoutDate || !w.lastWatchedAt),
+      fsk: cat ? normalizeFskLimit(cat.fsk, 0) : normalizeFskLimit(w.fsk, 0),
+      deletedFromNas: !cat,
+      updatedAt: updIso,
+      nasPath: cat?.nasPath,
+      ...(episodePaths && episodePaths.length > 0 ? { episodePaths } : {}),
+      ...snap,
+      userRating: rating ? normalizeServerStarRating(rating.rating) : null,
+      userRatedAt: rating?.ratedAt ?? null,
+    });
+  }
+
+  // Keep unwatched tombstones from existingDb so multi-device deletes propagate properly
+  for (const prevRec of existingDb?.watchHistory ?? []) {
+    if (!prevRec?.mediaId || activeHistoryIds.has(prevRec.mediaId)) continue;
+    if (prevRec.unwatched) {
+      watchRecords.push(prevRec);
+    }
+  }
+
+  // Watchlist with ID + nasPath tombstones
+  const watchlistStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+  const wlKey = resolveCaseInsensitiveUserKey(watchlistStore.users, username) ?? username;
+  const currentWlIds = watchlistStore.users[wlKey] ?? [];
+  const currentWlSet = new Set(currentWlIds);
+  const prevWl = existingDb?.watchlist;
+  const addedIds: Record<string, string> = { ...(prevWl?.addedIds ?? {}) };
+  const removedIds: Record<string, string> = { ...(prevWl?.removedIds ?? {}) };
+  const addedPaths: Record<string, string> = { ...(prevWl?.addedPaths ?? {}) };
+  const removedPaths: Record<string, string> = { ...(prevWl?.removedPaths ?? {}) };
+  const currentPathSet = new Set<string>();
+
+  for (const id of currentWlIds) {
+    if (!addedIds[id] || (removedIds[id] && parseIsoMsServer(addedIds[id]) <= parseIsoMsServer(removedIds[id]))) {
+      addedIds[id] = nowIso;
+    }
+    delete removedIds[id];
+    const cat = catalogById.get(id);
+    if (cat?.nasPath) {
+      for (const pv of normalizeServerNasPathVariants(cat.nasPath)) {
+        currentPathSet.add(pv);
+        if (!addedPaths[pv] || (removedPaths[pv] && parseIsoMsServer(addedPaths[pv]) <= parseIsoMsServer(removedPaths[pv]))) {
+          addedPaths[pv] = nowIso;
+        }
+        delete removedPaths[pv];
+      }
+    }
+  }
+  for (const prevId of prevWl?.ids ?? []) {
+    if (!currentWlSet.has(prevId)) {
+      removedIds[prevId] = nowIso;
+      delete addedIds[prevId];
+      const cat = catalogById.get(prevId);
+      if (cat?.nasPath) {
+        for (const pv of normalizeServerNasPathVariants(cat.nasPath)) {
+          removedPaths[pv] = nowIso;
+          delete addedPaths[pv];
+        }
+      }
+    }
+  }
+
+  // Collections + deletion tombstones
+  const collectionsStore = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+  const colKey = resolveCaseInsensitiveUserKey(collectionsStore.users, username) ?? username;
+  const activeCollections = collectionsStore.users[colKey] ?? [];
+  const collectionsDeletedIds: Record<string, string> = {
+    ...(existingDb?.collectionsDeletedIds ?? {}),
+  };
+  if (options?.deletedCollectionId) {
+    collectionsDeletedIds[options.deletedCollectionId] = nowIso;
+  }
+  for (const col of activeCollections) {
+    if (collectionsDeletedIds[col.id]) {
+      delete collectionsDeletedIds[col.id];
+    }
+  }
+
+  // Favorites (series, films, manual series + tombstones)
+  const favStore = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+  const favKey = resolveCaseInsensitiveUserKey(favStore.users, username) ?? username;
+  const userFav = favStore.users[favKey] ?? { auto: [], manual: [], muted: [] };
+  const prevFav = existingDb?.favorites;
+  const seriesPinned: Record<string, string> = { ...(prevFav?.seriesPinned ?? {}) };
+  const seriesMuted: Record<string, string> = { ...(prevFav?.seriesMuted ?? {}) };
+  const seriesAuto: Record<string, string> = { ...(prevFav?.seriesAuto ?? {}) };
+  const filmPinned: Record<string, string> = { ...(prevFav?.filmPinned ?? {}) };
+  const filmMuted: Record<string, string> = { ...(prevFav?.filmMuted ?? {}) };
+  const filmUnpinned: Record<string, string> = { ...(prevFav?.filmUnpinned ?? {}) };
+
+  const curSeriesPinnedSet = new Set(userFav.manual ?? []);
+  const curSeriesMutedSet = new Set(userFav.muted ?? []);
+  for (const title of curSeriesPinnedSet) {
+    if (!seriesPinned[title]) seriesPinned[title] = nowIso;
+    delete seriesMuted[title];
+    delete seriesAuto[title];
+  }
+  for (const title of curSeriesMutedSet) {
+    if (!seriesMuted[title]) seriesMuted[title] = nowIso;
+    delete seriesPinned[title];
+    delete seriesAuto[title];
+  }
+  for (const oldTitle of Object.keys(seriesPinned)) {
+    if (!curSeriesPinnedSet.has(oldTitle) && !curSeriesMutedSet.has(oldTitle)) {
+      seriesAuto[oldTitle] = nowIso;
+      delete seriesPinned[oldTitle];
+    }
+  }
+  for (const oldTitle of Object.keys(seriesMuted)) {
+    if (!curSeriesMutedSet.has(oldTitle) && !curSeriesPinnedSet.has(oldTitle)) {
+      seriesAuto[oldTitle] = nowIso;
+      delete seriesMuted[oldTitle];
+    }
+  }
+
+  const curFilmPinnedSet = new Set(userFav.filmManual ?? []);
+  const curFilmMutedSet = new Set(userFav.filmMuted ?? []);
+  for (const title of curFilmPinnedSet) {
+    if (!filmPinned[title]) filmPinned[title] = nowIso;
+    delete filmMuted[title];
+    delete filmUnpinned[title];
+  }
+  for (const title of curFilmMutedSet) {
+    if (!filmMuted[title]) filmMuted[title] = nowIso;
+    delete filmPinned[title];
+    delete filmUnpinned[title];
+  }
+  for (const oldTitle of Object.keys(filmPinned)) {
+    if (!curFilmPinnedSet.has(oldTitle) && !curFilmMutedSet.has(oldTitle)) {
+      filmUnpinned[oldTitle] = nowIso;
+      delete filmPinned[oldTitle];
+    }
+  }
+  for (const oldTitle of Object.keys(filmMuted)) {
+    if (!curFilmMutedSet.has(oldTitle) && !curFilmPinnedSet.has(oldTitle)) {
+      filmUnpinned[oldTitle] = nowIso;
+      delete filmMuted[oldTitle];
+    }
+  }
+
+  const calStore = readJsonFile<CalendarStore>('calendar.json', { releases: [] });
+  const manualSeriesDeletedIds: Record<string, string> = {
+    ...(prevFav?.manualSeriesDeletedIds ?? {}),
+  };
+  if (options?.deletedManualSeriesId) {
+    manualSeriesDeletedIds[options.deletedManualSeriesId] = nowIso;
+  }
+  const manualSeries = (calStore.releases ?? []).filter(
+    (r) => typeof r.id === 'string' && r.id.startsWith('de-manual-') && !manualSeriesDeletedIds[r.id]
+  );
+
+  const prevRev = typeof existingDb?.revision === 'number' ? existingDb.revision : 0;
+  const nextRevision = options?.bumpRevision
+    ? Math.max(prevRev, getServerUserDbRevision(username)) + 1
+    : Math.max(prevRev, 1);
+
+  const assembled: ServerUserCanonicalDatabase = {
+    version: 2,
+    username,
+    safeUsername,
+    revision: nextRevision,
+    updatedAt: options?.bumpRevision ? nowIso : existingDb?.updatedAt ?? nowIso,
+    lastWriterDeviceId: 'server-nas',
+    preferences: prefs,
+    preferencesUpdatedAt: prefsUpdatedAt,
+    watchHistory: watchRecords,
+    watchHistoryUpdatedAt: latestHistIso || nowIso,
+    watchlist: {
+      ids: currentWlIds,
+      paths: Array.from(currentPathSet),
+      addedIds,
+      removedIds,
+      addedPaths,
+      removedPaths,
+      updatedAt: options?.bumpRevision ? nowIso : prevWl?.updatedAt ?? nowIso,
+    },
+    favorites: {
+      seriesPinned,
+      seriesMuted,
+      seriesAuto,
+      filmPinned,
+      filmMuted,
+      filmUnpinned,
+      manualSeries,
+      manualSeriesDeletedIds,
+      updatedAt:
+        getServerFavoritesUpdatedAt(username) ??
+        prevFav?.updatedAt ??
+        nowIso,
+    },
+    collections: activeCollections,
+    collectionsDeletedIds,
+    collectionsUpdatedAt: existingDb?.collectionsUpdatedAt ?? nowIso,
+  };
+
+  serverUserDbRevisionByUser.set(userKey, assembled.revision);
+  writeServerUserDbFile(username, assembled);
+  return assembled;
+}
+
+function mergeAndApplyClientUserDbToServer(
+  username: string,
+  clientRaw: unknown
+): ServerUserCanonicalDatabase {
+  const currentServerDb = assembleServerUserCanonicalDatabase(username, { bumpRevision: false });
+  if (!clientRaw || typeof clientRaw !== 'object') {
+    return currentServerDb;
+  }
+  const incoming = clientRaw as Partial<ServerUserCanonicalDatabase>;
+  const nowIso = new Date().toISOString();
+  const userKey = username.trim().toLowerCase();
+
+  // 1. Preferences merge (timestamp LWW)
+  const serverPrefMs = parseIsoMsServer(currentServerDb.preferencesUpdatedAt);
+  const clientPrefMs = parseIsoMsServer(
+    incoming.preferencesUpdatedAt ?? incoming.preferences?.updatedAt
+  );
+  if (incoming.preferences && clientPrefMs > serverPrefMs) {
+    const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
+    const prefKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+    prefsStore.users[prefKey] = sanitizePreferences({
+      ...incoming.preferences,
+      updatedAt: incoming.preferencesUpdatedAt ?? incoming.preferences.updatedAt ?? nowIso,
+    });
+    writeJsonAtomic('preferences.json', prefsStore);
+    bumpNasSyncRevision('preferences', username);
+  }
+
+  // 2. Watchlist merge with tombstones
+  const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const matchCatalog = buildServerCatalogMatcher(catalog);
+  const catalogById = new Map(catalog.map((c) => [c.id, c]));
+  const inWl = incoming.watchlist;
+  if (inWl && typeof inWl === 'object') {
+    const mergedAddedIds = mergeServerTimestampMaps(currentServerDb.watchlist.addedIds, inWl.addedIds);
+    const mergedRemovedIds = mergeServerTimestampMaps(
+      currentServerDb.watchlist.removedIds,
+      inWl.removedIds
+    );
+    const mergedAddedPaths = mergeServerTimestampMaps(
+      currentServerDb.watchlist.addedPaths,
+      inWl.addedPaths
+    );
+    const mergedRemovedPaths = mergeServerTimestampMaps(
+      currentServerDb.watchlist.removedPaths,
+      inWl.removedPaths
+    );
+    const nextWlIds: string[] = [];
+    for (const item of catalog) {
+      const addIdMs = parseIsoMsServer(mergedAddedIds[item.id]);
+      const remIdMs = parseIsoMsServer(mergedRemovedIds[item.id]);
+      let addPathMs = 0;
+      let remPathMs = 0;
+      for (const pv of normalizeServerNasPathVariants(item.nasPath)) {
+        addPathMs = Math.max(addPathMs, parseIsoMsServer(mergedAddedPaths[pv]));
+        remPathMs = Math.max(remPathMs, parseIsoMsServer(mergedRemovedPaths[pv]));
+      }
+      const maxAdd = Math.max(addIdMs, addPathMs);
+      const maxRem = Math.max(remIdMs, remPathMs);
+      if (maxAdd > 0 && maxAdd >= maxRem) {
+        nextWlIds.push(item.id);
+      }
+    }
+    const wlStore = readJsonFile<WatchlistStore>('watchlist.json', { users: {} });
+    const wlKey = resolveCaseInsensitiveUserKey(wlStore.users, username) ?? username;
+    wlStore.users[wlKey] = nextWlIds;
+    writeJsonAtomic('watchlist.json', wlStore, { allowEmptyOverwrite: true, allowShrink: true });
+    // Persist tombstone maps into disk user-db before reassembling
+    const disk = readStoredServerUserDb(username) ?? currentServerDb;
+    disk.watchlist = {
+      ...disk.watchlist,
+      ids: nextWlIds,
+      addedIds: mergedAddedIds,
+      removedIds: mergedRemovedIds,
+      addedPaths: mergedAddedPaths,
+      removedPaths: mergedRemovedPaths,
+      updatedAt: nowIso,
+    };
+    writeServerUserDbFile(username, disk);
+  }
+
+  // 3. Collections merge + tombstones
+  if (Array.isArray(incoming.collections) || incoming.collectionsDeletedIds) {
+    const deletedCols = mergeServerTimestampMaps(
+      currentServerDb.collectionsDeletedIds,
+      incoming.collectionsDeletedIds
+    );
+    const colMap = new Map<string, NasSavedCollectionRecord>();
+    for (const c of [...currentServerDb.collections, ...(incoming.collections ?? [])]) {
+      if (!c?.id || deletedCols[c.id]) continue;
+      if (!colMap.has(c.id)) colMap.set(c.id, c);
+    }
+    const colStore = readJsonFile<CollectionsStore>('collections.json', { users: {} });
+    const colKey = resolveCaseInsensitiveUserKey(colStore.users, username) ?? username;
+    colStore.users[colKey] = Array.from(colMap.values()).slice(0, 50);
+    writeJsonAtomic('collections.json', colStore, { allowEmptyOverwrite: true, allowShrink: true });
+    const disk = readStoredServerUserDb(username) ?? currentServerDb;
+    disk.collectionsDeletedIds = deletedCols;
+    writeServerUserDbFile(username, disk);
+  }
+
+  // 4. Favorites merge + tombstones
+  if (incoming.favorites && typeof incoming.favorites === 'object') {
+    const inFav = incoming.favorites;
+    const sPinned = mergeServerTimestampMaps(currentServerDb.favorites.seriesPinned, inFav.seriesPinned);
+    const sMuted = mergeServerTimestampMaps(currentServerDb.favorites.seriesMuted, inFav.seriesMuted);
+    const sAuto = mergeServerTimestampMaps(currentServerDb.favorites.seriesAuto, inFav.seriesAuto);
+    const allSeriesTitles = new Set([...Object.keys(sPinned), ...Object.keys(sMuted), ...Object.keys(sAuto)]);
+    const finalManual: string[] = [];
+    const finalMuted: string[] = [];
+    for (const title of allSeriesTitles) {
+      const p = parseIsoMsServer(sPinned[title]);
+      const m = parseIsoMsServer(sMuted[title]);
+      const a = parseIsoMsServer(sAuto[title]);
+      if (p >= m && p >= a && p > 0) finalManual.push(title);
+      else if (m > p && m >= a && m > 0) finalMuted.push(title);
+    }
+
+    const fPinned = mergeServerTimestampMaps(currentServerDb.favorites.filmPinned, inFav.filmPinned);
+    const fMuted = mergeServerTimestampMaps(currentServerDb.favorites.filmMuted, inFav.filmMuted);
+    const fUnpinned = mergeServerTimestampMaps(currentServerDb.favorites.filmUnpinned, inFav.filmUnpinned);
+    const allFilmTitles = new Set([...Object.keys(fPinned), ...Object.keys(fMuted), ...Object.keys(fUnpinned)]);
+    const finalFilmManual: string[] = [];
+    const finalFilmMuted: string[] = [];
+    for (const title of allFilmTitles) {
+      const p = parseIsoMsServer(fPinned[title]);
+      const m = parseIsoMsServer(fMuted[title]);
+      const u = parseIsoMsServer(fUnpinned[title]);
+      if (p >= m && p >= u && p > 0) finalFilmManual.push(title);
+      else if (m > p && m >= u && m > 0) finalFilmMuted.push(title);
+    }
+
+    const favStore = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
+    const favKey = resolveCaseInsensitiveUserKey(favStore.users, username) ?? username;
+    favStore.users[favKey] = {
+      auto: favStore.users[favKey]?.auto ?? [],
+      manual: finalManual,
+      muted: finalMuted,
+      filmManual: finalFilmManual,
+      filmMuted: finalFilmMuted,
+    };
+    writeJsonAtomic('favorites.json', favStore);
+
+    const deletedManual = mergeServerTimestampMaps(
+      currentServerDb.favorites.manualSeriesDeletedIds,
+      inFav.manualSeriesDeletedIds
+    );
+    if (Array.isArray(inFav.manualSeries)) {
+      const calStore = readJsonFile<CalendarStore>('calendar.json', { releases: [] });
+      const calMap = new Map(calStore.releases.map((r) => [r.id, r]));
+      let calChanged = false;
+      for (const r of inFav.manualSeries) {
+        if (!r?.id || !r.id.startsWith('de-manual-') || deletedManual[r.id]) continue;
+        if (!calMap.has(r.id)) {
+          calMap.set(r.id, r);
+          calChanged = true;
+        }
+      }
+      for (const delId of Object.keys(deletedManual)) {
+        if (calMap.has(delId)) {
+          calMap.delete(delId);
+          calChanged = true;
+        }
+      }
+      if (calChanged) {
+        calStore.releases = Array.from(calMap.values());
+        writeJsonAtomic('calendar.json', calStore, { allowEmptyOverwrite: true, allowShrink: true });
+      }
+    }
+
+    const disk = readStoredServerUserDb(username) ?? currentServerDb;
+    disk.favorites = {
+      seriesPinned: sPinned,
+      seriesMuted: sMuted,
+      seriesAuto: sAuto,
+      filmPinned: fPinned,
+      filmMuted: fMuted,
+      filmUnpinned: fUnpinned,
+      manualSeries: disk.favorites?.manualSeries ?? [],
+      manualSeriesDeletedIds: deletedManual,
+      updatedAt: nowIso,
+    };
+    writeServerUserDbFile(username, disk);
+    bumpNasSyncRevision('favorites', username);
+  }
+
+  // 5. WatchHistory & Ratings merge
+  if (Array.isArray(incoming.watchHistory) && incoming.watchHistory.length > 0) {
+    const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
+    const ratingsStore = readJsonFile<RatingsStore>('ratings.json', { ratings: [] });
+    const serverById = new Map<string, RemoteBridgeWatchRecordPayload>();
+    for (const r of currentServerDb.watchHistory) {
+      serverById.set(r.mediaId, r);
+    }
+    let histChanged = false;
+    let ratingsChanged = false;
+    for (const rem of incoming.watchHistory) {
+      if (!rem || (!rem.mediaId && !rem.title)) continue;
+      const matchedCat = matchCatalog(rem);
+      const effectiveId = matchedCat?.id ?? rem.mediaId;
+      if (!effectiveId) continue;
+      const localRec = serverById.get(effectiveId);
+      const { merged, changedExisting } = mergeRemoteBridgeRecordPair(localRec, {
+        ...rem,
+        mediaId: effectiveId,
+      });
+      serverById.set(effectiveId, merged);
+
+      const remRatedMs = parseIsoMsServer(rem.userRatedAt ?? rem.updatedAt);
+      const curRatingIdx = ratingsStore.ratings.findIndex(
+        (rt) => rt.username.trim().toLowerCase() === userKey && rt.mediaId === effectiveId
+      );
+      const curRating = curRatingIdx >= 0 ? ratingsStore.ratings[curRatingIdx] : undefined;
+      const curRatedMs = parseIsoMsServer(curRating?.ratedAt);
+      if (rem.userRating !== undefined && remRatedMs > curRatedMs) {
+        const normalizedR = normalizeServerStarRating(rem.userRating);
+        if (normalizedR === null) {
+          if (curRatingIdx >= 0) {
+            ratingsStore.ratings.splice(curRatingIdx, 1);
+            ratingsChanged = true;
+          }
+        } else {
+          const rec: MediaRatingRecord = {
+            username,
+            mediaId: effectiveId,
+            rating: normalizedR,
+            ratedAt: rem.userRatedAt ?? nowIso,
+            title: matchedCat?.title ?? rem.title,
+            mediaType:
+              (matchedCat?.kind ?? rem.mediaType) === 'series'
+                ? 'series'
+                : (matchedCat?.kind ?? rem.mediaType) === 'movie'
+                  ? 'movie'
+                  : undefined,
+          };
+          if (curRatingIdx >= 0) ratingsStore.ratings[curRatingIdx] = rec;
+          else ratingsStore.ratings.push(rec);
+          ratingsChanged = true;
+        }
+      }
+
+      if (changedExisting && matchedCat) {
+        const idx = history.watches.findIndex(
+          (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === effectiveId
+        );
+        if (merged.unwatched) {
+          if (idx >= 0) {
+            history.watches.splice(idx, 1);
+            histChanged = true;
+          }
+        } else {
+          const existingEntry = idx >= 0 ? history.watches[idx] : undefined;
+          const mergedEpWatches = mergeServerEpisodeWatchesMap(
+            existingEntry?.episodeWatches,
+            merged.episodeWatches
+          );
+          const watchedKeys = Array.from(
+            new Set([
+              ...(existingEntry?.watchedEpisodeKeys ?? []).map((k) => normalizeServerEpKey(k)),
+              ...(merged.watchedEpisodeKeys ?? []).map((k) => normalizeServerEpKey(k)),
+              ...Object.entries(mergedEpWatches ?? {})
+                .filter(([, ep]) => ep?.completed)
+                .map(([k, ep]) => normalizeServerEpKey(k, ep)),
+            ])
+          );
+          const catItem = catalogById.get(effectiveId) ?? matchedCat;
+          const nextEntry: WatchHistoryEntry = {
+            ...(existingEntry ?? {}),
+            username,
+            mediaId: effectiveId,
+            tmdbId: catItem.tmdbId,
+            title: catItem.title,
+            mediaType: catItem.kind,
+            genre: catItem.genre,
+            watchedMinutes: merged.watchedMinutes ?? existingEntry?.watchedMinutes ?? 0,
+            episodesWatched: Math.max(merged.episodesWatched ?? 0, watchedKeys.length),
+            currentSeason: merged.currentSeason ?? existingEntry?.currentSeason,
+            currentEpisode: merged.currentEpisode ?? existingEntry?.currentEpisode,
+            currentEpisodeTitle: merged.currentEpisodeTitle ?? existingEntry?.currentEpisodeTitle,
+            ...(watchedKeys.length > 0 ? { watchedEpisodeKeys: watchedKeys } : {}),
+            ...(mergedEpWatches ? { episodeWatches: mergedEpWatches } : {}),
+            watchedExternalSeasons:
+              merged.watchedExternalSeasons ?? existingEntry?.watchedExternalSeasons,
+            lastWatchedAt: merged.timestamp ?? existingEntry?.lastWatchedAt ?? null,
+            watchedWithoutDate: Boolean(merged.watchedWithoutDate && !merged.timestamp),
+            updatedAt: merged.updatedAt || nowIso,
+            year: catItem.year,
+            coverKey: catItem.coverKey,
+            coverUrl: catItem.customCoverUrl || catItem.coverUrl || merged.coverUrl,
+            fsk: normalizeFskLimit(catItem.fsk, 0),
+            ...buildWatchHistoryMediaSnapshot(catItem),
+          };
+          if (idx >= 0) history.watches[idx] = nextEntry;
+          else history.watches.push(nextEntry);
+          histChanged = true;
+        }
+      }
+    }
+    if (histChanged) {
+      writeJsonAtomic('history.json', history, { allowEmptyOverwrite: true, allowShrink: true });
+      bumpNasSyncRevision('history', username);
+    }
+    if (ratingsChanged) {
+      writeJsonAtomic('ratings.json', ratingsStore, { allowEmptyOverwrite: true, allowShrink: true });
+      bumpNasSyncRevision('history', username);
+    }
+  }
+
+  syncUserProfileDataSnapshot(username);
+  const finalDb = assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
+  broadcastNasStatus('nas:user_db_updated', username);
+  return finalDb;
+}
+
+app.get('/api/nas/user-db', requireNasAuth, async (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  await syncPhysicalNasToServerIfConfigured(username).catch(() => false);
+  const db = assembleServerUserCanonicalDatabase(username, { bumpRevision: false });
+  res.json(db);
+});
+
+app.put('/api/nas/user-db', requireNasAuth, (req: AuthedRequest, res: Response) => {
+  const username = req.nasUsername!;
+  const merged = mergeAndApplyClientUserDbToServer(username, req.body);
+  void syncServerWatchHistoryToPhysicalNas(username).catch(() => null);
+  res.json(merged);
+});
+
 function buildNasStatusPayload(username?: string) {
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
@@ -19735,6 +20459,7 @@ function buildNasStatusPayload(username?: string) {
     historyUpdatedAt: getServerHistoryUpdatedAt(username),
     preferencesUpdatedAt: getServerPreferencesUpdatedAt(username),
     favoritesUpdatedAt: getServerFavoritesUpdatedAt(username),
+    userDbRevision: getServerUserDbRevision(username),
     syncMode: settings.syncMode,
     lastScanTimestamp: settings.lastScanTimestamp,
     userDataStorageMode: settings.userDataStorage?.mode ?? 'nas',
@@ -25352,6 +26077,7 @@ async function syncServerWatchHistoryToPhysicalNas(
     const safeBridgeUser = userKey.replace(/[^\w.-]/g, '_') || 'admin';
     const historyFilePath = `${target.backendPath}/config/watch-history-${safeBridgeUser}.json`;
     const walFilePath = `${target.backendPath}/wal/watch-state.json`;
+    const userDbFilePath = `${target.backendPath}/users/${safeBridgeUser}/user-db.json`;
 
     const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
     const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
@@ -25397,11 +26123,31 @@ async function syncServerWatchHistoryToPhysicalNas(
       });
     }
 
-    // Remote Watch-History UND WAL-Events parallel vom physischen NAS lesen und zusammenführen
-    const [remoteRes, existingWalRes] = await Promise.all([
+    // Remote Watch-History, WAL-Events UND kanonische User-DB parallel vom physischen NAS lesen und zusammenführen
+    const [remoteRes, existingWalRes, remoteUserDbRes] = await Promise.all([
       readPhysicalNasFileHelper(target, historyFilePath).catch(() => null),
       readPhysicalNasFileHelper(target, walFilePath).catch(() => null),
+      readPhysicalNasFileHelper(target, userDbFilePath).catch(() => null),
     ]);
+
+    if (remoteUserDbRes?.ok && remoteUserDbRes.content) {
+      try {
+        const parsedRemoteDb = JSON.parse(remoteUserDbRes.content) as Partial<ServerUserCanonicalDatabase>;
+        if (parsedRemoteDb && typeof parsedRemoteDb === 'object') {
+          const currentLocalDb = assembleServerUserCanonicalDatabase(username, { bumpRevision: false });
+          const isSameServerSnapshot =
+            parsedRemoteDb.lastWriterDeviceId === 'server-nas' &&
+            parsedRemoteDb.revision === currentLocalDb.revision &&
+            parsedRemoteDb.updatedAt === currentLocalDb.updatedAt;
+          if (!isSameServerSnapshot) {
+            mergeAndApplyClientUserDbToServer(username, parsedRemoteDb);
+            pulledChanges = true;
+          }
+        }
+      } catch {
+        // Ungültige Remote-User-DB ignorieren
+      }
+    }
 
     const incomingCandidates: RemoteBridgeWatchRecordPayload[] = [];
     if (remoteRes?.ok && remoteRes.content) {
@@ -25557,7 +26303,9 @@ async function syncServerWatchHistoryToPhysicalNas(
         writeJsonAtomic('history.json', freshHistory, { allowEmptyOverwrite: true, allowShrink: true });
         bumpNasSyncRevision('history', username);
         syncUserProfileDataSnapshot(username);
+        assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
         broadcastNasStatus('nas:history_updated', username);
+        broadcastNasStatus('nas:user_db_updated', username);
       }
     }
 
@@ -25568,6 +26316,13 @@ async function syncServerWatchHistoryToPhysicalNas(
 
     const mergedList = Array.from(serverRecords.values());
     await writePhysicalNasFileHelper(target, historyFilePath, JSON.stringify(mergedList, null, 2)).catch(() => null);
+
+    const canonicalUserDb = assembleServerUserCanonicalDatabase(username, { bumpRevision: false });
+    await writePhysicalNasFileHelper(
+      target,
+      userDbFilePath,
+      JSON.stringify(canonicalUserDb, null, 2)
+    ).catch(() => null);
 
     if (walEvent) {
       const latestRecord = serverRecords.get(String(walEvent.mediaId || ''));
@@ -25623,13 +26378,15 @@ interface BridgeSyncRelayEvent {
     | 'bridge:watch_updated'
     | 'bridge:catalog_updated'
     | 'bridge:preferences_updated'
-    | 'bridge:favorites_updated';
+    | 'bridge:favorites_updated'
+    | 'bridge:user_db_updated';
   roomKey: string;
   senderDeviceId: string;
   mediaId?: string;
   nasPath?: string;
   title?: string;
   kind?: string;
+  revision?: number;
   updatedAt: string;
   historyRecord?: Record<string, unknown>;
   walEvent?: Record<string, unknown>;
@@ -25699,7 +26456,8 @@ app.post('/api/nas/bridge-sync/notify', (req: Request, res: Response) => {
   const eventType =
     body.event.type === 'bridge:catalog_updated' ||
     body.event.type === 'bridge:preferences_updated' ||
-    body.event.type === 'bridge:favorites_updated'
+    body.event.type === 'bridge:favorites_updated' ||
+    body.event.type === 'bridge:user_db_updated'
       ? body.event.type
       : 'bridge:watch_updated';
   const deliveredCount = publishBridgeSyncEvent({
@@ -25711,6 +26469,7 @@ app.post('/api/nas/bridge-sync/notify', (req: Request, res: Response) => {
     nasPath: typeof body.event.nasPath === 'string' ? body.event.nasPath : undefined,
     title: typeof body.event.title === 'string' ? body.event.title : undefined,
     kind: typeof body.event.kind === 'string' ? body.event.kind : undefined,
+    revision: typeof body.event.revision === 'number' ? body.event.revision : undefined,
     updatedAt:
       typeof body.event.updatedAt === 'string' ? body.event.updatedAt : new Date().toISOString(),
     historyRecord:
@@ -30765,6 +31524,7 @@ async function startServer() {
             '';
           if (!roomKey) return;
           const eventType =
+            msg.event.type === 'bridge:user_db_updated' ||
             msg.event.type === 'bridge:catalog_updated' ||
             msg.event.type === 'bridge:preferences_updated' ||
             msg.event.type === 'bridge:favorites_updated'
@@ -30778,6 +31538,7 @@ async function startServer() {
               (typeof msg.event.senderDeviceId === 'string' && msg.event.senderDeviceId) ||
               reg?.deviceId ||
               '',
+            revision: typeof msg.event.revision === 'number' ? msg.event.revision : undefined,
             mediaId: typeof msg.event.mediaId === 'string' ? msg.event.mediaId : undefined,
             nasPath: typeof msg.event.nasPath === 'string' ? msg.event.nasPath : undefined,
             title: typeof msg.event.title === 'string' ? msg.event.title : undefined,

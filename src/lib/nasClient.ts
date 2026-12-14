@@ -55,6 +55,7 @@ import type {
 } from '../types/marcente';
 import { normalizeMediaStarRating } from '../types/marcente';
 import { classifyMediaKind, groupAndNormalizeNasCatalog } from './mediaGrouping';
+import type { UserCanonicalDatabase, UserWatchlistDbState } from './userDatabaseSync';
 
 const NAS_BASE_URL_STORAGE_KEY = 'entencenter_nas_base_url';
 const NAS_SHARED_CERT_STORAGE_KEY = 'entencenter_nas_shared_cert';
@@ -272,6 +273,7 @@ interface AndroidBridgeWindow extends Window {
     syncTvHomeChannels?: (payloadJson: string) => boolean;
     getTvHomeChannelsStatus?: () => string;
     requestTvChannelConfirmation?: (channelKey: string) => boolean;
+    openTvLauncherHome?: () => boolean;
     syncAndroidWidgets?: (payloadJson: string) => boolean;
     copyToClipboard?: (text: string, label?: string) => boolean;
     consumePendingDeepLinkMediaId?: () => string;
@@ -2869,7 +2871,7 @@ export function saveLocalProvisionedBackendFolder(
   }
 }
 
-function normalizeClientNasPath(rawPath?: string): string {
+export function normalizeClientNasPath(rawPath?: string): string {
   const cleaned = (rawPath ?? '/').trim().replace(/\\/g, '/').replace(/\/+/g, '/');
   if (!cleaned || cleaned === '/') return '/';
   const withLead = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
@@ -5014,7 +5016,7 @@ function getBridgeHistoryRecordRichnessScore(rec: BridgeWatchHistoryRecord): num
   );
 }
 
-function buildNasPathMatchVariants(rawPath?: string | null): string[] {
+export function buildNasPathMatchVariants(rawPath?: string | null): string[] {
   const norm = normalizeNasScanComparisonPath(rawPath);
   if (!norm) return [];
   const variants = new Set<string>([norm]);
@@ -6005,6 +6007,8 @@ export function reconcileLocalBridgeCatalogWithRemote(
   options?: {
     skipLocalPersist?: boolean;
     remoteHistory?: BridgeWatchHistoryRecord[] | null;
+    watchlistState?: UserWatchlistDbState | null;
+    authoritativeRemoteCatalog?: boolean;
   }
 ): NasMediaItem[] {
   const localCatalog = readLocalBridgeCatalog();
@@ -6104,14 +6108,27 @@ export function reconcileLocalBridgeCatalogWithRemote(
       (localWatchTs > remoteWatchTs ||
         (isBridgeMediaItemWatched(localMatch) && !isBridgeMediaItemWatched(remoteItem)));
 
-    const mergedRating =
-      normalizeMediaStarRating(localMatch.userRating) !== null
-        ? normalizeMediaStarRating(localMatch.userRating)
-        : normalizeMediaStarRating(remoteItem.userRating);
-    const mergedRatedAt =
-      normalizeMediaStarRating(localMatch.userRating) !== null
-        ? (localMatch.userRatedAt ?? remoteItem.userRatedAt ?? null)
-        : (remoteItem.userRatedAt ?? null);
+    const localRating = normalizeMediaStarRating(localMatch.userRating);
+    const remoteRating = normalizeMediaStarRating(remoteItem.userRating);
+    const localRatingTs = localMatch.userRatedAt ? Date.parse(localMatch.userRatedAt) || 0 : 0;
+    const remoteRatingTs = remoteItem.userRatedAt ? Date.parse(remoteItem.userRatedAt) || 0 : 0;
+    let mergedRating: MediaStarRating | null = null;
+    let mergedRatedAt: string | null = null;
+    if (localRating !== null && remoteRating !== null) {
+      if (remoteRatingTs > localRatingTs || (remoteRatingTs === localRatingTs && remoteRatingTs > 0)) {
+        mergedRating = remoteRating;
+        mergedRatedAt = remoteItem.userRatedAt ?? localMatch.userRatedAt ?? null;
+      } else {
+        mergedRating = localRating;
+        mergedRatedAt = localMatch.userRatedAt ?? remoteItem.userRatedAt ?? null;
+      }
+    } else if (remoteRating !== null) {
+      mergedRating = remoteRating;
+      mergedRatedAt = remoteItem.userRatedAt ?? null;
+    } else if (localRating !== null) {
+      mergedRating = localRating;
+      mergedRatedAt = localMatch.userRatedAt ?? null;
+    }
 
     const metadataFields = preferLocalMetadata
       ? {
@@ -6186,10 +6203,56 @@ export function reconcileLocalBridgeCatalogWithRemote(
       };
     }
 
+    const resolveReconciledWatchlist = (): boolean => {
+      const wl = options?.watchlistState;
+      if (wl) {
+        let bestAddMs = wl.addedIds?.[remoteItem.id] ? Date.parse(wl.addedIds[remoteItem.id]) || 0 : 0;
+        let bestRemMs = wl.removedIds?.[remoteItem.id] ? Date.parse(wl.removedIds[remoteItem.id]) || 0 : 0;
+        const pathVariants = [
+          ...buildNasPathMatchVariants(remoteItem.nasPath),
+          ...buildNasPathMatchVariants(localMatch.nasPath),
+        ];
+        for (const variant of pathVariants) {
+          const pAdd = wl.addedPaths?.[variant] ? Date.parse(wl.addedPaths[variant]) || 0 : 0;
+          if (pAdd > bestAddMs) bestAddMs = pAdd;
+          const pRem = wl.removedPaths?.[variant] ? Date.parse(wl.removedPaths[variant]) || 0 : 0;
+          if (pRem > bestRemMs) bestRemMs = pRem;
+        }
+        if (wl.removedIds?.[localMatch.id]) {
+          const lRem = Date.parse(wl.removedIds[localMatch.id]) || 0;
+          if (lRem > bestRemMs) bestRemMs = lRem;
+        }
+        if (wl.addedIds?.[localMatch.id]) {
+          const lAdd = Date.parse(wl.addedIds[localMatch.id]) || 0;
+          if (lAdd > bestAddMs) bestAddMs = lAdd;
+        }
+        if (bestAddMs > 0 || bestRemMs > 0) {
+          return bestAddMs > bestRemMs;
+        }
+        if (wl.ids?.includes(remoteItem.id) || wl.ids?.includes(localMatch.id)) {
+          return true;
+        }
+        if (pathVariants.some((p) => wl.paths?.includes(p))) {
+          return true;
+        }
+        const hasExplicitState =
+          Boolean(wl.updatedAt) ||
+          (wl.ids?.length ?? 0) > 0 ||
+          (wl.paths?.length ?? 0) > 0 ||
+          Object.keys(wl.removedIds ?? {}).length > 0 ||
+          Object.keys(wl.removedPaths ?? {}).length > 0;
+        if (hasExplicitState) return false;
+      }
+      if (options?.authoritativeRemoteCatalog || remoteHasNewerWatchState) {
+        return Boolean(remoteItem.inWatchlist);
+      }
+      return Boolean(remoteItem.inWatchlist || localMatch.inWatchlist);
+    };
+
     return {
       ...remoteItem,
       ...metadataFields,
-      inWatchlist: Boolean(remoteItem.inWatchlist || localMatch.inWatchlist),
+      inWatchlist: resolveReconciledWatchlist(),
       episodes: mergedEpisodes,
       ...(mergedEpisodeWatches ? { episodeWatches: mergedEpisodeWatches } : {}),
       ...(mergedRating !== null
@@ -7013,6 +7076,8 @@ export interface NasBackendDiscoveryResult {
   watchHistory?: BridgeWatchHistoryRecord[] | null;
   watchHistoryRaw?: string | null;
   walRaw?: string | null;
+  userDb?: UserCanonicalDatabase | null;
+  userDbRaw?: string | null;
   verifiedFiles: string[];
 }
 
@@ -7052,81 +7117,38 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     }
   };
 
+  let bestResult: (NasBackendDiscoveryResult & { score: number }) | null = null;
+
   for (const root of candidates) {
-    const [manifest, profilePrimary, nasConn] = await Promise.all([
+    const [
+      manifest,
+      profilePrimary,
+      nasConn,
+      scanCfg,
+      pathCfg,
+      tmdbCfg,
+      catalog,
+      histRawPrimary,
+      walRaw,
+      userDbRawPrimary,
+    ] = await Promise.all([
       tryReadJson<Record<string, unknown>>(`${root}/entencenter-backend.json`),
       tryReadJson<Record<string, unknown>>(`${root}/profiles/${safeUser}.json`),
       tryReadJson<Record<string, unknown>>(`${root}/config/nas-connection.json`),
-    ]);
-    const profile =
-      profilePrimary ??
-      (legacySafeUser !== safeUser
-        ? await tryReadJson<Record<string, unknown>>(`${root}/profiles/${legacySafeUser}.json`)
-        : null);
-
-    if (!manifest && !profile && !nasConn) {
-      // Prüfe zusätzlich ob wenigstens config/catalog.json, watch-history, wal/watch-state oder config-Dateien dort liegen
-      const [catCheck, scanCheck, tmdbCheck, histRawCheck, walRawCheck] = await Promise.all([
-        tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
-        tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
-        tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`),
-        tryReadRaw(`${root}/config/watch-history-${safeUser}.json`),
-        tryReadRaw(`${root}/wal/watch-state.json`),
-      ]);
-      let effectiveHistRaw = histRawCheck;
-      if (!effectiveHistRaw && legacySafeUser !== safeUser) {
-        effectiveHistRaw = await tryReadRaw(`${root}/config/watch-history-${legacySafeUser}.json`);
-      }
-      let histCheck: BridgeWatchHistoryRecord[] | null = null;
-      if (effectiveHistRaw) {
-        try {
-          const parsed = JSON.parse(effectiveHistRaw) as BridgeWatchHistoryRecord[];
-          if (Array.isArray(parsed)) histCheck = parsed;
-        } catch {
-          histCheck = null;
-        }
-      }
-      if (!catCheck && !scanCheck && !tmdbCheck && !histCheck && !walRawCheck) {
-        continue;
-      }
-      const pathCfg = await tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`);
-      if (tmdbCheck && (tmdbCheck.apiKey || tmdbCheck.readToken)) {
-        saveLocalBridgeTmdbConfig(tmdbCheck);
-      }
-      return {
-        found: true,
-        backendPath: root,
-        hasProfile: false,
-        hasManifest: false,
-        hasConfig: Boolean(scanCheck || pathCfg || tmdbCheck || histCheck || walRawCheck),
-        profile: null,
-        nasConnection: null,
-        scanFolderSettings: scanCheck,
-        pathSettings: pathCfg,
-        tmdbConfig: tmdbCheck,
-        catalog: Array.isArray(catCheck) ? catCheck : null,
-        watchHistory: histCheck,
-        watchHistoryRaw: effectiveHistRaw,
-        walRaw: walRawCheck,
-        verifiedFiles: [
-          ...(catCheck ? [`${root}/config/catalog.json`] : []),
-          ...(scanCheck ? [`${root}/config/scan-folders.json`] : []),
-          ...(pathCfg ? [`${root}/config/path-settings.json`] : []),
-          ...(tmdbCheck ? [`${root}/config/tmdb-config.json`] : []),
-          ...(histCheck ? [`${root}/config/watch-history-${safeUser}.json`] : []),
-          ...(walRawCheck ? [`${root}/wal/watch-state.json`] : []),
-        ],
-      };
-    }
-
-    const [scanCfg, pathCfg, tmdbCfg, catalog, histRawPrimary, walRaw] = await Promise.all([
       tryReadJson<NasScanFolderSettings>(`${root}/config/scan-folders.json`),
       tryReadJson<AdminNasPathSettings>(`${root}/config/path-settings.json`),
       tryReadJson<NasBridgeTmdbConfigPayload>(`${root}/config/tmdb-config.json`),
       tryReadJson<NasMediaItem[]>(`${root}/config/catalog.json`),
       tryReadRaw(`${root}/config/watch-history-${safeUser}.json`),
       tryReadRaw(`${root}/wal/watch-state.json`),
+      tryReadRaw(`${root}/users/${safeUser}/user-db.json`),
     ]);
+
+    const profile =
+      profilePrimary ??
+      (legacySafeUser !== safeUser
+        ? await tryReadJson<Record<string, unknown>>(`${root}/profiles/${legacySafeUser}.json`)
+        : null);
 
     let effectiveHistRaw = histRawPrimary;
     if (!effectiveHistRaw && legacySafeUser !== safeUser) {
@@ -7142,11 +7164,40 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
       }
     }
 
-    if (tmdbCfg && (tmdbCfg.apiKey || tmdbCfg.readToken)) {
-      saveLocalBridgeTmdbConfig(tmdbCfg);
+    let effectiveUserDbRaw = userDbRawPrimary;
+    if (!effectiveUserDbRaw && legacySafeUser !== safeUser) {
+      effectiveUserDbRaw = await tryReadRaw(`${root}/users/${legacySafeUser}/user-db.json`);
+    }
+    let userDb: UserCanonicalDatabase | null = null;
+    if (effectiveUserDbRaw) {
+      try {
+        const parsedDb = JSON.parse(effectiveUserDbRaw) as UserCanonicalDatabase;
+        if (parsedDb && typeof parsedDb === 'object') {
+          userDb = parsedDb;
+        }
+      } catch {
+        userDb = null;
+      }
+    }
+
+    const foundSomething = Boolean(
+      manifest ||
+        profile ||
+        nasConn ||
+        scanCfg ||
+        pathCfg ||
+        tmdbCfg ||
+        catalog ||
+        watchHistory ||
+        walRaw ||
+        userDb
+    );
+    if (!foundSomething) {
+      continue;
     }
 
     const verifiedFiles: string[] = [];
+    if (userDb) verifiedFiles.push(`${root}/users/${safeUser}/user-db.json`);
     if (manifest) verifiedFiles.push(`${root}/entencenter-backend.json`);
     if (profile) verifiedFiles.push(`${root}/profiles/${safeUser}.json`);
     if (nasConn) verifiedFiles.push(`${root}/config/nas-connection.json`);
@@ -7157,12 +7208,26 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     if (watchHistory) verifiedFiles.push(`${root}/config/watch-history-${safeUser}.json`);
     if (walRaw) verifiedFiles.push(`${root}/wal/watch-state.json`);
 
-    return {
+    const userDbRev = typeof userDb?.revision === 'number' ? userDb.revision : 0;
+    const score =
+      (userDb ? 100000 + userDbRev * 100 : 0) +
+      (profile ? 2000 : 0) +
+      (manifest ? 1500 : 0) +
+      (Array.isArray(catalog) ? 800 + Math.min(200, catalog.length) : 0) +
+      (watchHistory && watchHistory.length > 0 ? 600 : 0) +
+      (nasConn ? 300 : 0) +
+      (scanCfg ? 200 : 0) +
+      (pathCfg ? 150 : 0) +
+      (tmdbCfg ? 150 : 0) +
+      (walRaw ? 100 : 0);
+
+    const candidateResult: NasBackendDiscoveryResult & { score: number } = {
+      score,
       found: true,
       backendPath: root,
       hasProfile: Boolean(profile),
       hasManifest: Boolean(manifest),
-      hasConfig: Boolean(nasConn || scanCfg || pathCfg || tmdbCfg),
+      hasConfig: Boolean(nasConn || scanCfg || pathCfg || tmdbCfg || watchHistory || walRaw || userDb),
       profile,
       nasConnection: nasConn,
       scanFolderSettings: scanCfg,
@@ -7172,8 +7237,22 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
       watchHistory,
       watchHistoryRaw: effectiveHistRaw,
       walRaw,
+      userDb,
+      userDbRaw: effectiveUserDbRaw,
       verifiedFiles,
     };
+
+    if (!bestResult || candidateResult.score > bestResult.score) {
+      bestResult = candidateResult;
+    }
+  }
+
+  if (bestResult) {
+    if (bestResult.tmdbConfig && (bestResult.tmdbConfig.apiKey || bestResult.tmdbConfig.readToken)) {
+      saveLocalBridgeTmdbConfig(bestResult.tmdbConfig);
+    }
+    const { score: _omitScore, ...cleanResult } = bestResult;
+    return cleanResult;
   }
 
   return {
@@ -7191,6 +7270,8 @@ export async function discoverAndHydrateBackendFromNasBridge(options: {
     watchHistory: null,
     watchHistoryRaw: null,
     walRaw: null,
+    userDb: null,
+    userDbRaw: null,
     verifiedFiles: [],
   };
 }
@@ -8146,6 +8227,14 @@ export function requestNativeTvChannelConfirmation(channelKey: string): boolean 
   }
 }
 
+export function openNativeTvLauncherHome(): boolean {
+  try {
+    return getEntenBridge()?.openTvLauncherHome?.() === true;
+  } catch {
+    return false;
+  }
+}
+
 export interface NativeTvDeepLinkTarget {
   mediaId: string;
   season?: number;
@@ -8750,13 +8839,15 @@ export interface BridgeSyncRelayClientEvent {
     | 'bridge:watch_updated'
     | 'bridge:catalog_updated'
     | 'bridge:preferences_updated'
-    | 'bridge:favorites_updated';
+    | 'bridge:favorites_updated'
+    | 'bridge:user_db_updated';
   roomKey: string;
   senderDeviceId: string;
   mediaId?: string;
   nasPath?: string;
   title?: string;
   kind?: string;
+  revision?: number;
   updatedAt: string;
   historyRecord?: BridgeWatchHistoryRecord;
   walEvent?: BridgeWatchWalEvent;

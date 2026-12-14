@@ -270,6 +270,9 @@ interface ProfileViewProps {
     updated: UserPreferences,
     options?: { remoteCommitted?: boolean }
   ) => void;
+  onPersistPreferences?: (
+    updated: UserPreferences
+  ) => Promise<{ ok: boolean; remoteCommitted?: boolean; error?: string }>;
   onRefreshRecommendations?: () => Promise<void> | void;
   libraryItems?: NasMediaItem[];
   smartHomeState?: SmartHomeRemoteState | null;
@@ -619,6 +622,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   onRunNasScan,
   onProfileUpdated,
   onPreferencesUpdated,
+  onPersistPreferences,
   onRefreshRecommendations,
   libraryItems = [],
   smartHomeState = null,
@@ -2451,6 +2455,30 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     // Sofort lokal anwenden für unmittelbares visuelles Feedback
     onPreferencesUpdated(stampedPrefs, { remoteCommitted: false });
     setPrefsError(null);
+    if (onPersistPreferences) {
+      setSavingPrefs(true);
+      try {
+        const result = await onPersistPreferences(stampedPrefs);
+        if (result.remoteCommitted) {
+          onPreferencesUpdated(stampedPrefs, { remoteCommitted: true });
+          setPrefsNotice(`${noticeText} (Auf NAS & Gerät gespeichert)`);
+        } else if (result.ok) {
+          setPrefsNotice(`${noticeText} (Lokal auf diesem Gerät gespeichert)`);
+        } else {
+          setPrefsError(
+            result.error ||
+              'Einstellungen lokal gespeichert, konnten aber aktuell nicht auf dem NAS gesichert werden.'
+          );
+        }
+      } catch {
+        setPrefsError(
+          'Einstellungen lokal gespeichert — NAS ist beim Speichern aktuell nicht erreichbar.'
+        );
+      } finally {
+        setSavingPrefs(false);
+      }
+      return;
+    }
     if (isLocalFallbackToken(token)) {
       const { backendRoot, target } = resolveProfileBridgeContext();
       if (target) {
@@ -7598,8 +7626,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       {!isBlocked &&
                         isSelected &&
                         displayInfo.isTv &&
-                        isNativePending &&
                         !isNativeBrowsable &&
+                        (isNativePending || (googleTvNativeStatus?.supported && selectedIndex > 0)) &&
                         onRequestGoogleTvChannelConfirmation && (
                           <button
                             type="button"
@@ -7662,6 +7690,15 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               >
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
                 <span>{prefsNotice}</span>
+              </div>
+            )}
+            {prefsError && (
+              <div
+                role="alert"
+                className="p-3 rounded-lg bg-red-950/55 border border-red-700/80 text-xs text-red-200 flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                <span>{prefsError}</span>
               </div>
             )}
           </div>
