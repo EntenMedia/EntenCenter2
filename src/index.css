@@ -684,14 +684,21 @@ html[data-reduce-motion='true'] .backdrop-blur-lg {
   -webkit-backdrop-filter: none !important;
 }
 
-html[data-reduce-motion='true'] *,
-html[data-reduce-motion='true'] *::before,
-html[data-reduce-motion='true'] *::after,
-html[data-is-tv='true'] *,
-html[data-is-tv='true'] *::before,
-html[data-is-tv='true'] *::after {
+html[data-reduce-motion='true'] .transition-colors,
+html[data-reduce-motion='true'] .transition-transform,
+html[data-reduce-motion='true'] .transition-all,
+html[data-reduce-motion='true'] .transition,
+html[data-is-tv='true'] .transition-colors,
+html[data-is-tv='true'] .transition-transform,
+html[data-is-tv='true'] .transition-all,
+html[data-is-tv='true'] .transition {
   transition-property: none !important;
   transition-duration: 0s !important;
+}
+
+html[data-is-tv='true'] .backdrop-blur-md,
+html[data-is-tv='true'] .backdrop-blur-sm,
+html[data-is-tv='true'] .backdrop-blur-lg {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }

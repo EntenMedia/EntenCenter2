@@ -69,12 +69,12 @@ export function shouldThrottleSpatialRepeat(
     return false;
   }
   const eventDelay = e.timeStamp > 0 && e.timeStamp <= now ? now - e.timeStamp : 0;
-  if (eventDelay > 170) {
+  if (eventDelay > 480) {
     throttledEventDecisions.set(e, true);
     return true;
   }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 92 : 40);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 68 : 38);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     throttledEventDecisions.set(e, true);
     return true;
@@ -102,7 +102,7 @@ function resolveElementRect(el: HTMLElement): DOMRect {
 
 function isElementInteractableStrict(el: HTMLElement): boolean {
   if (!el.isConnected || el.hidden || el.getClientRects().length === 0) return false;
-  if (el.closest('[aria-hidden="true"], [inert]')) return false;
+  if (el.closest('[aria-hidden="true"], [inert], [data-dp-inactive-view="true"]')) return false;
   const checkVis = (el as HTMLElement & {
     checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
   }).checkVisibility;
@@ -121,27 +121,116 @@ function isInsideLockedTvGate(el: HTMLElement): boolean {
   return Boolean(gate && gate !== el);
 }
 
+function isEligibleFocusableElement(el: HTMLElement, isDialogScope: boolean): boolean {
+  if (el.hidden) return false;
+  if (el.dataset.dpSkip === 'true') return false;
+  if (!isDialogScope && el.dataset.dpSkipBrowse === 'true') return false;
+  if (el.getAttribute('aria-disabled') === 'true') return false;
+
+  const tag = el.tagName;
+  if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'TEXTAREA') {
+    return !el.hasAttribute('disabled');
+  }
+  if (tag === 'INPUT') {
+    if (el.hasAttribute('disabled')) return false;
+    const type = el.getAttribute('type');
+    return !type || type.toLowerCase() !== 'hidden';
+  }
+  if (tag === 'A') {
+    return el.hasAttribute('href');
+  }
+  if (el.getAttribute('role') === 'button') {
+    return true;
+  }
+  const tabIdx = el.getAttribute('tabindex');
+  return tabIdx !== null && tabIdx !== '-1';
+}
+
+function collectFocusableElementsPruned(
+  scopeRoot: HTMLElement,
+  isDialogScope: boolean,
+  maxItems = Number.POSITIVE_INFINITY
+): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const stack: HTMLElement[] = [];
+
+  for (let i = scopeRoot.children.length - 1; i >= 0; i--) {
+    const ch = scopeRoot.children[i];
+    if (ch instanceof HTMLElement) stack.push(ch);
+  }
+
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    if (
+      el.hidden ||
+      el.classList.contains('hidden') ||
+      el.dataset.dpInactiveView === 'true' ||
+      el.getAttribute('aria-hidden') === 'true' ||
+      el.hasAttribute('inert')
+    ) {
+      continue;
+    }
+
+    if (!isDialogScope && el.dataset.dpTvGateLocked === 'true') {
+      if (isEligibleFocusableElement(el, isDialogScope)) {
+        out.push(el);
+        if (out.length >= maxItems) break;
+      }
+      continue;
+    }
+
+    if (isEligibleFocusableElement(el, isDialogScope)) {
+      out.push(el);
+      if (out.length >= maxItems) break;
+    }
+
+    const children = el.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const ch = children[i];
+      if (ch instanceof HTMLElement) stack.push(ch);
+    }
+  }
+
+  return out;
+}
+
+function collectVisibleSectionsPruned(scopeRoot: HTMLElement): HTMLElement[] {
+  const sections: HTMLElement[] = [];
+  const stack: HTMLElement[] = [];
+  for (let i = scopeRoot.children.length - 1; i >= 0; i--) {
+    const ch = scopeRoot.children[i];
+    if (ch instanceof HTMLElement) stack.push(ch);
+  }
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    if (
+      el.hidden ||
+      el.classList.contains('hidden') ||
+      el.dataset.dpInactiveView === 'true' ||
+      el.getAttribute('aria-hidden') === 'true' ||
+      el.hasAttribute('inert')
+    ) {
+      continue;
+    }
+    if (el.tagName === 'SECTION') {
+      sections.push(el);
+    }
+    const children = el.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const ch = children[i];
+      if (ch instanceof HTMLElement) stack.push(ch);
+    }
+  }
+  return sections;
+}
+
 function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandidate[] {
   const isDialogScope = scopeRoot.getAttribute('role') === 'dialog';
-  const selector = isDialogScope ? FOCUSABLE_SELECTOR_DIALOG : FOCUSABLE_SELECTOR_BROWSE;
-  const raw = scopeRoot.querySelectorAll<HTMLElement>(selector);
-  const checkLockedGates =
-    scopeRoot.dataset.ententhekeRoot === 'true' ||
-    Boolean(scopeRoot.querySelector('[data-dp-tv-gate-locked="true"]'));
-  const checkInactiveViews = Boolean(scopeRoot.querySelector('[data-dp-inactive-view="true"]'));
+  const raw = collectFocusableElementsPruned(scopeRoot, isDialogScope);
   const result: MeasuredSpatialCandidate[] = [];
 
   for (let i = 0; i < raw.length; i++) {
     const el = raw[i];
-    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-      continue;
-    }
-    if (checkInactiveViews && el.closest('[data-dp-inactive-view="true"]')) {
-      continue;
-    }
-    if (checkLockedGates && isInsideLockedTvGate(el)) {
-      continue;
-    }
     const rect = resolveElementRect(el);
     if (rect.width < 2 || rect.height < 2) {
       continue;
@@ -447,13 +536,9 @@ function findFastStructuralGridNeighbor(
   if (!usedDirectChildren || curIdx === -1) {
     items.length = 0;
     curIdx = -1;
-    const raw = sGrid.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
+    const raw = collectFocusableElementsPruned(sGrid, false);
     for (let i = 0; i < raw.length; i++) {
       const el = raw[i];
-      if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-        continue;
-      }
-      if (isInsideLockedTvGate(el)) continue;
       if (el === current) {
         curIdx = items.length;
       }
@@ -517,14 +602,9 @@ function pickFastFocusTargetInContainer(container: HTMLElement): HTMLElement | n
     }
     if (firstPrimary) return firstPrimary;
   }
-  const raw = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
+  const raw = collectFocusableElementsPruned(container, false, 12);
   for (let i = 0; i < raw.length; i++) {
-    const el = raw[i];
-    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-      continue;
-    }
-    if (isInsideLockedTvGate(el)) continue;
-    return el;
+    return raw[i];
   }
   return null;
 }
@@ -640,16 +720,16 @@ export function findNextSpatialElement(
       }
     }
 
-    // 2. O(1) structural path inside Category Grid view
+    // 2. O(1) structural path inside Category Grid or any structural button/swatch grid (Home, Profile, Admin, Calendar)
     if (scopeRoot.dataset.ententhekeRoot === 'true') {
       const gridResult = findFastGridNeighbor(current, direction, scopeRoot);
       if (gridResult.handled) {
         return gridResult.target;
       }
-      const structResult = findFastStructuralGridNeighbor(current, direction);
-      if (structResult.handled) {
-        return structResult.target;
-      }
+    }
+    const structResult = findFastStructuralGridNeighbor(current, direction);
+    if (structResult.handled) {
+      return structResult.target;
     }
 
     // 3. Structural section-scoped vertical fast path on EntenTheke home rows (zero coordinate-scan on TV)
@@ -812,7 +892,7 @@ export function findNextSpatialElement(
   }
 
   // Section-scoped fast path for multi-section menus (ProfileView, AdminView, StatisticsView, etc.):
-  // avoid measuring 200+ offscreen controls across collapsed/sibling sections on every keypress.
+  // avoid measuring 200+ offscreen controls across collapsed/sibling sections or hidden inactive views on every keypress.
   if (scopeRoot.dataset.ententhekeRoot !== 'true') {
     const curSection = current.closest<HTMLElement>('section');
     if (curSection && scopeRoot.contains(curSection) && curSection !== scopeRoot) {
@@ -827,7 +907,7 @@ export function findNextSpatialElement(
       }
 
       if (direction === 'up' || direction === 'down') {
-        const allSections = scopeRoot.querySelectorAll<HTMLElement>('section');
+        const allSections = collectVisibleSectionsPruned(scopeRoot);
         if (allSections.length > 1) {
           let curSecIdx = -1;
           for (let i = 0; i < allSections.length; i++) {
@@ -841,7 +921,7 @@ export function findNextSpatialElement(
             let checked = 0;
             for (let i = curSecIdx + step; i >= 0 && i < allSections.length; i += step) {
               const neighborSec = allSections[i];
-              if (neighborSec.hidden || curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
+              if (curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
                 continue;
               }
               const neighborCandidates = collectMeasuredCandidates(neighborSec);
@@ -856,7 +936,10 @@ export function findNextSpatialElement(
                 return neighborMatch;
               }
               checked++;
-              if (checked >= 2) break;
+              if (checked >= 3) break;
+            }
+            if (!(direction === 'up' && curSecIdx === 0)) {
+              return null;
             }
           }
         }
@@ -897,19 +980,11 @@ function pickInitialSpatialElementFromMeasured(
  */
 export function pickInitialSpatialElementInScope(scopeRoot: HTMLElement): HTMLElement | null {
   const isDialogScope = scopeRoot.getAttribute('role') === 'dialog';
-  const selector = isDialogScope ? FOCUSABLE_SELECTOR_DIALOG : FOCUSABLE_SELECTOR_BROWSE;
-  const raw = scopeRoot.querySelectorAll<HTMLElement>(selector);
+  const raw = collectFocusableElementsPruned(scopeRoot, isDialogScope, 48);
   let firstFallback: HTMLElement | null = null;
-  const scanLimit = Math.min(raw.length, 48);
 
-  for (let i = 0; i < scanLimit; i++) {
+  for (let i = 0; i < raw.length; i++) {
     const el = raw[i];
-    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-      continue;
-    }
-    if (isInsideLockedTvGate(el)) {
-      continue;
-    }
     const rect = resolveElementRect(el);
     if (rect.width < 2 || rect.height < 2) {
       continue;
@@ -931,14 +1006,9 @@ export function pickInitialSpatialElementInScope(scopeRoot: HTMLElement): HTMLEl
 
   if (firstFallback) return firstFallback;
 
-  for (let i = scanLimit; i < raw.length; i++) {
-    const el = raw[i];
-    if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-      continue;
-    }
-    if (isInsideLockedTvGate(el)) {
-      continue;
-    }
+  const fullRaw = collectFocusableElementsPruned(scopeRoot, isDialogScope);
+  for (let i = raw.length; i < fullRaw.length; i++) {
+    const el = fullRaw[i];
     const rect = resolveElementRect(el);
     if (rect.width >= 2 && rect.height >= 2 && isElementInteractableStrict(el)) {
       return el;

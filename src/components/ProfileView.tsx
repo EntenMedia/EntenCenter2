@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User as FirebaseUser } from 'firebase/auth';
 import {
   User,
@@ -735,23 +735,24 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   const [nasQuickUploadBusy, setNasQuickUploadBusy] = useState(false);
   const [nasQuickUploadError, setNasQuickUploadError] = useState<string | null>(null);
   const [nasQuickUploadNotice, setNasQuickUploadNotice] = useState<string | null>(null);
+  const [initialOnboardingCache] = useState(() => readLocalOnboardingBuffer());
   const [profileSetupDone, setProfileSetupDone] = useState<boolean>(() =>
-    Boolean(readLocalOnboardingBuffer()?.setupCompleted)
+    Boolean(initialOnboardingCache?.setupCompleted)
   );
   const [profileSetupBusy, setProfileSetupBusy] = useState(false);
   const [profileSetupMissing, setProfileSetupMissing] = useState<NasSetupMissingItem[]>([]);
   const [profileSetupNotice, setProfileSetupNotice] = useState<string | null>(null);
   const [profileSetupError, setProfileSetupError] = useState<string | null>(null);
   const [missingHostInput, setMissingHostInput] = useState<string>(
-    () => readLocalOnboardingBuffer()?.nasConnection?.host || ''
+    () => initialOnboardingCache?.nasConnection?.host || ''
   );
   const [missingUserInput, setMissingUserInput] = useState<string>(
-    () => readLocalOnboardingBuffer()?.nasConnection?.username || ''
+    () => initialOnboardingCache?.nasConnection?.username || ''
   );
   const [missingPassInput, setMissingPassInput] = useState<string>(
     () =>
-      readLocalOnboardingBuffer()?.nasConnection?.fritzPassword ||
-      readLocalOnboardingBuffer()?.nasConnection?.secret ||
+      initialOnboardingCache?.nasConnection?.fritzPassword ||
+      initialOnboardingCache?.nasConnection?.secret ||
       ''
   );
   const [missingDisplayInput, setMissingDisplayInput] = useState<string>(
@@ -2930,8 +2931,9 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const resolvedDesign3CategoryColors: Design3CategoryColors = normalizeDesign3CategoryColors(
-    preferences.design3CategoryColors
+  const resolvedDesign3CategoryColors: Design3CategoryColors = useMemo(
+    () => normalizeDesign3CategoryColors(preferences.design3CategoryColors),
+    [preferences.design3CategoryColors]
   );
 
   const handleUpdateDesign3CategoryColor = (
@@ -2989,10 +2991,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const resolvedDesign4Colors: Design4ColorSelection = normalizeDesign4Colors(
-    preferences.design4Colors
+  const resolvedDesign4Colors: Design4ColorSelection = useMemo(
+    () => normalizeDesign4Colors(preferences.design4Colors),
+    [preferences.design4Colors]
   );
-  const design4Tokens = deriveDesign4Tokens(resolvedDesign4Colors);
+  const design4Tokens = useMemo(
+    () => deriveDesign4Tokens(resolvedDesign4Colors),
+    [resolvedDesign4Colors]
+  );
 
   const handleUpdateDesign4Color = (
     field: 'accentColor' | 'baseColor',
@@ -3049,14 +3055,19 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const resolvedDesign5Config: Design5Config = normalizeDesign5Config(
-    preferences.design5Config ?? DEFAULT_DESIGN5_CONFIG
+  const resolvedDesign5Config: Design5Config = useMemo(
+    () => normalizeDesign5Config(preferences.design5Config ?? DEFAULT_DESIGN5_CONFIG),
+    [preferences.design5Config]
   );
-  const design5Tokens = deriveDesign5Tokens(
-    resolvedDesign5Config,
-    customThemeSettings.activeFor === 'design5'
-      ? (customThemeSettings.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE)
-      : null
+  const design5Tokens = useMemo(
+    () =>
+      deriveDesign5Tokens(
+        resolvedDesign5Config,
+        customThemeSettings.activeFor === 'design5'
+          ? (customThemeSettings.design5 ?? DEFAULT_DESIGN5_CUSTOM_PALETTE)
+          : null
+      ),
+    [resolvedDesign5Config, customThemeSettings.activeFor, customThemeSettings.design5]
   );
 
   const handleUpdateDesign5Color = (
@@ -3238,27 +3249,37 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     return list;
   };
 
-  const normalizedHomeOrder: HomeRowKey[] = normalizeHomeOrderList(
-    preferences.homeSectionOrder,
-    false
+  const normalizedHomeOrder: HomeRowKey[] = useMemo(
+    () => normalizeHomeOrderList(preferences.homeSectionOrder, false),
+    [preferences.homeSectionOrder]
   );
 
   const hiddenHomeSections: HomeToggleKey[] = preferences.hiddenHomeSections ?? [];
-  const hiddenHomeSet = new Set<HomeToggleKey>(hiddenHomeSections);
+  const hiddenHomeSet = useMemo(
+    () => new Set<HomeToggleKey>(hiddenHomeSections),
+    [hiddenHomeSections]
+  );
 
   const hasCustomTvHomeOrder =
     (Array.isArray(preferences.tvHomeSectionOrder) && preferences.tvHomeSectionOrder.length > 0) ||
     Array.isArray(preferences.tvHiddenHomeSections);
-  const normalizedTvHomeOrder: HomeRowKey[] = normalizeHomeOrderList(
-    preferences.tvHomeSectionOrder && preferences.tvHomeSectionOrder.length > 0
-      ? preferences.tvHomeSectionOrder
-      : normalizedHomeOrder,
-    true
+  const normalizedTvHomeOrder: HomeRowKey[] = useMemo(
+    () =>
+      normalizeHomeOrderList(
+        preferences.tvHomeSectionOrder && preferences.tvHomeSectionOrder.length > 0
+          ? preferences.tvHomeSectionOrder
+          : normalizedHomeOrder,
+        true
+      ),
+    [preferences.tvHomeSectionOrder, normalizedHomeOrder]
   );
   const tvHiddenHomeSections: HomeToggleKey[] = Array.isArray(preferences.tvHiddenHomeSections)
     ? preferences.tvHiddenHomeSections
     : hiddenHomeSections;
-  const tvHiddenHomeSet = new Set<HomeToggleKey>(tvHiddenHomeSections);
+  const tvHiddenHomeSet = useMemo(
+    () => new Set<HomeToggleKey>(tvHiddenHomeSections),
+    [tvHiddenHomeSections]
+  );
   const duckAssistantEnabled = preferences.duckAssistantEnabled !== false;
   const duckAssistantToneStyle = normalizeDuckAssistantToneStyle(
     preferences.duckAssistantToneStyle
@@ -3537,13 +3558,21 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const googleTvEligibleRubrics = getGoogleTvEligibleRubrics(normalizedHomeOrder);
-  const googleTvBlockedSet = new Set<HomeRowKey>(googleTvBlockedRubrics);
-  const selectedGoogleTvChannels = normalizeGoogleTvSelectedChannels(
-    preferences.googleTvSelectedChannels
+  const googleTvEligibleRubrics = useMemo(
+    () => getGoogleTvEligibleRubrics(normalizedHomeOrder),
+    [normalizedHomeOrder]
   );
-  const activeGoogleTvChannels = selectedGoogleTvChannels.filter(
-    (k) => !googleTvBlockedSet.has(k)
+  const googleTvBlockedSet = useMemo(
+    () => new Set<HomeRowKey>(googleTvBlockedRubrics),
+    [googleTvBlockedRubrics]
+  );
+  const selectedGoogleTvChannels = useMemo(
+    () => normalizeGoogleTvSelectedChannels(preferences.googleTvSelectedChannels),
+    [preferences.googleTvSelectedChannels]
+  );
+  const activeGoogleTvChannels = useMemo(
+    () => selectedGoogleTvChannels.filter((k) => !googleTvBlockedSet.has(k)),
+    [selectedGoogleTvChannels, googleTvBlockedSet]
   );
 
   const handleToggleGoogleTvChannel = async (channelKey: HomeRowKey, label: string) => {
@@ -3647,7 +3676,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     );
   };
 
-  const formattedCreatedAt = (() => {
+  const formattedCreatedAt = useMemo(() => {
     const parsed = new Date(user.createdAt);
     return Number.isNaN(parsed.getTime())
       ? user.createdAt
@@ -3656,7 +3685,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
           month: '2-digit',
           year: 'numeric',
         });
-  })();
+  }, [user.createdAt]);
 
   const resolvedActiveThemeLabel =
     THEME_OPTIONS.find((t) => t.id === autoThemeEval.targetTheme)?.name ??
@@ -5300,7 +5329,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
                                 </div>
                               </div>
 
-                              <div className="grid grid-cols-12 gap-1">
+                              <div data-dp-structural-grid="true" className="grid grid-cols-12 gap-1">
                                 {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
                                   const selected =
                                     currentHex.toUpperCase() === swatchHex.toUpperCase();
@@ -5563,7 +5592,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
                                 </div>
                               </div>
 
-                              <div className="grid grid-cols-12 gap-1">
+                              <div data-dp-structural-grid="true" className="grid grid-cols-12 gap-1">
                                 {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
                                   const selected =
                                     currentHex.toUpperCase() === swatchHex.toUpperCase();
@@ -5823,7 +5852,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
                                 </div>
                               </div>
 
-                              <div className="grid grid-cols-12 gap-1">
+                              <div data-dp-structural-grid="true" className="grid grid-cols-12 gap-1">
                                 {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
                                   const selected =
                                     currentHex.toUpperCase() === swatchHex.toUpperCase();
@@ -5980,7 +6009,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
                             </div>
                           </div>
 
-                          <div className="grid grid-cols-12 gap-1">
+                          <div data-dp-structural-grid="true" className="grid grid-cols-12 gap-1">
                             {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
                               const selected =
                                 currentHex.toUpperCase() === swatchHex.toUpperCase();
@@ -6607,7 +6636,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
                                 </div>
                               </div>
 
-                              <div className="grid grid-cols-12 gap-1">
+                              <div data-dp-structural-grid="true" className="grid grid-cols-12 gap-1">
                                 {COMPLETE_COLOR_PALETTE.map((swatchHex) => {
                                   const selected =
                                     currentHex.toUpperCase() === swatchHex.toUpperCase();

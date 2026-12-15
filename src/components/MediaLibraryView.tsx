@@ -1,4 +1,4 @@
-import React, { startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play,
   Search,
@@ -2456,7 +2456,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   mountedHomeSectionCountRef.current = mountedHomeSectionCount;
   const visibleHomeSectionsCountRef = useRef<number>(0);
   const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
-  const initialCategoryGridLimit = displayInfo.isTv ? 18 : 36;
+  const initialCategoryGridLimit = displayInfo.isTv ? 12 : 36;
   const [categoryGridLimit, setCategoryGridLimit] = useState<number>(initialCategoryGridLimit);
   const categoryGridTailRef = useRef<HTMLDivElement | null>(null);
   const expandTvRowLimit = useCallback(
@@ -2745,9 +2745,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (selectedCategory !== 'all') {
       resetSpatialTvScrollCache();
       setCategoryGridLimit(initialCategoryGridLimit);
-      startTransition(() => {
-        setSelectedCategory('all');
-      });
+      setSelectedCategory('all');
       window.scrollTo(0, 0);
       window.requestAnimationFrame(() => {
         const curRoot = libraryRootRef.current;
@@ -3703,61 +3701,27 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : root;
     };
 
-    const handleGlobalDpadKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+    const handleGlobalDpadKeyDown = (e: KeyboardEvent): boolean => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return false;
 
       const root = libraryRootRef.current;
-      if (!root || !root.isConnected) return;
+      if (!root || !root.isConnected) return false;
       const curActiveForRoot =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (
         !(curActiveForRoot && root.contains(curActiveForRoot)) &&
         root.getClientRects().length === 0
       ) {
-        return;
+        return false;
       }
 
       const isTvMode = document.documentElement.dataset.isTv === 'true';
-      const win = window as Window & {
-        __entencenterUnifiedBackCaptureActive?: boolean;
-      };
-      const isBackKey = e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack';
-      if (isTvMode && (isBackKey || KEY_TO_DIRECTION[e.key] || e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select')) {
-        markTvRemoteActivity();
-      }
-      if (isBackKey && isTvMode && !win.__entencenterUnifiedBackCaptureActive) {
-        const backScope = resolveActiveEntenScope(root);
-        const curActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (backScope === root) {
-          if (curActive && isTvTextInputControl(curActive) && curActive.dataset.tvInputActive === 'true') {
-            e.preventDefault();
-            deactivateTvTextInput(curActive);
-            return;
-          }
-          if (activeTvSectionGateRef.current) {
-            e.preventDefault();
-            closeTvSectionGateRef.current(true);
-            return;
-          }
-        } else if (
-          backScope &&
-          curActive &&
-          backScope.contains(curActive) &&
-          isTvTextInputControl(curActive) &&
-          curActive.dataset.tvInputActive === 'true'
-        ) {
-          e.preventDefault();
-          deactivateTvTextInput(curActive);
-          return;
-        }
-      }
-
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
-      if (!direction && !isEnter) return;
+      if (!direction && !isEnter) return false;
 
       const scopeRoot = resolveActiveEntenScope(root);
-      if (!scopeRoot) return;
+      if (!scopeRoot) return false;
 
       const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const isOutsideRoot =
@@ -3771,37 +3735,27 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         if (direction === 'right' && isInSidebar && scopeRoot === root) {
           if (shouldThrottleSpatialRepeat(e)) {
             e.preventDefault();
-            return;
+            return true;
           }
           const first = pickInitialSpatialElementInScope(scopeRoot);
           if (first) {
             e.preventDefault();
             focusSpatialElement(first, isTvMode || e.repeat);
             emitEntenDpadActivity('right', true, e.repeat);
+            return true;
           }
         }
-        return;
+        return false;
       }
 
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) {
-        return;
+        return false;
       }
 
       if (direction) {
         if (shouldThrottleSpatialRepeat(e)) {
           e.preventDefault();
-          return;
-        }
-        if (
-          direction === 'down' &&
-          scopeRoot === root &&
-          mountedHomeSectionCountRef.current < visibleHomeSectionsCountRef.current
-        ) {
-          startTransition(() => {
-            setMountedHomeSectionCount((prev) =>
-              Math.min(visibleHomeSectionsCountRef.current, Math.max(prev + 2, 4))
-            );
-          });
+          return true;
         }
         const currentInsideScope = activeEl && scopeRoot.contains(activeEl) ? activeEl : null;
         const nextTarget = findNextSpatialElement(currentInsideScope, direction, scopeRoot);
@@ -3809,7 +3763,35 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           e.preventDefault();
           focusSpatialElement(nextTarget, isTvMode || e.repeat);
           emitEntenDpadActivity(direction, true, e.repeat);
-          return;
+          if (
+            direction === 'down' &&
+            scopeRoot === root &&
+            mountedHomeSectionCountRef.current < visibleHomeSectionsCountRef.current
+          ) {
+            const targetSec = nextTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
+            if (targetSec) {
+              let nextSecSib = targetSec.nextElementSibling;
+              let remainingSections = 0;
+              while (nextSecSib && remainingSections < 2) {
+                if (
+                  nextSecSib instanceof HTMLElement &&
+                  (nextSecSib.dataset.dpHomeSection === 'true' ||
+                    nextSecSib.querySelector('[data-dp-home-section="true"]'))
+                ) {
+                  remainingSections++;
+                }
+                nextSecSib = nextSecSib.nextElementSibling;
+              }
+              if (remainingSections < 2) {
+                window.requestAnimationFrame(() => {
+                  setMountedHomeSectionCount((prev) =>
+                    Math.min(visibleHomeSectionsCountRef.current, Math.max(prev + 2, 4))
+                  );
+                });
+              }
+            }
+          }
+          return true;
         }
         // Boundary transitions when in main browse view (not inside an open modal)
         if (scopeRoot === root && currentInsideScope) {
@@ -3820,7 +3802,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               e.preventDefault();
               focusSpatialElement(sidebarTarget, isTvMode || e.repeat);
               emitEntenDpadActivity('left', true, e.repeat);
-              return;
+              return true;
             }
           } else if (direction === 'up') {
             const header = document.querySelector<HTMLElement>('header[data-app-header="true"]');
@@ -3829,7 +3811,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               e.preventDefault();
               focusSpatialElement(headerTarget, isTvMode || e.repeat);
               emitEntenDpadActivity('up', true, e.repeat);
-              return;
+              return true;
             }
           }
         }
@@ -3837,7 +3819,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           e.preventDefault();
         }
         emitEntenDpadActivity(direction, false, e.repeat);
-        return;
+        return true;
       }
 
       if (!activeEl || !scopeRoot.contains(activeEl)) {
@@ -3847,14 +3829,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           focusSpatialElement(first, isTvMode || e.repeat);
           emitEntenDpadActivity('enter', true, e.repeat);
         }
-        return;
+        return true;
       }
 
       if (isTvMode && isTvTextInputControl(activeEl) && activeEl.dataset.tvInputActive !== 'true') {
         e.preventDefault();
         activateTvTextInput(activeEl);
         emitEntenDpadActivity('enter', true, e.repeat);
-        return;
+        return true;
       }
 
       if (activeEl.dataset.dpTvGateLocked === 'true') {
@@ -3863,7 +3845,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           e.preventDefault();
           activateTvSectionGateRef.current(gateKey);
           emitEntenDpadActivity('enter', true, e.repeat);
-          return;
+          return true;
         }
       }
 
@@ -3872,11 +3854,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         e.preventDefault();
         activeEl.click();
       }
+      return true;
     };
 
-    window.addEventListener('keydown', handleGlobalDpadKeyDown);
+    const win = window as Window & {
+      __entencenterHandleLibraryDpad?: (ev: KeyboardEvent) => boolean;
+    };
+    win.__entencenterHandleLibraryDpad = handleGlobalDpadKeyDown;
     return () => {
-      window.removeEventListener('keydown', handleGlobalDpadKeyDown);
+      if (win.__entencenterHandleLibraryDpad === handleGlobalDpadKeyDown) {
+        delete win.__entencenterHandleLibraryDpad;
+      }
     };
   }, []);
 
@@ -4610,52 +4598,73 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     if (dir === 1 && rowKey && typeof totalCount === 'number') {
       const currentRendered = track.children.length;
       if (currentRendered < totalCount) {
-        startTransition(() => {
-          expandTvRowLimit(rowKey, currentRendered + 16);
-        });
+        expandTvRowLimit(rowKey, currentRendered + 16);
       }
     }
     const step = Math.max(240, Math.round(track.clientWidth * 0.78));
     track.scrollBy({ left: dir * step, behavior: 'smooth' });
   };
 
-  const sortItems = (list: NasMediaItem[], mode: SortOption): NasMediaItem[] => {
-    return [...list].sort((a, b) => {
-      switch (mode) {
-        case 'alpha_asc':
-          return DE_COLLATOR.compare(a.title, b.title);
-        case 'alpha_desc':
-          return DE_COLLATOR.compare(b.title, a.title);
-        case 'year_desc':
-          return b.year - a.year || DE_COLLATOR.compare(a.title, b.title);
-        case 'year_asc':
-          return a.year - b.year || DE_COLLATOR.compare(a.title, b.title);
-        case 'duration_desc':
-          return b.totalDurationMinutes - a.totalDurationMinutes;
-        case 'recent_desc': {
-          const tsA = getEffectiveItemLastWatchedMs(a);
-          const tsB = getEffectiveItemLastWatchedMs(b);
-          if (tsA === 0 && tsB === 0) {
-            return DE_COLLATOR.compare(a.title, b.title);
+  // Precompute German locale collation rank ONCE per items array so category sorting runs integer math instead of 9x N*log(N) ICU calls.
+  const titleRankMap = useMemo(() => {
+    const sorted = [...items].sort((a, b) => DE_COLLATOR.compare(a.title, b.title));
+    const map = new WeakMap<NasMediaItem, number>();
+    for (let i = 0; i < sorted.length; i++) {
+      map.set(sorted[i], i);
+    }
+    return map;
+  }, [items]);
+
+  const compareTitleRank = useCallback(
+    (a: NasMediaItem, b: NasMediaItem): number => {
+      const ra = titleRankMap.get(a);
+      const rb = titleRankMap.get(b);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      return DE_COLLATOR.compare(a.title, b.title);
+    },
+    [titleRankMap]
+  );
+
+  const sortItems = useCallback(
+    (list: NasMediaItem[], mode: SortOption): NasMediaItem[] => {
+      return [...list].sort((a, b) => {
+        switch (mode) {
+          case 'alpha_asc':
+            return compareTitleRank(a, b);
+          case 'alpha_desc':
+            return compareTitleRank(b, a);
+          case 'year_desc':
+            return b.year - a.year || compareTitleRank(a, b);
+          case 'year_asc':
+            return a.year - b.year || compareTitleRank(a, b);
+          case 'duration_desc':
+            return b.totalDurationMinutes - a.totalDurationMinutes;
+          case 'recent_desc': {
+            const tsA = getEffectiveItemLastWatchedMs(a);
+            const tsB = getEffectiveItemLastWatchedMs(b);
+            if (tsA === 0 && tsB === 0) {
+              return compareTitleRank(a, b);
+            }
+            if (tsA === 0) return 1;
+            if (tsB === 0) return -1;
+            return tsB - tsA || compareTitleRank(a, b);
           }
-          if (tsA === 0) return 1;
-          if (tsB === 0) return -1;
-          return tsB - tsA || DE_COLLATOR.compare(a.title, b.title);
-        }
-        case 'added_desc': {
-          const aTime = a.addedAt ?? '';
-          const bTime = b.addedAt ?? '';
-          if (!aTime && !bTime) {
-            return b.year - a.year || DE_COLLATOR.compare(a.title, b.title);
+          case 'added_desc': {
+            const aTime = a.addedAt ?? '';
+            const bTime = b.addedAt ?? '';
+            if (!aTime && !bTime) {
+              return b.year - a.year || compareTitleRank(a, b);
+            }
+            if (!aTime) return 1;
+            if (!bTime) return -1;
+            if (bTime !== aTime) return bTime > aTime ? 1 : -1;
+            return compareTitleRank(a, b);
           }
-          if (!aTime) return 1;
-          if (!bTime) return -1;
-          if (bTime !== aTime) return bTime > aTime ? 1 : -1;
-          return DE_COLLATOR.compare(a.title, b.title);
         }
-      }
-    });
-  };
+      });
+    },
+    [compareTitleRank]
+  );
 
   const availableGenres = useMemo(() => {
     const genreSet = new Set<string>();
@@ -4809,7 +4818,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       const bTime = b.addedAt ?? '';
       if (bTime !== aTime) return bTime > aTime ? 1 : -1;
       if (b.year !== a.year) return b.year - a.year;
-      return DE_COLLATOR.compare(a.title, b.title);
+      return compareTitleRank(a, b);
     };
     const newest: NasMediaItem[] = [];
     for (let idx = 0; idx < searchedItems.length; idx++) {
@@ -4826,7 +4835,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return newest;
     }
     return sortItems(newest, sortOption);
-  }, [searchedItems, sortOption]);
+  }, [searchedItems, sortOption, compareTitleRank, sortItems]);
 
   const images = useMemo(
     () => sortItems(searchedItems.filter((i) => i.kind === 'image'), sortOption),
@@ -5116,9 +5125,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setSelectedInitialLetter(null);
       setDesign5ChipFilter('all');
       pendingCategoryFocusRef.current = displayInfo.isTv ? nextCategory : null;
-      startTransition(() => {
-        setSelectedCategory(nextCategory);
-      });
+      setSelectedCategory(nextCategory);
       window.scrollTo(0, 0);
     },
     [displayInfo.isTv, initialCategoryGridLimit]
@@ -5543,9 +5550,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       if (rowCardsHydrated) return;
       const timerId = window.setTimeout(() => {
         if (!isTvRemoteBusy(300)) {
-          startTransition(() => {
-            setRowCardsHydrated(true);
-          });
+          setRowCardsHydrated(true);
         }
       }, 450);
       return () => {
@@ -5558,14 +5563,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     let cancelled = false;
     const rafId = window.requestAnimationFrame(() => {
       if (cancelled) return;
-      startTransition(() => {
-        if (!rowCardsHydrated) {
-          setRowCardsHydrated(true);
-        }
-        if (effectiveMountedSectionCount < visibleHomeSections.length) {
-          setMountedHomeSectionCount(visibleHomeSections.length);
-        }
-      });
+      if (!rowCardsHydrated) {
+        setRowCardsHydrated(true);
+      }
+      if (effectiveMountedSectionCount < visibleHomeSections.length) {
+        setMountedHomeSectionCount(visibleHomeSections.length);
+      }
     });
     return () => {
       cancelled = true;
@@ -5595,15 +5598,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          startTransition(() => {
-            setRowCardsHydrated(true);
-            setMountedHomeSectionCount((prev) =>
-              Math.min(
-                visibleHomeSections.length,
-                Math.max(initialAboveFoldSectionCount, prev) + (displayInfo.isTv ? 2 : 4)
-              )
-            );
-          });
+          setRowCardsHydrated(true);
+          setMountedHomeSectionCount((prev) =>
+            Math.min(
+              visibleHomeSections.length,
+              Math.max(initialAboveFoldSectionCount, prev) + (displayInfo.isTv ? 2 : 4)
+            )
+          );
         }
       },
       { rootMargin: displayInfo.isTv ? '420px 0px' : '500px 0px' }
@@ -5634,15 +5635,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     }
     const sentinel = categoryGridTailRef.current;
     if (!sentinel || typeof IntersectionObserver === 'undefined') return;
-    const step = displayInfo.isTv ? 18 : 24;
+    const step = displayInfo.isTv ? 12 : 24;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
-          startTransition(() => {
-            setCategoryGridLimit((prev) =>
-              Math.min(activeCategoryTotalCount, prev + step)
-            );
-          });
+          setCategoryGridLimit((prev) =>
+            Math.min(activeCategoryTotalCount, prev + step)
+          );
         }
       },
       { rootMargin: displayInfo.isTv ? '420px 0px' : '600px 0px' }
@@ -8805,9 +8804,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             const rowKey = row.key;
                             const nextLimit = visibleRowItems.length + 12;
                             window.requestAnimationFrame(() => {
-                              startTransition(() => {
-                                expandTvRowLimit(rowKey, nextLimit);
-                              });
+                              expandTvRowLimit(rowKey, nextLimit);
                             });
                           }
                         }}
@@ -8817,9 +8814,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                           const track = ev.currentTarget;
                           if (track.scrollWidth - track.clientWidth - track.scrollLeft < 520) {
-                            startTransition(() => {
-                              expandTvRowLimit(row.key, visibleRowItems.length + 16);
-                            });
+                            expandTvRowLimit(row.key, visibleRowItems.length + 16);
                           }
                         }}
                         className={`relative flex overflow-x-auto snap-x ${
@@ -9006,9 +9001,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             const rowKey = row.key;
                             const nextLimit = visibleRowItems.length + 12;
                             window.requestAnimationFrame(() => {
-                              startTransition(() => {
-                                expandTvRowLimit(rowKey, nextLimit);
-                              });
+                              expandTvRowLimit(rowKey, nextLimit);
                             });
                           }
                         }}
@@ -9018,9 +9011,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                           const track = ev.currentTarget;
                           if (track.scrollWidth - track.clientWidth - track.scrollLeft < 520) {
-                            startTransition(() => {
-                              expandTvRowLimit(row.key, visibleRowItems.length + 16);
-                            });
+                            expandTvRowLimit(row.key, visibleRowItems.length + 16);
                           }
                         }}
                         className={`relative flex overflow-x-auto snap-x ${displayInfo.isTv ? 'py-2 px-1.5 -mx-1.5' : 'scroll-smooth pb-3'} ${
@@ -9166,9 +9157,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             const rowKey = row.key;
                             const nextLimit = visibleRowItems.length + 12;
                             window.requestAnimationFrame(() => {
-                              startTransition(() => {
-                                expandTvRowLimit(rowKey, nextLimit);
-                              });
+                              expandTvRowLimit(rowKey, nextLimit);
                             });
                           }
                         }}
@@ -9178,9 +9167,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           }
                           const track = ev.currentTarget;
                           if (track.scrollWidth - track.clientWidth - track.scrollLeft < 520) {
-                            startTransition(() => {
-                              expandTvRowLimit(row.key, visibleRowItems.length + 16);
-                            });
+                            expandTvRowLimit(row.key, visibleRowItems.length + 16);
                           }
                         }}
                         className={`relative flex overflow-x-auto snap-x ${
@@ -9426,9 +9413,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         sib = sib.nextElementSibling;
                       }
                       if (remaining < 8) {
-                        startTransition(() => {
+                        window.requestAnimationFrame(() => {
                           setCategoryGridLimit((prev) =>
-                            Math.min(design5FilteredCategoryItems.length, prev + 18)
+                            Math.min(design5FilteredCategoryItems.length, prev + 12)
                           );
                         });
                       }
@@ -10691,9 +10678,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       sib = sib.nextElementSibling;
                     }
                     if (remaining < 8) {
-                      startTransition(() => {
+                      window.requestAnimationFrame(() => {
                         setCategoryGridLimit((prev) =>
-                          Math.min(displayedCategoryItems.length, prev + 18)
+                          Math.min(displayedCategoryItems.length, prev + 12)
                         );
                       });
                     }

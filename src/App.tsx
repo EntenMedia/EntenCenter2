@@ -460,6 +460,7 @@ const TvQrInputModal = lazy(() =>
 
 const EMPTY_MUSIC_TRACKS: NasMediaItem[] = [];
 const EMPTY_STRING_ARRAY: string[] = [];
+const EMPTY_HOME_ROW_ARRAY: HomeRowKey[] = [];
 
 const LOCAL_PLAYLISTS_STORAGE_KEY = 'entencenter_playlists_v1';
 
@@ -3196,21 +3197,58 @@ export default function App() {
     nonce: number;
   } | null>(null);
 
+  const sectionRef = useRef<SectionId>(section);
+  sectionRef.current = section;
+
   const navigateToSection = useCallback(
     (targetSection: SectionId, closeMobile = false) => {
+      const prevSection = sectionRef.current;
       setNotificationsOpen(false);
       setNasStatusMenuOpen(false);
       preloadSectionChunk(targetSection);
-      startTransition(() => {
-        setSection(targetSection);
-        if (targetSection === 'library') {
-          setHomeResetSignal((n) => n + 1);
-        }
-        if (closeMobile) {
-          setMobileMenuOpen(false);
-        }
-      });
+      setSection(targetSection);
+      if (targetSection === 'library') {
+        setHomeResetSignal((n) => n + 1);
+      }
+      if (closeMobile) {
+        setMobileMenuOpen(false);
+      }
       scrollViewportToTop();
+      if (
+        typeof document !== 'undefined' &&
+        document.documentElement.dataset.isTv === 'true' &&
+        targetSection !== prevSection
+      ) {
+        window.requestAnimationFrame(() => {
+          const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+          if (dialog) return;
+          const scope =
+            targetSection === 'library'
+              ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
+              : (() => {
+                  const main = document.querySelector<HTMLElement>('main[data-app-main="true"]');
+                  if (!main) return null;
+                  for (let i = 0; i < main.children.length; i++) {
+                    const ch = main.children[i];
+                    if (
+                      ch instanceof HTMLElement &&
+                      !ch.hidden &&
+                      !ch.classList.contains('hidden') &&
+                      ch.dataset.dpInactiveView !== 'true' &&
+                      ch.getClientRects().length > 0
+                    ) {
+                      return ch;
+                    }
+                  }
+                  return main;
+                })();
+          if (!scope) return;
+          const first = pickInitialSpatialElementInScope(scope);
+          if (first) {
+            focusSpatialElement(first, true);
+          }
+        });
+      }
     },
     [scrollViewportToTop]
   );
@@ -3233,7 +3271,9 @@ export default function App() {
     setNasLatencyMs((prev) => {
       if (nextMs === prev) return prev;
       if (nextMs === null || prev === null || nasStatusMenuOpenRef.current) return nextMs;
-      return Math.abs(nextMs - prev) >= 20 ? nextMs : prev;
+      const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+      const minDelta = isTv ? 120 : 25;
+      return Math.abs(nextMs - prev) >= minDelta ? nextMs : prev;
     });
   }, []);
 
@@ -3263,6 +3303,14 @@ export default function App() {
   );
   const wsRef = useRef<WebSocket | null>(null);
   const [smartHomeState, setSmartHomeState] = useState<SmartHomeRemoteState | null>(null);
+  const lastSmartHomeJsonRef = useRef<string>('');
+  const updateSmartHomeStateIfChanged = useCallback((nextState: SmartHomeRemoteState | null) => {
+    if (!nextState) return;
+    const serialized = JSON.stringify(nextState);
+    if (serialized === lastSmartHomeJsonRef.current) return;
+    lastSmartHomeJsonRef.current = serialized;
+    setSmartHomeState(nextState);
+  }, []);
   const lastSmartHomeSeqRef = useRef<number | null>(null);
 
   const lastQuickJumpAtRef = useRef(0);
@@ -3696,35 +3744,25 @@ export default function App() {
     };
   }, [triggerQuickJumpHome]);
 
-  // Lightweight capture listener so remote activity always updates idle tracking even when Views call preventDefault()
-  useEffect(() => {
-    const trackRemoteKey = (e: KeyboardEvent) => {
-      if (document.documentElement.dataset.isTv !== 'true') return;
-      if (
-        e.key === 'ArrowUp' ||
-        e.key === 'ArrowDown' ||
-        e.key === 'ArrowLeft' ||
-        e.key === 'ArrowRight' ||
-        e.key === 'Enter' ||
-        e.key === 'NumpadEnter' ||
-        e.key === 'Select' ||
-        e.key === 'Escape' ||
-        e.key === 'GoBack' ||
-        e.key === 'BrowserBack'
-      ) {
-        lastDpadActivityMsRef.current = markTvRemoteActivity();
-      }
-    };
-    window.addEventListener('keydown', trackRemoteKey, { capture: true, passive: true });
-    return () => {
-      window.removeEventListener('keydown', trackRemoteKey, { capture: true });
-    };
-  }, []);
+  const dpadShellStateRef = useRef({
+    token,
+    user,
+    activePlayerItem,
+    isPlayerMinimized,
+    mobileMenuOpen,
+    section,
+  });
+  dpadShellStateRef.current = {
+    token,
+    user,
+    activePlayerItem,
+    isPlayerMinimized,
+    mobileMenuOpen,
+    section,
+  };
 
-  // App-wide D-Pad & keyboard navigation across Sidebar, Header, Modals, and all sub-views
+  // Unified capture-phase D-Pad & keyboard navigation across Sidebar, Header, Modals, Library, and all sub-views
   useEffect(() => {
-    if (!token || !user || (activePlayerItem && !isPlayerMinimized)) return;
-
     const KEY_TO_DIRECTION: Record<string, SpatialDirection> = {
       ArrowUp: 'up',
       ArrowDown: 'down',
@@ -3732,37 +3770,88 @@ export default function App() {
       ArrowRight: 'right',
     };
 
+    const resolveVisibleMainScope = (mainEl: HTMLElement | null): HTMLElement | null => {
+      if (!mainEl) return null;
+      const children = mainEl.children;
+      let activeChild: HTMLElement | null = null;
+      let visibleCount = 0;
+      for (let i = 0; i < children.length; i++) {
+        const ch = children[i];
+        if (!(ch instanceof HTMLElement)) continue;
+        if (
+          ch.hidden ||
+          ch.classList.contains('hidden') ||
+          ch.dataset.dpInactiveView === 'true' ||
+          ch.getAttribute('aria-hidden') === 'true'
+        ) {
+          continue;
+        }
+        if (ch.getClientRects().length === 0) continue;
+        visibleCount++;
+        if (visibleCount > 1) return mainEl;
+        activeChild = ch;
+      }
+      return activeChild ?? mainEl;
+    };
+
     const handleAppShellDpad = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
 
-      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const isTvMode = document.documentElement.dataset.isTv === 'true';
-
       const direction = KEY_TO_DIRECTION[e.key];
       const isEnter = e.key === 'Enter' || e.key === 'NumpadEnter' || e.key === 'Select';
-      if (!direction && !isEnter) return;
-      lastDpadActivityMsRef.current = performance.now();
+      const isBackKey = e.key === 'Escape' || e.key === 'GoBack' || e.key === 'BrowserBack';
+      if (!direction && !isEnter) {
+        if (isTvMode && isBackKey) {
+          lastDpadActivityMsRef.current = markTvRemoteActivity();
+        }
+        return;
+      }
 
+      if (isTvMode) {
+        lastDpadActivityMsRef.current = markTvRemoteActivity();
+      } else {
+        lastDpadActivityMsRef.current = performance.now();
+      }
+
+      const shell = dpadShellStateRef.current;
+      if (!shell.token || !shell.user || (shell.activePlayerItem && !shell.isPlayerMinimized)) {
+        return;
+      }
+
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (shouldYieldNavigationKey(activeEl, direction ?? 'enter')) return;
 
-      const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      const win = window as Window & {
+        __entencenterHandleLibraryDpad?: (ev: KeyboardEvent) => boolean;
+      };
+
+      const entenRoot =
+        shell.section === 'library'
+          ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
+          : null;
+
       if (
-        !firstDialog &&
-        !mobileMenuOpen &&
-        section === 'library' &&
-        activeEl?.closest('[data-ententheke-root="true"]')
+        !shell.mobileMenuOpen &&
+        shell.section === 'library' &&
+        activeEl &&
+        entenRoot?.contains(activeEl) &&
+        win.__entencenterHandleLibraryDpad?.(e)
       ) {
         return;
       }
 
-      if (e.defaultPrevented) {
+      const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      const allDialogs = firstDialog
+        ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
+        : [];
+      const topDialog = allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : null;
+
+      // 1. If an EntenTheke-owned modal is on top, MediaLibraryView handles it synchronously
+      if (topDialog && entenRoot && entenRoot.contains(topDialog)) {
+        win.__entencenterHandleLibraryDpad?.(e);
         return;
       }
-
-      const entenRoot =
-        section === 'library'
-          ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
-          : null;
 
       if (
         isTvMode &&
@@ -3773,20 +3862,6 @@ export default function App() {
       ) {
         e.preventDefault();
         activateTvTextInput(activeEl);
-        return;
-      }
-
-      const allDialogs = firstDialog
-        ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
-        : [];
-      const topDialog = allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : null;
-
-      // 1. If an EntenTheke-owned modal is on top, MediaLibraryView handles it cleanly
-      if (topDialog && entenRoot && entenRoot.contains(topDialog)) {
-        return;
-      }
-
-      if (!topDialog && activeEl && entenRoot?.contains(activeEl)) {
         return;
       }
 
@@ -3824,10 +3899,10 @@ export default function App() {
       }
 
       // 3. Mobile navigation drawer
-      const mobileSidebar = mobileMenuOpen
+      const mobileSidebar = shell.mobileMenuOpen
         ? document.querySelector<HTMLElement>('aside[data-app-sidebar="mobile"]')
         : null;
-      if (mobileMenuOpen && mobileSidebar) {
+      if (shell.mobileMenuOpen && mobileSidebar) {
         if (direction) {
           const cur = activeEl && mobileSidebar.contains(activeEl) ? activeEl : null;
           const next = findNextSpatialElement(cur, direction, mobileSidebar);
@@ -3857,30 +3932,25 @@ export default function App() {
       const desktopSidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
       const headerEl = document.querySelector<HTMLElement>('header[data-app-header="true"]');
       const mainEl = document.querySelector<HTMLElement>('main[data-app-main="true"]');
+      const activeMainScope = resolveVisibleMainScope(mainEl);
 
       const inSidebar = Boolean(activeEl && desktopSidebar?.contains(activeEl));
       const inHeader = Boolean(activeEl && headerEl?.contains(activeEl));
-      const inEnten = Boolean(activeEl && entenRoot?.contains(activeEl));
-
-      // Let MediaLibraryView handle keys inside EntenTheke itself
-      if (inEnten) {
-        return;
-      }
 
       // 4. Sidebar navigation (works on all sections including EntenTheke)
       if (inSidebar && desktopSidebar) {
         if (direction === 'right') {
-          const target = findCrossRegionSpatialTarget(activeEl, mainEl, false);
+          if (
+            shell.section === 'library' &&
+            entenRoot &&
+            win.__entencenterHandleLibraryDpad?.(e)
+          ) {
+            return;
+          }
+          const target = findCrossRegionSpatialTarget(activeEl, activeMainScope, false);
           if (target) {
             e.preventDefault();
             focusSpatialElement(target, isTvMode || e.repeat);
-            if (!isTvMode && section === 'library' && entenRoot?.contains(target)) {
-              window.dispatchEvent(
-                new CustomEvent('entencenter-dpad-activity', {
-                  detail: { direction: 'right', moved: true },
-                })
-              );
-            }
           } else if (isTvMode) {
             e.preventDefault();
           }
@@ -3906,11 +3976,11 @@ export default function App() {
       // 5. Header navigation (works on all sections including EntenTheke)
       if (inHeader && headerEl) {
         if (direction === 'down') {
-          const target = findCrossRegionSpatialTarget(activeEl, mainEl, false);
+          const target = findCrossRegionSpatialTarget(activeEl, activeMainScope, false);
           if (target) {
             e.preventDefault();
             focusSpatialElement(target, isTvMode || e.repeat);
-            if (!isTvMode && section === 'library' && entenRoot?.contains(target)) {
+            if (!isTvMode && shell.section === 'library' && entenRoot?.contains(target)) {
               window.dispatchEvent(
                 new CustomEvent('entencenter-dpad-activity', {
                   detail: { direction: 'down', moved: true },
@@ -3956,15 +4026,20 @@ export default function App() {
       }
 
       // If EntenTheke is active and focus was on body/neutral, let MediaLibraryView handle it
-      if (section === 'library' && entenRoot && entenRoot.getClientRects().length > 0) {
+      if (
+        shell.section === 'library' &&
+        entenRoot &&
+        entenRoot.getClientRects().length > 0 &&
+        win.__entencenterHandleLibraryDpad?.(e)
+      ) {
         return;
       }
 
       // 6. All other <main> views (Downloads, Calendar, FilmStarts, Statistics, Notifications, Assistant, Vision, Profile, Admin, Update)
-      if (mainEl) {
+      if (activeMainScope) {
         if (direction) {
-          const curInMain = activeEl && mainEl.contains(activeEl) ? activeEl : null;
-          const next = findNextSpatialElement(curInMain, direction, mainEl);
+          const curInMain = activeEl && activeMainScope.contains(activeEl) ? activeEl : null;
+          const next = findNextSpatialElement(curInMain, direction, activeMainScope);
           if (next) {
             e.preventDefault();
             focusSpatialElement(next, isTvMode || e.repeat);
@@ -3991,8 +4066,8 @@ export default function App() {
           return;
         }
 
-        if (!activeEl || !mainEl.contains(activeEl)) {
-          const first = pickInitialSpatialElementInScope(mainEl);
+        if (!activeEl || !activeMainScope.contains(activeEl)) {
+          const first = pickInitialSpatialElementInScope(activeMainScope);
           if (first) {
             e.preventDefault();
             focusSpatialElement(first, isTvMode || e.repeat);
@@ -4007,9 +4082,9 @@ export default function App() {
       }
     };
 
-    window.addEventListener('keydown', handleAppShellDpad);
-    return () => window.removeEventListener('keydown', handleAppShellDpad);
-  }, [token, user, activePlayerItem, mobileMenuOpen, nasStatusMenuOpen, notificationsOpen, section]);
+    window.addEventListener('keydown', handleAppShellDpad, { capture: true });
+    return () => window.removeEventListener('keydown', handleAppShellDpad, { capture: true });
+  }, []);
 
   useEffect(() => {
     const handleTvInputPointerDown = (e: PointerEvent) => {
@@ -6954,7 +7029,7 @@ export default function App() {
         if (typeof data.catalogCount === 'number') setNasCatalogCount(data.catalogCount);
         if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
         if (data.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(data.assistantAvatarUrl));
-        if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
+        if (data.smartHomeState) updateSmartHomeStateIfChanged(data.smartHomeState);
         const nextHb = data.serverTime ?? new Date().toISOString();
         nasLastHeartbeatRef.current = nextHb;
         if (nasStatusMenuOpenRef.current) {
@@ -6979,7 +7054,7 @@ export default function App() {
         return false;
       }
     },
-    [syncServerIfRevisionChanged]
+    [syncServerIfRevisionChanged, updateSmartHomeStateIfChanged]
   );
 
   const handleWakeNasDevice = useCallback(
@@ -7572,11 +7647,11 @@ export default function App() {
           }
 
           if (msg.type === 'smarthome:state' && msg.remoteState) {
-            setSmartHomeState(msg.remoteState);
+            updateSmartHomeStateIfChanged(msg.remoteState);
             return;
           }
           if (msg.smartHomeState) {
-            setSmartHomeState(msg.smartHomeState);
+            updateSmartHomeStateIfChanged(msg.smartHomeState);
           }
           if (msg.type === 'pong' && typeof msg.clientTs === 'number') {
             updateNasLatency(Math.max(1, Math.round(performance.now() - msg.clientTs)));
@@ -13853,6 +13928,7 @@ export default function App() {
   useEffect(() => {
     if (!token || !user?.username) return;
     let cancelled = false;
+    const isTv = document.documentElement.dataset.isTv === 'true';
     const isAdminUser = user.role === 'admin';
     const queue: Array<() => Promise<unknown>> = [
       loadProfileView,
@@ -13868,17 +13944,17 @@ export default function App() {
     let timerId: number | null = null;
     const pump = () => {
       if (cancelled || idx >= queue.length) return;
-      if (document.visibilityState === 'hidden' || isTvRemoteBusy(2500)) {
-        timerId = window.setTimeout(pump, 1400);
+      if (document.visibilityState === 'hidden' || isTvRemoteBusy(isTv ? 5000 : 2500)) {
+        timerId = window.setTimeout(pump, isTv ? 2400 : 1400);
         return;
       }
       const loadFn = queue[idx++];
       void loadFn().catch(() => null);
       if (idx < queue.length) {
-        timerId = window.setTimeout(pump, 450);
+        timerId = window.setTimeout(pump, isTv ? 900 : 450);
       }
     };
-    timerId = window.setTimeout(pump, 1100);
+    timerId = window.setTimeout(pump, isTv ? 2600 : 1100);
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
@@ -16768,7 +16844,7 @@ export default function App() {
                   batterySaverStatus={batterySaverStatus}
                   onCollectBackupRestoreData={handleCollectBackupRestoreData}
                   onRestoreBackupPayload={handleRestoreBackupPayload}
-                  googleTvBlockedRubrics={googleTvState?.blockedRubrics}
+                  googleTvBlockedRubrics={googleTvState?.blockedRubrics ?? EMPTY_HOME_ROW_ARRAY}
                   googleTvDeviceState={googleTvState}
                   googleTvNativeStatus={googleTvNativeStatus}
                   onRequestGoogleTvChannelConfirmation={handleRequestGoogleTvChannelConfirmation}

@@ -27,6 +27,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.BaseColumns
 import android.provider.DocumentsContract
 import android.speech.RecognizerIntent
@@ -44,6 +45,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
 import android.webkit.PermissionRequest
@@ -568,6 +570,17 @@ class MainActivity : ComponentActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 runCatching { defaultFocusHighlightEnabled = false }
                 runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
+                if (getCachedTvDeviceFlags().first) {
+                    runCatching {
+                        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+                    }
+                    runCatching {
+                        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+                        if (am == null || !am.isEnabled || !am.isTouchExplorationEnabled) {
+                            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                        }
+                    }
+                }
             }
         }
         rootContainer.addView(webView)
@@ -633,6 +646,9 @@ class MainActivity : ComponentActivity() {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching { offscreenPreRaster = true }
+            }
             val (uaIsTv, _, uaIsGoogleTv) = getCachedTvDeviceFlags()
             val tvUaSuffix = when {
                 uaIsGoogleTv -> " EntenCenterAndroidTV/1.0 AndroidTV GoogleTV"
@@ -1296,6 +1312,31 @@ class MainActivity : ComponentActivity() {
                 event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
                 event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
         if (
+            isTvDevice &&
+            customView == null &&
+            ::webView.isInitialized &&
+            webView.visibility == View.VISIBLE &&
+            (isDpadDirectional || event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER)
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount > 0) {
+                    val nowUptime = SystemClock.uptimeMillis()
+                    if (nowUptime - event.eventTime > 150L) {
+                        return true
+                    }
+                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 65L) {
+                        return true
+                    }
+                }
+                lastTvDpadKeyCode = event.keyCode
+                lastTvDpadRepeatTimeMs = event.eventTime
+                if (!webView.hasFocus()) {
+                    webView.requestFocus()
+                }
+            }
+            return webView.dispatchKeyEvent(event)
+        }
+        if (
             event.action == KeyEvent.ACTION_DOWN &&
             customView == null &&
             ::webView.isInitialized &&
@@ -1306,6 +1347,9 @@ class MainActivity : ComponentActivity() {
         }
         return super.dispatchKeyEvent(event)
     }
+
+    private var lastTvDpadKeyCode: Int = 0
+    private var lastTvDpadRepeatTimeMs: Long = 0L
 
     private fun dispatchAppLifecycleToWebView(phase: String) {
         if (!::webView.isInitialized || isDestroyed) return
