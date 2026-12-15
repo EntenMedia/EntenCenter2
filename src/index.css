@@ -659,7 +659,8 @@ html:not([data-is-tv='true']) [data-dp-home-section='true'] {
   contain-intrinsic-size: auto 340px;
 }
 
-html[data-is-tv='true'] .mc-card-perf {
+html[data-is-tv='true'] .mc-card-perf,
+html[data-is-tv='true'] .mc-d5-tile {
   content-visibility: visible;
   contain: layout style paint;
 }

@@ -2443,22 +2443,29 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     () => initialUi?.tvRowLimits ?? {}
   );
   const [rowCardsHydrated, setRowCardsHydrated] = useState<boolean>(() =>
-    Boolean(initialUi?.homeSectionsExpanded)
+    displayInfo.isTv ? false : Boolean(initialUi?.homeSectionsExpanded)
   );
   const [mountedHomeSectionCount, setMountedHomeSectionCount] = useState<number>(() =>
-    initialUi?.homeSectionsExpanded ? Number.MAX_SAFE_INTEGER : displayInfo.isTv ? 2 : 4
+    displayInfo.isTv
+      ? 3
+      : initialUi?.homeSectionsExpanded
+        ? Number.MAX_SAFE_INTEGER
+        : 4
   );
   const mountedHomeSectionCountRef = useRef<number>(mountedHomeSectionCount);
   mountedHomeSectionCountRef.current = mountedHomeSectionCount;
   const visibleHomeSectionsCountRef = useRef<number>(0);
   const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
+  const initialCategoryGridLimit = displayInfo.isTv ? 18 : 36;
+  const [categoryGridLimit, setCategoryGridLimit] = useState<number>(initialCategoryGridLimit);
+  const categoryGridTailRef = useRef<HTMLDivElement | null>(null);
   const expandTvRowLimit = useCallback(
     (rowKey: MediaRowKey, minNeeded: number) => {
-      const baseDefault = displayInfo.isTv ? 12 : 14;
+      const baseDefault = displayInfo.isTv ? 8 : 14;
       setTvRowLimits((prev) => {
         const current = prev[rowKey] ?? baseDefault;
         if (minNeeded <= current) return prev;
-        return { ...prev, [rowKey]: Math.max(current + 16, minNeeded) };
+        return { ...prev, [rowKey]: Math.max(current + 12, minNeeded) };
       });
     },
     [displayInfo.isTv]
@@ -2529,6 +2536,23 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       setDesign5ChipFilter('all');
     }
   }, [selectedCategory]);
+
+  useEffect(() => {
+    setCategoryGridLimit(initialCategoryGridLimit);
+  }, [
+    initialCategoryGridLimit,
+    selectedCategory,
+    selectedInitialLetter,
+    selectedGenre,
+    searchQuery,
+    sortOption,
+    design5ChipFilter,
+    selectedPhotoAlbumKey,
+    selectedMemoryAlbumKey,
+    photoFilterFavoritesOnly,
+    selectedMusicArtistKey,
+    selectedMusicAlbumKey,
+  ]);
 
   useEffect(() => {
     persistedLibraryUiState = {
@@ -2719,9 +2743,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return true;
     }
     if (selectedCategory !== 'all') {
-      setSelectedCategory('all');
       resetSpatialTvScrollCache();
-      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      setCategoryGridLimit(initialCategoryGridLimit);
+      startTransition(() => {
+        setSelectedCategory('all');
+      });
+      window.scrollTo(0, 0);
       window.requestAnimationFrame(() => {
         const curRoot = libraryRootRef.current;
         if (!curRoot) return;
@@ -3772,7 +3799,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         ) {
           startTransition(() => {
             setMountedHomeSectionCount((prev) =>
-              Math.min(visibleHomeSectionsCountRef.current, Math.max(prev + 3, 4))
+              Math.min(visibleHomeSectionsCountRef.current, Math.max(prev + 2, 4))
             );
           });
         }
@@ -5080,11 +5107,56 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     [hiddenHomeSections]
   );
 
+  const pendingCategoryFocusRef = useRef<CategoryKey | null>(null);
+
+  const openCategory = useCallback(
+    (nextCategory: CategoryKey) => {
+      resetSpatialTvScrollCache();
+      setCategoryGridLimit(initialCategoryGridLimit);
+      setSelectedInitialLetter(null);
+      setDesign5ChipFilter('all');
+      pendingCategoryFocusRef.current = displayInfo.isTv ? nextCategory : null;
+      startTransition(() => {
+        setSelectedCategory(nextCategory);
+      });
+      window.scrollTo(0, 0);
+    },
+    [displayInfo.isTv, initialCategoryGridLimit]
+  );
+
+  useEffect(() => {
+    const targetCat = pendingCategoryFocusRef.current;
+    if (!targetCat || targetCat !== selectedCategory) return;
+    pendingCategoryFocusRef.current = null;
+    if (!displayInfo.isTv) return;
+    const rafId = window.requestAnimationFrame(() => {
+      const curRoot = libraryRootRef.current;
+      if (!curRoot || !curRoot.isConnected) return;
+      if (selectedCategory === 'all') {
+        const firstHome = pickInitialSpatialElementInScope(curRoot);
+        if (firstHome) {
+          focusSpatialElement(firstHome, true);
+        }
+        return;
+      }
+      const firstCard = curRoot.querySelector<HTMLElement>(
+        '[data-dp-grid="true"] [data-dp-card-primary="true"]'
+      );
+      const target = firstCard ?? pickInitialSpatialElementInScope(curRoot);
+      if (target) {
+        focusSpatialElement(target, true);
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [selectedCategory, displayInfo.isTv]);
+
   useEffect(() => {
     if (!isDesign5 && selectedCategory !== 'all' && hiddenSet.has(selectedCategory)) {
-      setSelectedCategory('all');
+      openCategory('all');
     }
-  }, [isDesign5, selectedCategory, hiddenSet]);
+  }, [isDesign5, selectedCategory, hiddenSet, openCategory]);
 
   const normalizedOrder = useMemo(() => {
     const baseOrder = displayInfo.isTv ? DEFAULT_TV_HOME_ROW_ORDER : DEFAULT_HOME_ROW_ORDER;
@@ -5453,18 +5525,32 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const aboveFoldMediaRowKeys = useMemo(() => {
     const rowSet = new Set<MediaRowKey>();
     const topSlice = visibleHomeSections.slice(0, initialAboveFoldSectionCount);
+    const maxRows = displayInfo.isTv ? 1 : 2;
     for (const key of topSlice) {
       if (key in rowMap) {
         rowSet.add(key as MediaRowKey);
-        if (rowSet.size >= 2) break;
+        if (rowSet.size >= maxRows) break;
       }
     }
     return rowSet;
-  }, [visibleHomeSections, initialAboveFoldSectionCount, rowMap]);
+  }, [visibleHomeSections, initialAboveFoldSectionCount, rowMap, displayInfo.isTv]);
 
   useEffect(() => {
     if (loading || selectedCategory !== 'all' || entityFilter || visibleHomeSections.length === 0) {
       return;
+    }
+    if (displayInfo.isTv) {
+      if (rowCardsHydrated) return;
+      const timerId = window.setTimeout(() => {
+        if (!isTvRemoteBusy(300)) {
+          startTransition(() => {
+            setRowCardsHydrated(true);
+          });
+        }
+      }, 450);
+      return () => {
+        window.clearTimeout(timerId);
+      };
     }
     if (rowCardsHydrated && effectiveMountedSectionCount >= visibleHomeSections.length) {
       return;
@@ -5492,6 +5578,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     visibleHomeSections.length,
     effectiveMountedSectionCount,
     rowCardsHydrated,
+    displayInfo.isTv,
   ]);
 
   useEffect(() => {
@@ -5513,13 +5600,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             setMountedHomeSectionCount((prev) =>
               Math.min(
                 visibleHomeSections.length,
-                Math.max(initialAboveFoldSectionCount, prev) + 4
+                Math.max(initialAboveFoldSectionCount, prev) + (displayInfo.isTv ? 2 : 4)
               )
             );
           });
         }
       },
-      { rootMargin: '500px 0px' }
+      { rootMargin: displayInfo.isTv ? '420px 0px' : '500px 0px' }
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -5530,6 +5617,44 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     effectiveMountedSectionCount,
     visibleHomeSections.length,
     initialAboveFoldSectionCount,
+    displayInfo.isTv,
+  ]);
+
+  const activeCategoryTotalCount = isDesign5
+    ? design5FilteredCategoryItems.length
+    : displayedCategoryItems.length;
+
+  useEffect(() => {
+    if (
+      loading ||
+      selectedCategory === 'all' ||
+      categoryGridLimit >= activeCategoryTotalCount
+    ) {
+      return;
+    }
+    const sentinel = categoryGridTailRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const step = displayInfo.isTv ? 18 : 24;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          startTransition(() => {
+            setCategoryGridLimit((prev) =>
+              Math.min(activeCategoryTotalCount, prev + step)
+            );
+          });
+        }
+      },
+      { rootMargin: displayInfo.isTv ? '420px 0px' : '600px 0px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    loading,
+    selectedCategory,
+    categoryGridLimit,
+    activeCategoryTotalCount,
+    displayInfo.isTv,
   ]);
 
   const visibleSelectableIds = useMemo(() => {
@@ -7468,7 +7593,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               <button
                 key={`d3-tile-${row.key}`}
                 type="button"
-                onClick={() => setSelectedCategory(row.key)}
+                onClick={() => openCategory(row.key)}
                 style={
                   isD3TvTiles
                     ? {
@@ -7589,7 +7714,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         >
           <button
             type="button"
-            onClick={() => setSelectedCategory('watchlist')}
+            onClick={() => openCategory('watchlist')}
             className={`rounded-2xl border border-amber-400/40 hover:border-amber-300/75 ${
               isD3TvBottom
                 ? `bg-[#181510] ${tvActionCardSpacing}`
@@ -7846,7 +7971,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   <button
                     key={tab.id}
                     type="button"
-                    onClick={() => setSelectedCategory(tab.id)}
+                    onClick={() => openCategory(tab.id)}
                     className={`${
                       displayInfo.isTv
                         ? 'min-h-[44px] px-4 py-2 text-sm gap-2 rounded-lg'
@@ -8205,7 +8330,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             onUpdateDesign5Config={
               onUpdateDesign5Config ?? (() => {})
             }
-            onOpenCategory={(cat) => setSelectedCategory(cat)}
+            onOpenCategory={(cat) => openCategory(cat)}
             onPlayContinueItem={(item) => {
               const nextEp =
                 item.kind === 'series' ? getNextUnwatchedEpisode(item) : undefined;
@@ -8600,10 +8725,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               const row = rowMap[sectionKey];
               const Icon = row.icon;
               const isAboveFoldMediaRow = aboveFoldMediaRowKeys.has(row.key);
-              const fullDefaultRowLimit = displayInfo.isTv ? 12 : 14;
+              const fullDefaultRowLimit = displayInfo.isTv ? 8 : 14;
               const defaultRowLimit = rowCardsHydrated
                 ? fullDefaultRowLimit
-                : Math.min(fullDefaultRowLimit, 6);
+                : Math.min(fullDefaultRowLimit, displayInfo.isTv ? 5 : 6);
               const rowLimit = tvRowLimits[row.key] ?? defaultRowLimit;
               const visibleRowItems =
                 row.rowItems.length > rowLimit
@@ -8621,7 +8746,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       <button
                         type="button"
                         data-dp-row-opener="true"
-                        onClick={() => setSelectedCategory(row.key)}
+                        onClick={() => openCategory(row.key)}
                         className="flex items-center gap-3 text-left group min-w-0"
                       >
                         <span className="w-9 h-9 rounded-xl bg-[#251F3D] border border-[var(--mc-d4-accent)]/40 text-[var(--mc-d4-accent)] flex items-center justify-center shrink-0">
@@ -8648,7 +8773,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => setSelectedCategory(row.key)}
+                          onClick={() => openCategory(row.key)}
                           className="px-3 py-1.5 rounded-xl bg-[#1A1630] hover:bg-[#2A2350] border border-[#322B56] text-xs font-semibold text-[var(--mc-d4-accent)] flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors"
                         >
                           <span>Alle</span>
@@ -8712,7 +8837,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 ? 'play'
                                 : 'auto',
                             false,
-                            isAboveFoldMediaRow && cardIdx < 6
+                            isAboveFoldMediaRow && cardIdx < (displayInfo.isTv ? 4 : 6)
                           )
                         )}
                       </div>
@@ -8746,7 +8871,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       <button
                         type="button"
                         data-dp-row-opener="true"
-                        onClick={() => setSelectedCategory(row.key)}
+                        onClick={() => openCategory(row.key)}
                         className="flex items-center gap-3 text-left group min-w-0"
                       >
                         <span
@@ -8836,7 +8961,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         )}
                         <button
                           type="button"
-                          onClick={() => setSelectedCategory(row.key)}
+                          onClick={() => openCategory(row.key)}
                           className={`${
                             isD3TvRow
                               ? isCompactTv
@@ -8933,7 +9058,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     ? 'play'
                                     : 'auto',
                                 isD3TvRow,
-                                isAboveFoldMediaRow && cardIdx < 6
+                                isD3TvRow
+                                  ? isAboveFoldMediaRow && cardIdx < (displayInfo.isTv ? 4 : 6)
+                                  : isAboveFoldMediaRow && cardIdx < (displayInfo.isTv ? 4 : 6)
                               )
                             )}
                       </div>
@@ -8962,7 +9089,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   <button
                     type="button"
                     data-dp-row-opener="true"
-                    onClick={() => setSelectedCategory(row.key)}
+                    onClick={() => openCategory(row.key)}
                     aria-label={`${row.label} anzeigen (${row.rowItems.length} Titel)`}
                     title={`${row.label} — ${row.subtitle}`}
                     className={`${
@@ -9071,7 +9198,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 ? 'play'
                                 : 'auto',
                             false,
-                            isAboveFoldMediaRow && cardIdx < 6
+                            isAboveFoldMediaRow && cardIdx < (displayInfo.isTv ? 4 : 6)
                           )
                         )}
                       </div>
@@ -9131,7 +9258,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 <div className="flex flex-wrap items-center gap-3 min-w-0">
                   <button
                     type="button"
-                    onClick={() => setSelectedCategory('all')}
+                    onClick={() => openCategory('all')}
                     className={`mc-d5-tile ${
                       displayInfo.isTv ? 'min-h-[54px] px-5 py-2.5 text-[24px]' : 'min-h-[44px] px-4 py-2 text-sm'
                     } rounded-[20px] font-bold flex items-center gap-2 border transition-transform shrink-0`}
@@ -9268,7 +9395,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     )}
                     <button
                       type="button"
-                      onClick={() => setSelectedCategory('all')}
+                      onClick={() => openCategory('all')}
                       className={`mc-d5-tile ${
                         displayInfo.isTv ? 'min-h-[50px] px-5 py-2 text-[24px]' : 'min-h-[42px] px-4 py-2 text-sm'
                       } rounded-[20px] font-semibold border`}
@@ -9283,11 +9410,32 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   </div>
                 </div>
               ) : (
-                <div
-                  data-dp-grid="true"
-                  className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
-                >
-                  {design5FilteredCategoryItems.map((item, idx) => {
+                <>
+                  <div
+                    data-dp-grid="true"
+                    onFocusCapture={(ev) => {
+                      if (!displayInfo.isTv || categoryGridLimit >= design5FilteredCategoryItems.length) {
+                        return;
+                      }
+                      const btn = (ev.target as HTMLElement | null)?.closest('button[data-dp-card-primary="true"]');
+                      if (!btn) return;
+                      let remaining = 0;
+                      let sib = btn.nextElementSibling;
+                      while (sib && remaining < 8) {
+                        remaining++;
+                        sib = sib.nextElementSibling;
+                      }
+                      if (remaining < 8) {
+                        startTransition(() => {
+                          setCategoryGridLimit((prev) =>
+                            Math.min(design5FilteredCategoryItems.length, prev + 18)
+                          );
+                        });
+                      }
+                    }}
+                    className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
+                  >
+                    {design5FilteredCategoryItems.slice(0, categoryGridLimit).map((item, idx) => {
                     const nextUnwatched =
                       selectedCategory === 'continue' ? getNextUnwatchedEpisode(item) : undefined;
                     const effectiveDur = Math.max(
@@ -9350,7 +9498,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             src={coverUrl}
                             alt={item.title}
                             referrerPolicy="no-referrer"
-                            loading={idx < 12 ? 'eager' : 'lazy'}
+                            loading={idx < (displayInfo.isTv ? 6 : 12) ? 'eager' : 'lazy'}
                             decoding="async"
                             onError={(e) => {
                               e.currentTarget.style.display = 'none';
@@ -9420,7 +9568,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       </button>
                     );
                   })}
-                </div>
+                  </div>
+                  {categoryGridLimit < design5FilteredCategoryItems.length && (
+                    <div ref={categoryGridTailRef} aria-hidden="true" className="h-4 w-full" />
+                  )}
+                </>
               )}
             </div>
           );
@@ -9444,7 +9596,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 <button
                   key={row.key}
                   type="button"
-                  onClick={() => setSelectedCategory(row.key)}
+                  onClick={() => openCategory(row.key)}
                   className={`w-full ${
                     displayInfo.isTv ? 'min-h-[60px] p-3 rounded-xl gap-1.5' : 'p-2.5 rounded-lg gap-1.5'
                   } flex flex-col items-center justify-center text-center transition-colors ${
@@ -9478,7 +9630,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             })}
             <button
               type="button"
-              onClick={() => setSelectedCategory('all')}
+              onClick={() => openCategory('all')}
               className={`w-full pt-2.5 border-t border-slate-800/80 px-2 py-2.5 flex flex-col items-center gap-1 ${
                 displayInfo.isTv ? 'text-xs min-h-[48px]' : 'text-[11px]'
               } text-amber-400 hover:text-amber-300 font-medium`}
@@ -9757,7 +9909,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                   Playlist: {pl.name} ({pl.itemIds.length})
                                 </option>
                               ))}
-                              {musicItems.map((tr) => (
+                              {musicItems.slice(0, 120).map((tr) => (
                                 <option key={tr.id} value={tr.id} className="bg-[#121722] text-slate-200">
                                   Titel: {tr.title}
                                 </option>
@@ -10506,7 +10658,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                   selectedGenre === 'all' && (
                     <button
                       type="button"
-                      onClick={() => setSelectedCategory('all')}
+                      onClick={() => openCategory('all')}
                       className="px-4 py-2 rounded-lg bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-semibold transition-colors whitespace-nowrap"
                     >
                       EntenTheke durchsuchen
@@ -10526,11 +10678,31 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               <div className="space-y-5">
                 <div
                   data-dp-grid="true"
+                  onFocusCapture={(ev) => {
+                    if (!displayInfo.isTv || categoryGridLimit >= displayedCategoryItems.length) {
+                      return;
+                    }
+                    const art = (ev.target as HTMLElement | null)?.closest('article');
+                    if (!art) return;
+                    let remaining = 0;
+                    let sib = art.nextElementSibling;
+                    while (sib && remaining < 8) {
+                      if (sib.tagName === 'ARTICLE') remaining++;
+                      sib = sib.nextElementSibling;
+                    }
+                    if (remaining < 8) {
+                      startTransition(() => {
+                        setCategoryGridLimit((prev) =>
+                          Math.min(displayedCategoryItems.length, prev + 18)
+                        );
+                      });
+                    }
+                  }}
                   className={`relative grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
                     isCompactTv ? 'gap-3' : 'gap-3 sm:gap-5'
                   }`}
                 >
-                  {displayedCategoryItems.map((item) =>
+                  {displayedCategoryItems.slice(0, categoryGridLimit).map((item, cardIdx) =>
                     renderPosterCard(
                       item,
                       false,
@@ -10539,10 +10711,15 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         ? 'episodes'
                         : selectedCategory === 'continue' || selectedCategory === 'recent'
                           ? 'play'
-                          : 'auto'
+                          : 'auto',
+                      false,
+                      cardIdx < (displayInfo.isTv ? 4 : 8)
                     )
                   )}
                 </div>
+                {categoryGridLimit < displayedCategoryItems.length && (
+                  <div ref={categoryGridTailRef} aria-hidden="true" className="h-4 w-full" />
+                )}
               </div>
             )}
           </div>

@@ -1130,9 +1130,10 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const homeSecRect = homeSection ? homeSection.getBoundingClientRect() : null;
     const homeSecHeight = homeSecRect ? homeSecRect.height : 0;
     const homeSecAbsTop = homeSecRect ? homeSecRect.top + winScrollY : 0;
-    const targetRect = !homeSection && !inHeader && !inHomeControls
-      ? scrollTarget.getBoundingClientRect()
-      : null;
+    const targetRect =
+      !inHeader && !inHomeControls && (!homeSection || homeSecHeight > safeHeight)
+        ? scrollTarget.getBoundingClientRect()
+        : null;
 
     try {
       target.focus({ preventScroll: true });
@@ -1152,14 +1153,29 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
       return;
     }
 
+    const scrollTargetIntoVerticalSafeZone = (rect: DOMRect) => {
+      const topSafe = Math.max(18, overscanY + 14);
+      const bottomSafe = vh - Math.max(18, overscanY + 14);
+      let deltaY = 0;
+      if (rect.top < topSafe) {
+        deltaY = rect.top - topSafe;
+      } else if (rect.bottom > bottomSafe) {
+        const pushDown = rect.bottom - bottomSafe;
+        const maxSafe = Math.max(0, rect.top - topSafe);
+        deltaY =
+          rect.height > bottomSafe - topSafe ? rect.top - topSafe : Math.min(pushDown, maxSafe);
+      }
+      if (Math.abs(deltaY) > 2) {
+        const nextY = Math.max(0, Math.round(winScrollY + deltaY));
+        window.scrollTo(0, nextY);
+        lastTvCenteredScrollY = nextY;
+      }
+    };
+
     if (homeSection) {
       if (sameHomeSection) {
-        if (homeSecHeight > safeHeight) {
-          try {
-            scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
-          } catch {
-            // ignore
-          }
+        if (homeSecHeight > safeHeight && targetRect) {
+          scrollTargetIntoVerticalSafeZone(targetRect);
         }
         return;
       }
@@ -1178,13 +1194,8 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
           window.scrollTo(0, targetScrollY);
         }
         lastTvCenteredScrollY = targetScrollY;
-      } else {
-        try {
-          scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
-        } catch {
-          scrollTarget.scrollIntoView();
-        }
-        lastTvCenteredScrollY = winScrollY;
+      } else if (targetRect) {
+        scrollTargetIntoVerticalSafeZone(targetRect);
       }
       lastTvCenteredSection = homeSection;
       return;
@@ -1192,19 +1203,7 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
 
     lastTvCenteredSection = null;
     if (targetRect) {
-      const topSafe = Math.max(18, overscanY + 14);
-      const bottomSafe = vh - Math.max(18, overscanY + 14);
-      let deltaY = 0;
-      if (targetRect.top < topSafe) {
-        deltaY = targetRect.top - topSafe;
-      } else if (targetRect.bottom > bottomSafe) {
-        const pushDown = targetRect.bottom - bottomSafe;
-        const maxSafe = Math.max(0, targetRect.top - topSafe);
-        deltaY = targetRect.height > bottomSafe - topSafe ? targetRect.top - topSafe : Math.min(pushDown, maxSafe);
-      }
-      if (Math.abs(deltaY) > 2) {
-        window.scrollTo(0, Math.max(0, Math.round(winScrollY + deltaY)));
-      }
+      scrollTargetIntoVerticalSafeZone(targetRect);
     }
     return;
   }
