@@ -1,23 +1,5 @@
 export type SpatialDirection = 'up' | 'down' | 'left' | 'right';
 
-const BASE_FOCUSABLES = [
-  'a[href]',
-  'button:not(:disabled)',
-  'input:not(:disabled):not([type="hidden"])',
-  'select:not(:disabled)',
-  'textarea:not(:disabled)',
-  '[tabindex]:not([tabindex="-1"])',
-  '[role="button"]:not([aria-disabled="true"])',
-];
-
-const FOCUSABLE_SELECTOR_DIALOG = BASE_FOCUSABLES.map(
-  (s) => `${s}:not([data-dp-skip="true"])`
-).join(', ');
-
-const FOCUSABLE_SELECTOR_BROWSE = BASE_FOCUSABLES.map(
-  (s) => `${s}:not([data-dp-skip="true"]):not([data-dp-skip-browse="true"])`
-).join(', ');
-
 interface MeasuredSpatialCandidate {
   el: HTMLElement;
   rect: DOMRect;
@@ -48,6 +30,29 @@ export function isTvRemoteBusy(idleWindowMs = 4000): boolean {
 
 const throttledEventDecisions = new WeakMap<KeyboardEvent, boolean>();
 
+let passRectCache: WeakMap<HTMLElement, DOMRect> | null = null;
+let passInteractableCache: WeakMap<HTMLElement, boolean> | null = null;
+let passClearScheduled = false;
+
+function clearSpatialPassCaches(): void {
+  passRectCache = null;
+  passInteractableCache = null;
+  passClearScheduled = false;
+}
+
+function ensureSpatialPassCaches(): {
+  rects: WeakMap<HTMLElement, DOMRect>;
+  interactables: WeakMap<HTMLElement, boolean>;
+} {
+  if (!passRectCache) passRectCache = new WeakMap<HTMLElement, DOMRect>();
+  if (!passInteractableCache) passInteractableCache = new WeakMap<HTMLElement, boolean>();
+  if (!passClearScheduled && typeof Promise !== 'undefined') {
+    passClearScheduled = true;
+    Promise.resolve().then(clearSpatialPassCaches);
+  }
+  return { rects: passRectCache, interactables: passInteractableCache };
+}
+
 /**
  * Throttles held D-Pad / arrow key auto-repeat events while keeping TV response snappy
  * and preventing multi-second event backlogs on Android TV / Google TV WebViews.
@@ -74,7 +79,7 @@ export function shouldThrottleSpatialRepeat(
     return true;
   }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 68 : 38);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 42 : 38);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     throttledEventDecisions.set(e, true);
     return true;
@@ -87,38 +92,50 @@ export function shouldThrottleSpatialRepeat(
 }
 
 function resolveElementRect(el: HTMLElement): DOMRect {
-  const rect = el.getBoundingClientRect();
-  if (rect.width >= 2 && rect.height >= 2) {
-    return rect;
-  }
-  if (el.dataset.dpCardPrimary === 'true') {
-    const article = el.closest('article');
-    if (article) {
-      return article.getBoundingClientRect();
+  const { rects } = ensureSpatialPassCaches();
+  const cached = rects.get(el);
+  if (cached) return cached;
+
+  let rect = el.getBoundingClientRect();
+  if (rect.width < 2 || rect.height < 2) {
+    if (el.dataset.dpCardPrimary === 'true') {
+      const article = el.closest('article');
+      if (article) {
+        rect = article.getBoundingClientRect();
+      }
     }
   }
+  rects.set(el, rect);
   return rect;
 }
 
 function isElementInteractableStrict(el: HTMLElement): boolean {
-  if (!el.isConnected || el.hidden || el.getClientRects().length === 0) return false;
-  if (el.closest('[aria-hidden="true"], [inert], [data-dp-inactive-view="true"]')) return false;
-  const checkVis = (el as HTMLElement & {
-    checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
-  }).checkVisibility;
-  if (typeof checkVis === 'function') {
-    return Boolean(checkVis.call(el, { checkOpacity: false, checkVisibilityCSS: true }));
-  }
-  const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') {
-    return false;
-  }
-  return true;
-}
+  const { interactables } = ensureSpatialPassCaches();
+  const cached = interactables.get(el);
+  if (cached !== undefined) return cached;
 
-function isInsideLockedTvGate(el: HTMLElement): boolean {
-  const gate = el.closest<HTMLElement>('[data-dp-tv-gate-locked="true"]');
-  return Boolean(gate && gate !== el);
+  let ok = false;
+  if (
+    el.isConnected &&
+    !el.hidden &&
+    el.getClientRects().length > 0 &&
+    !el.closest('[aria-hidden="true"], [inert], [data-dp-inactive-view="true"]')
+  ) {
+    const checkVis = (el as HTMLElement & {
+      checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
+    }).checkVisibility;
+    if (typeof checkVis === 'function') {
+      ok = Boolean(checkVis.call(el, { checkOpacity: false, checkVisibilityCSS: true }));
+    } else {
+      const style = window.getComputedStyle(el);
+      ok =
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        style.pointerEvents !== 'none';
+    }
+  }
+  interactables.set(el, ok);
+  return ok;
 }
 
 function isEligibleFocusableElement(el: HTMLElement, isDialogScope: boolean): boolean {
@@ -732,6 +749,25 @@ export function findNextSpatialElement(
       return structResult.target;
     }
 
+    if (scopeRoot.dataset.ententhekeRoot === 'true') {
+      const homeControls = current.closest<HTMLElement>('[data-dp-home-controls="true"]');
+      if (homeControls) {
+        const curCtrlRect = resolveElementRect(current);
+        if (curCtrlRect.width >= 2 && curCtrlRect.height >= 2) {
+          const ctrlMatch = scoreCandidatesFromRect(
+            collectMeasuredCandidates(homeControls),
+            current,
+            curCtrlRect,
+            direction
+          );
+          if (ctrlMatch) return ctrlMatch;
+        }
+        if (direction === 'left' || direction === 'right' || direction === 'up') {
+          return null;
+        }
+      }
+    }
+
     // 3. Structural section-scoped vertical fast path on EntenTheke home rows (zero coordinate-scan on TV)
     if (
       (direction === 'up' || direction === 'down') &&
@@ -746,18 +782,15 @@ export function findNextSpatialElement(
             const inStructGrid = Boolean(current.closest('[data-dp-structural-grid="true"]'));
             const isMediaRow = Boolean(curSection.querySelector('[data-dp-row-track="true"]'));
             if (!isMediaRow && !inStructGrid && curSection.dataset.dpTvGateLocked !== 'true') {
-              const sectionFocusables = curSection.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR_BROWSE);
-              if (sectionFocusables.length > 1 && sectionFocusables.length <= 14) {
+              const enabledList = collectFocusableElementsPruned(curSection, false, 16);
+              if (enabledList.length > 1 && enabledList.length <= 14) {
                 let insideCurIdx = -1;
-                const enabledList: HTMLElement[] = [];
-                for (let i = 0; i < sectionFocusables.length; i++) {
-                  const el = sectionFocusables[i];
-                  if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-                    continue;
+                for (let i = 0; i < enabledList.length; i++) {
+                  const el = enabledList[i];
+                  if (el === current) {
+                    insideCurIdx = i;
+                    break;
                   }
-                  if (isInsideLockedTvGate(el)) continue;
-                  if (el === current) insideCurIdx = enabledList.length;
-                  enabledList.push(el);
                 }
                 const nextInsideIdx = direction === 'down' ? insideCurIdx + 1 : insideCurIdx - 1;
                 if (insideCurIdx !== -1 && nextInsideIdx >= 0 && nextInsideIdx < enabledList.length) {
@@ -906,42 +939,77 @@ export function findNextSpatialElement(
         return sameSectionMatch;
       }
 
-      if (direction === 'up' || direction === 'down') {
-        const allSections = collectVisibleSectionsPruned(scopeRoot);
-        if (allSections.length > 1) {
-          let curSecIdx = -1;
-          for (let i = 0; i < allSections.length; i++) {
-            if (allSections[i] === curSection) {
-              curSecIdx = i;
-              break;
+      const allSections = collectVisibleSectionsPruned(scopeRoot);
+      let curSecIdx = -1;
+      for (let i = 0; i < allSections.length; i++) {
+        if (allSections[i] === curSection) {
+          curSecIdx = i;
+          break;
+        }
+      }
+
+      if (curSecIdx !== -1 && allSections.length > 1) {
+        if (direction === 'up' || direction === 'down') {
+          const step = direction === 'down' ? 1 : -1;
+          let checked = 0;
+          for (let i = curSecIdx + step; i >= 0 && i < allSections.length; i += step) {
+            const neighborSec = allSections[i];
+            if (curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
+              continue;
             }
+            const nbRect = resolveElementRect(neighborSec);
+            if (nbRect.width < 2 || nbRect.height < 2) continue;
+            if (direction === 'down' && nbRect.bottom <= curRect.top + 2) continue;
+            if (direction === 'up' && nbRect.top >= curRect.bottom - 2) continue;
+            const neighborCandidates = collectMeasuredCandidates(neighborSec);
+            if (neighborCandidates.length === 0) continue;
+            const neighborMatch = scoreCandidatesFromRect(
+              neighborCandidates,
+              current,
+              curRect,
+              direction
+            );
+            if (neighborMatch) {
+              return neighborMatch;
+            }
+            checked++;
+            if (checked >= 3) break;
           }
-          if (curSecIdx !== -1) {
-            const step = direction === 'down' ? 1 : -1;
-            let checked = 0;
-            for (let i = curSecIdx + step; i >= 0 && i < allSections.length; i += step) {
-              const neighborSec = allSections[i];
-              if (curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
-                continue;
-              }
-              const neighborCandidates = collectMeasuredCandidates(neighborSec);
-              if (neighborCandidates.length === 0) continue;
-              const neighborMatch = scoreCandidatesFromRect(
-                neighborCandidates,
-                current,
-                curRect,
-                direction
-              );
-              if (neighborMatch) {
-                return neighborMatch;
-              }
+          if (!(direction === 'up' && curSecIdx === 0)) {
+            return null;
+          }
+        } else {
+          // Left/Right at edge of a section: check up to 2 adjacent sibling sections only if vertically aligned (e.g. 2-col layout)
+          const step = direction === 'right' ? 1 : -1;
+          let checked = 0;
+          for (let i = curSecIdx + step; i >= 0 && i < allSections.length; i += step) {
+            const neighborSec = allSections[i];
+            if (curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
+              continue;
+            }
+            const nbRect = resolveElementRect(neighborSec);
+            if (nbRect.width < 2 || nbRect.height < 2) continue;
+            const vGap = intervalGap(curRect.top, curRect.bottom, nbRect.top, nbRect.bottom);
+            if (vGap > Math.max(curRect.height, nbRect.height) * 0.75 + 24) {
               checked++;
-              if (checked >= 3) break;
+              if (checked >= 2) break;
+              continue;
             }
-            if (!(direction === 'up' && curSecIdx === 0)) {
-              return null;
+            const neighborCandidates = collectMeasuredCandidates(neighborSec);
+            if (neighborCandidates.length === 0) continue;
+            const neighborMatch = scoreCandidatesFromRect(
+              neighborCandidates,
+              current,
+              curRect,
+              direction
+            );
+            if (neighborMatch) {
+              return neighborMatch;
             }
+            checked++;
+            if (checked >= 2) break;
           }
+          return null;
         }
       }
     }
@@ -1092,10 +1160,12 @@ function getCachedTvOverscanPx(): { overscanX: number; overscanY: number } {
 }
 
 let lastTvCenteredSection: HTMLElement | null = null;
+let lastTvCenteredSectionFitsSafeHeight = false;
 let lastTvCenteredScrollY = -1;
 
 export function resetSpatialTvScrollCache(): void {
   lastTvCenteredSection = null;
+  lastTvCenteredSectionFitsSafeHeight = false;
   lastTvCenteredScrollY = -1;
 }
 
@@ -1192,11 +1262,26 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
 
     const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
     const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
+    const sameHomeSection = Boolean(homeSection && homeSection === lastTvCenteredSection);
+
+    if (hScroller && nextHScrollLeft !== null && nextHScrollLeft !== hScroller.scrollLeft) {
+      hScroller.scrollLeft = nextHScrollLeft;
+      clearSpatialPassCaches();
+    }
+
+    if (homeSection && sameHomeSection && lastTvCenteredSectionFitsSafeHeight && !inHeader && !inHomeControls) {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+      return;
+    }
+
     const winScrollY = window.scrollY;
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
     const safeVerticalPad = Math.max(24, overscanY * 2 + 12);
     const safeHeight = Math.max(120, vh - safeVerticalPad);
-    const sameHomeSection = Boolean(homeSection && homeSection === lastTvCenteredSection);
     const homeSecRect = homeSection ? homeSection.getBoundingClientRect() : null;
     const homeSecHeight = homeSecRect ? homeSecRect.height : 0;
     const homeSecAbsTop = homeSecRect ? homeSecRect.top + winScrollY : 0;
@@ -1205,21 +1290,18 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         ? scrollTarget.getBoundingClientRect()
         : null;
 
-    try {
-      target.focus({ preventScroll: true });
-    } catch {
-      target.focus();
-    }
-
-    if (hScroller && nextHScrollLeft !== null && nextHScrollLeft !== hScroller.scrollLeft) {
-      hScroller.scrollLeft = nextHScrollLeft;
-    }
-
     if (inHeader || inHomeControls) {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
       if (winScrollY > 0) {
         window.scrollTo(0, 0);
+        clearSpatialPassCaches();
       }
       lastTvCenteredSection = null;
+      lastTvCenteredSectionFitsSafeHeight = false;
       return;
     }
 
@@ -1238,40 +1320,62 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
       if (Math.abs(deltaY) > 2) {
         const nextY = Math.max(0, Math.round(winScrollY + deltaY));
         window.scrollTo(0, nextY);
+        clearSpatialPassCaches();
         lastTvCenteredScrollY = nextY;
       }
     };
 
     if (homeSection) {
+      const fitsSafe = homeSecHeight <= safeHeight + 8;
       if (sameHomeSection) {
-        if (homeSecHeight > safeHeight && targetRect) {
+        if (!fitsSafe && targetRect) {
           scrollTargetIntoVerticalSafeZone(targetRect);
         }
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+        lastTvCenteredSectionFitsSafeHeight = fitsSafe;
         return;
       }
 
       if (homeSecAbsTop <= safeHeight * 0.45 && homeSecAbsTop + homeSecHeight <= vh - overscanY - 6) {
         if (winScrollY > 0) {
           window.scrollTo(0, 0);
+          clearSpatialPassCaches();
         }
         lastTvCenteredScrollY = 0;
-      } else if (homeSecHeight <= safeHeight + 8) {
+      } else if (fitsSafe) {
         const targetScrollY = Math.max(
           0,
           Math.round(homeSecAbsTop + (homeSecHeight - vh) * 0.5)
         );
         if (Math.abs(targetScrollY - winScrollY) > 4) {
           window.scrollTo(0, targetScrollY);
+          clearSpatialPassCaches();
         }
         lastTvCenteredScrollY = targetScrollY;
       } else if (targetRect) {
         scrollTargetIntoVerticalSafeZone(targetRect);
       }
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
       lastTvCenteredSection = homeSection;
+      lastTvCenteredSectionFitsSafeHeight = fitsSafe;
       return;
     }
 
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
     lastTvCenteredSection = null;
+    lastTvCenteredSectionFitsSafeHeight = false;
     if (targetRect) {
       scrollTargetIntoVerticalSafeZone(targetRect);
     }
@@ -1538,7 +1642,47 @@ export function findCrossRegionSpatialTarget(
     }
     candidates = partial.length > 0 ? partial : collectMeasuredCandidates(entenRoot);
   } else {
-    candidates = collectMeasuredCandidates(targetRegion);
+    const targetSections = collectVisibleSectionsPruned(targetRegion);
+    if (targetSections.length > 1) {
+      if (!current || !current.isConnected) {
+        for (let i = 0; i < targetSections.length; i++) {
+          const secPick = pickInitialSpatialElementInScope(targetSections[i]);
+          if (secPick) return secPick;
+        }
+        candidates = [];
+      } else {
+        const curAnchorRect = resolveElementRect(current);
+        const curAnchorCy = curAnchorRect.top + curAnchorRect.height * 0.5;
+        const rankedSections: { sec: HTMLElement; dy: number }[] = [];
+        for (let i = 0; i < targetSections.length; i++) {
+          const sec = targetSections[i];
+          const secRect = resolveElementRect(sec);
+          if (secRect.width < 2 || secRect.height < 2) continue;
+          const dy =
+            curAnchorRect.bottom <= secRect.top
+              ? secRect.top - curAnchorRect.bottom
+              : secRect.bottom <= curAnchorRect.top
+                ? curAnchorRect.top - secRect.bottom
+                : Math.abs(secRect.top + secRect.height * 0.5 - curAnchorCy) * 0.25;
+          rankedSections.push({ sec, dy });
+        }
+        rankedSections.sort((a, b) => a.dy - b.dy);
+        const pruned: MeasuredSpatialCandidate[] = [];
+        const maxScan = Math.min(rankedSections.length, 2);
+        for (let i = 0; i < maxScan; i++) {
+          const secCands = collectMeasuredCandidates(rankedSections[i].sec);
+          for (let j = 0; j < secCands.length; j++) {
+            pruned.push(secCands[j]);
+          }
+          if (pruned.length > 0 && rankedSections[i].dy <= 48) {
+            break;
+          }
+        }
+        candidates = pruned.length > 0 ? pruned : collectMeasuredCandidates(targetRegion);
+      }
+    } else {
+      candidates = collectMeasuredCandidates(targetRegion);
+    }
   }
 
   if (candidates.length === 0) return null;

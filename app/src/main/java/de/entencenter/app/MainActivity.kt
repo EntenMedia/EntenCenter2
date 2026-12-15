@@ -571,6 +571,8 @@ class MainActivity : ComponentActivity() {
                 runCatching { defaultFocusHighlightEnabled = false }
                 runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false) }
                 if (getCachedTvDeviceFlags().first) {
+                    isHapticFeedbackEnabled = false
+                    isSoundEffectsEnabled = false
                     runCatching {
                         importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
                     }
@@ -646,10 +648,10 @@ class MainActivity : ComponentActivity() {
             setSupportZoom(false)
             builtInZoomControls = false
             displayZoomControls = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                runCatching { offscreenPreRaster = true }
-            }
             val (uaIsTv, _, uaIsGoogleTv) = getCachedTvDeviceFlags()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                runCatching { offscreenPreRaster = !uaIsTv }
+            }
             val tvUaSuffix = when {
                 uaIsGoogleTv -> " EntenCenterAndroidTV/1.0 AndroidTV GoogleTV"
                 uaIsTv -> " EntenCenterAndroidTV/1.0 AndroidTV"
@@ -1321,10 +1323,10 @@ class MainActivity : ComponentActivity() {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 if (event.repeatCount > 0) {
                     val nowUptime = SystemClock.uptimeMillis()
-                    if (nowUptime - event.eventTime > 150L) {
+                    if (nowUptime - event.eventTime > 220L) {
                         return true
                     }
-                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 65L) {
+                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 40L) {
                         return true
                     }
                 }

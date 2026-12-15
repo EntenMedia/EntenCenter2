@@ -1,0 +1,375 @@
+{
+  "version": 1,
+  "username": "kevin",
+  "profile": {
+    "id": "usr-kevin",
+    "username": "kevin",
+    "displayName": "Kevin (Admin)",
+    "role": "admin",
+    "fskLimit": 18,
+    "avatarColor": "#EAB308",
+    "hasAvatar": false,
+    "hasNasWriteAccess": true,
+    "createdAt": "2026-10-01T18:00:00Z"
+  },
+  "preferences": {
+    "theme": "cinema-amber",
+    "customTheme": {
+      "activeFor": "none",
+      "design1": {
+        "background": "#0B0E14",
+        "sidebar": "#0F141E",
+        "surface": "#121722",
+        "accent": "#FBBF24",
+        "text": "#F1F5F9",
+        "border": "#1E293B"
+      },
+      "design2": {
+        "background": "#1E2229",
+        "sidebar": "#3A404C",
+        "surface": "#4A5260",
+        "accent": "#CBD5E1",
+        "text": "#F8FAFC",
+        "border": "#94A3B8"
+      },
+      "design3": {
+        "background": "#07090E",
+        "sidebar": "#0B0E16",
+        "surface": "#131722",
+        "accent": "#F59E0B",
+        "text": "#F8FAFC",
+        "border": "#785A28"
+      },
+      "design5": {
+        "background": "#0E0B1A",
+        "sidebar": "#090714",
+        "surface": "#1A1630",
+        "accent": "#7DA2FF",
+        "text": "#F1EFFA",
+        "border": "#2E2854"
+      }
+    },
+    "design3CategoryColors": {
+      "movie": "#FBBF24",
+      "series": "#34D399",
+      "continue": "#38BDF8",
+      "watchlist": "#A78BFA",
+      "recently_added": "#2DD4BF",
+      "recent": "#818CF8",
+      "image": "#A3E635",
+      "music": "#FB7185",
+      "video": "#22D3EE",
+      "other": "#C084FC"
+    },
+    "design4Colors": {
+      "accentColor": "#7DA2FF",
+      "baseColor": "#0E0B1A"
+    },
+    "design5Config": {
+      "tiles": [
+        {
+          "id": "continue",
+          "size": "3x2",
+          "color": "#2D4FA8"
+        },
+        {
+          "id": "movie",
+          "size": "1x1",
+          "color": "#4B2A8F"
+        },
+        {
+          "id": "series",
+          "size": "1x1",
+          "color": "#6A35A8"
+        },
+        {
+          "id": "music",
+          "size": "1x2",
+          "color": "#3B3A9E"
+        },
+        {
+          "id": "new_episodes",
+          "size": "2x1",
+          "color": "#1F3F7A"
+        },
+        {
+          "id": "watchlist",
+          "size": "1x1",
+          "color": "#5B2D8C"
+        },
+        {
+          "id": "calendar",
+          "size": "2x1",
+          "color": "#3A2F8F"
+        },
+        {
+          "id": "image",
+          "size": "2x2",
+          "color": "#2A5FB0"
+        },
+        {
+          "id": "downloads",
+          "size": "1x1",
+          "color": "#7A3FB0"
+        },
+        {
+          "id": "recently_added",
+          "size": "2x1",
+          "color": "#26215C"
+        },
+        {
+          "id": "assistant",
+          "size": "1x1",
+          "color": "#251F3D"
+        },
+        {
+          "id": "settings",
+          "size": "1x1",
+          "color": "#251F3D"
+        }
+      ],
+      "autoColorize": false,
+      "baseColor": "#0E0B1A",
+      "accentColor": "#7DA2FF"
+    },
+    "autoTheme": {
+      "mode": "off",
+      "dayTheme": "light",
+      "nightTheme": "cinema-amber",
+      "dayStartTime": "07:00",
+      "nightStartTime": "19:00",
+      "latitude": null,
+      "longitude": null,
+      "locationLabel": null,
+      "lastLocationUpdatedAt": null
+    },
+    "homeSectionOrder": [
+      "ask_duck",
+      "recommendations",
+      "duck_radar",
+      "quick_tiles",
+      "movie",
+      "series",
+      "continue",
+      "recent",
+      "watchlist",
+      "recently_added",
+      "image",
+      "music",
+      "video",
+      "other"
+    ],
+    "hiddenHomeSections": [],
+    "showHomeCategoryTabs": false,
+    "showHomeFilterSearch": false,
+    "showHeaderDpadIndicator": false,
+    "tvBackLongPressMode": "off",
+    "reduceAnimations": false,
+    "audioPlayerMode": "internal",
+    "duckAssistantEnabled": true,
+    "duckAssistantToneStyle": "humorous",
+    "duckAssistantOpeningWord": "Quak!",
+    "playerControlsTimeoutSec": 3,
+    "playerSeekBackwardSec": 30,
+    "playerSeekForwardSec": 30,
+    "playerSuspendHomeDuringPlayback": true,
+    "playerTvPerformanceMode": true,
+    "playerTvUpscalingEnabled": false,
+    "playerTvUpscalingFilter": "sharpen",
+    "playerMobileEnhanceEnabled": false,
+    "playerMobileEnhanceFilter": "sharpen",
+    "playerEqualizerPreset": "off",
+    "playerEqualizerCustomBands": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "playerNightMode": "off",
+    "playerSubtitleSize": "medium",
+    "playerSubtitleBg": "dark",
+    "playerSubtitleColor": "white",
+    "playerCrossfadeSec": 0,
+    "playerShowSkipIntro": true,
+    "playerAutoNextCountdownSec": 10,
+    "playerBottomBarLeft": [],
+    "playerBottomBarRight": [
+      "tracks",
+      "options"
+    ],
+    "playerBottomBarDisplayMode": "icons_and_labels",
+    "playerTopRow2": [],
+    "playerTopRow2DisplayMode": "icons_only",
+    "playerEndlessMixEnabled": true,
+    "playerReplayGainEnabled": true,
+    "favoritePhotoIds": [],
+    "calendarSeriesStartsScope": "favorites",
+    "calendarNewEpisodesScope": "favorites",
+    "calendarNotificationMode": "favorites_all",
+    "calendarDisplaySettings": {
+      "newSeries": "all",
+      "newSeasons": "all",
+      "newEpisodes": "all"
+    },
+    "filmNotificationMode": "favorites",
+    "batterySaver": {
+      "mode": "auto",
+      "thresholdPercent": 20,
+      "reduceUiPolling": true,
+      "pauseBackgroundSync": true
+    },
+    "photoSlideshow": {
+      "intervalSec": 6,
+      "kenBurns": true,
+      "transition": "fade",
+      "transitionDurationMs": 700,
+      "shuffle": false,
+      "loop": true,
+      "fitMode": "contain",
+      "showCaptions": true,
+      "musicItemId": null,
+      "musicVolume": 0.75,
+      "albumSoundtracks": {}
+    },
+    "googleTvSelectedChannels": []
+  },
+  "watchlistIds": [
+    "nas-alpen-04",
+    "nas-bergwacht-06"
+  ],
+  "favorites": {
+    "auto": [
+      "Schattenwald",
+      "Sturmfeuer Nordsee",
+      "Code Null: Frankfurt",
+      "Grenzgrat",
+      "Die Elbe-Akte"
+    ],
+    "manual": [
+      "Babylon Spree"
+    ],
+    "muted": []
+  },
+  "collections": [],
+  "watchHistory": [
+    {
+      "username": "kevin",
+      "mediaId": "nas-dark-01",
+      "tmdbId": 70523,
+      "title": "Schattenwald",
+      "mediaType": "series",
+      "genre": "Sci-Fi & Mystery",
+      "watchedMinutes": 38,
+      "episodesWatched": 14,
+      "currentSeason": 3,
+      "currentEpisode": 4,
+      "currentEpisodeTitle": "Der Riss im Sektor 4",
+      "lastWatchedAt": "2026-11-11T21:40:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-nordic-02",
+      "tmdbId": 91244,
+      "title": "Sturmfeuer Nordsee",
+      "mediaType": "series",
+      "genre": "Krimi & Thriller",
+      "watchedMinutes": 49,
+      "episodesWatched": 10,
+      "currentSeason": 2,
+      "currentEpisode": 6,
+      "currentEpisodeTitle": "Leuchtfeuer 19",
+      "lastWatchedAt": "2026-11-10T20:15:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-berlin-03",
+      "tmdbId": 84102,
+      "title": "Nachtlinie Berlin",
+      "mediaType": "movie",
+      "genre": "Neo-Noir Thriller",
+      "watchedMinutes": 128,
+      "episodesWatched": 1,
+      "lastWatchedAt": "2026-11-08T22:10:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-alpen-04",
+      "tmdbId": 66018,
+      "title": "Gipfelstille — Die Alpen",
+      "mediaType": "movie",
+      "genre": "Dokumentation",
+      "watchedMinutes": 64,
+      "episodesWatched": 1,
+      "lastWatchedAt": "2026-11-06T19:05:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-krypto-05",
+      "tmdbId": 99310,
+      "title": "Code Null: Frankfurt",
+      "mediaType": "series",
+      "genre": "Drama & Wirtschaft",
+      "watchedMinutes": 46,
+      "episodesWatched": 8,
+      "currentSeason": 1,
+      "currentEpisode": 8,
+      "currentEpisodeTitle": "Notstrom",
+      "lastWatchedAt": "2026-10-18T20:45:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-bergwacht-06",
+      "tmdbId": 55104,
+      "title": "Grenzgrat",
+      "mediaType": "series",
+      "genre": "Abenteuer & Krimi",
+      "watchedMinutes": 52,
+      "episodesWatched": 6,
+      "currentSeason": 1,
+      "currentEpisode": 6,
+      "currentEpisodeTitle": "Eisspalte",
+      "lastWatchedAt": "2026-09-24T21:15:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-bunker-07",
+      "tmdbId": 44190,
+      "title": "Akte Schwarzwald",
+      "mediaType": "movie",
+      "genre": "Mystery & Thriller",
+      "watchedMinutes": 114,
+      "episodesWatched": 1,
+      "lastWatchedAt": "2026-08-14T22:00:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-leuchtturm-08",
+      "tmdbId": 39201,
+      "title": "Kaltwasser",
+      "mediaType": "movie",
+      "genre": "Krimi & Drama",
+      "watchedMinutes": 108,
+      "episodesWatched": 1,
+      "lastWatchedAt": "2025-11-19T20:30:00Z"
+    },
+    {
+      "username": "kevin",
+      "mediaId": "nas-elbe-09",
+      "tmdbId": 77412,
+      "title": "Die Elbe-Akte",
+      "mediaType": "series",
+      "genre": "Krimi & Historie",
+      "watchedMinutes": 48,
+      "episodesWatched": 5,
+      "currentSeason": 1,
+      "currentEpisode": 5,
+      "currentEpisodeTitle": "Speicherstadt 1978",
+      "lastWatchedAt": "2026-04-16T20:30:00Z"
+    }
+  ],
+  "nasConnection": null,
+  "syncedAt": "2026-12-15T14:21:39.014Z"
+}

@@ -645,6 +645,21 @@ function preloadSectionChunk(sectionId: SectionId): void {
   }
 }
 
+let tvSidebarFocusPreloadTimer: number | null = null;
+function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
+  if (!isTv || typeof window === 'undefined') {
+    preloadSectionChunk(sectionId);
+    return;
+  }
+  if (tvSidebarFocusPreloadTimer !== null) {
+    window.clearTimeout(tvSidebarFocusPreloadTimer);
+  }
+  tvSidebarFocusPreloadTimer = window.setTimeout(() => {
+    tvSidebarFocusPreloadTimer = null;
+    preloadSectionChunk(sectionId);
+  }, 160);
+}
+
 const ViewLoadingFallback: React.FC = () => (
   <AppSkeleton variant="library" />
 );
@@ -14912,7 +14927,7 @@ export default function App() {
                       aria-label={child.label}
                       title={child.label}
                       onPointerEnter={() => preloadSectionChunk(child.id)}
-                      onFocus={() => preloadSectionChunk(child.id)}
+                      onFocus={() => preloadSectionChunkOnFocus(child.id, displayInfo.isTv)}
                       onClick={() => {
                         if (child.adminTab !== undefined) {
                           setAdminActiveTab(child.adminTab);
@@ -14969,7 +14984,7 @@ export default function App() {
           }
           title={item.label}
           onPointerEnter={() => preloadSectionChunk(item.id)}
-          onFocus={() => preloadSectionChunk(item.id)}
+          onFocus={() => preloadSectionChunkOnFocus(item.id, displayInfo.isTv)}
           onClick={() => navigateToSection(item.id, isMobile)}
           className={`relative w-full ${
             iconOnly

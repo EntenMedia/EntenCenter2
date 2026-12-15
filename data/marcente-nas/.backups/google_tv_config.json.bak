@@ -1,0 +1,20 @@
+{
+  "blockedRubrics": [],
+  "devices": {
+    "dev-56d45f95-0e39-4081-a9c1-910e7a94037a": {
+      "deviceId": "dev-56d45f95-0e39-4081-a9c1-910e7a94037a",
+      "deviceName": "Tablet-Browser",
+      "deviceKind": "tablet",
+      "isTv": false,
+      "lastSeenAt": "2026-12-15T14:18:24.371Z",
+      "firstSetupByUsername": null,
+      "priorityUsername": null,
+      "priorityAutoAssigned": false,
+      "publishedChannelKeys": [],
+      "publishedChannelLabels": [],
+      "publishedAt": null,
+      "updatedAt": "2026-12-15T14:18:24.371Z"
+    }
+  },
+  "updatedAt": "2026-12-15T14:18:24.372Z"
+}

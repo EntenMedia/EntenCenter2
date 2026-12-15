@@ -3809,7 +3809,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       </section>
 
       {/* Admin-Untermenüs (auf- und zuklappbar + Alle auf-/zuklappen) */}
-      <div className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section aria-label="Admin-Untermenüs" className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
         <div
           className={`px-4 py-3 flex flex-wrap items-center justify-between gap-2 ${
             adminSubmenuBarOpen ? 'border-b border-slate-800/80' : ''
@@ -3860,7 +3860,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                 { id: 'assistant', label: 'Enten-Assistent' },
                 { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
                 { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
-                { id: 'googleTv', label: `Google TV & Geräte (${googleTvOverview?.devices.length ?? 0})` },
+                { id: 'googleTv', label: `Google TV & Geräte (${googleTvOverview?.devices?.length ?? 0})` },
                 { id: 'design5', label: 'Design 5 — Kachelraster' },
                 { id: 'network', label: 'Netzwerk-Konfiguration' },
                 { id: 'paths', label: 'Pfad-Einstellungen' },
@@ -3884,7 +3884,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
             ))}
           </nav>
         )}
-      </div>
+      </section>
 
       {/* Benachrichtigungen an alle Benutzer */}
       {showNotificationsSection && (
@@ -4657,7 +4657,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                   Bekannte Geräte &amp; Vorrang-Nutzer
                 </h3>
                 <span className="text-xs text-slate-400 tabular-nums">
-                  {googleTvOverview?.devices.length ?? 0} Gerät(e) bekannt
+                  {googleTvOverview?.devices?.length ?? 0} Gerät(e) bekannt
                 </span>
               </div>
 
@@ -4666,7 +4666,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                   <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
                   <span>Lade bekannte TV-Geräte und Kanalzuordnungen…</span>
                 </div>
-              ) : !googleTvOverview || googleTvOverview.devices.length === 0 ? (
+              ) : !googleTvOverview || !(googleTvOverview.devices?.length) ? (
                 <div className="p-5 rounded-xl bg-[#0B0E14] border border-slate-800 text-xs text-slate-400">
                   Noch kein TV-Gerät beim NAS registriert. Sobald sich EntenCenter auf einem
                   Android-TV- oder Google-TV-Gerät anmeldet, erscheint das Gerät hier automatisch.
@@ -4676,7 +4676,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                   {googleTvOverview.devices.map((dev) => {
                     const isSavingDev = savingGoogleTvDeviceId === dev.deviceId;
                     const candidateUsers =
-                      googleTvOverview.users.length > 0
+                      (googleTvOverview.users?.length ?? 0) > 0
                         ? googleTvOverview.users
                         : profiles.map((p) => ({
                             username: p.username,
@@ -4690,13 +4690,13 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                       (u) => u.username === dev.priorityUsername
                     );
                     const effectivePreviewKeys: HomeRowKey[] =
-                      dev.publishedChannelKeys.length > 0
+                      (dev.publishedChannelKeys?.length ?? 0) > 0
                         ? dev.publishedChannelKeys
                         : (selectedPriorityUser?.googleTvSelectedChannels ?? []).filter(
                             (k) => !blockedSet.has(k)
                           );
                     const previewLabels =
-                      dev.publishedChannelLabels.length > 0
+                      (dev.publishedChannelLabels?.length ?? 0) > 0
                         ? dev.publishedChannelLabels
                         : effectivePreviewKeys.map((k) => HOME_ROW_TEXT_META[k]?.label ?? k);
 
