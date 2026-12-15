@@ -608,7 +608,7 @@ const DEFAULT_NAS_CONNECTION_FORM: NasConnectionConfig = {
   updatedAt: null,
 };
 
-export const ProfileView: React.FC<ProfileViewProps> = ({
+const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   user,
   token,
   preferences,
@@ -1402,10 +1402,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
+  const nasConnectionLoadedRef = useRef(false);
+  const profileFolderLoadedRef = useRef(false);
+
   useEffect(() => {
-    void loadNasConnection();
-    void loadProfileFolder();
-  }, [loadNasConnection, loadProfileFolder]);
+    if (openSections.nasSettings || openSections.credentials) {
+      if (!nasConnectionLoadedRef.current) {
+        nasConnectionLoadedRef.current = true;
+        void loadNasConnection();
+      }
+    }
+  }, [loadNasConnection, openSections.credentials, openSections.nasSettings]);
+
+  useEffect(() => {
+    if (openSections.nasSettings) {
+      if (!profileFolderLoadedRef.current) {
+        profileFolderLoadedRef.current = true;
+        void loadProfileFolder();
+      }
+    }
+  }, [loadProfileFolder, openSections.nasSettings]);
 
   const visibleNasProtocolOptions = NAS_PROTOCOL_OPTIONS.filter((p) =>
     allowedNasProtocols.includes(p.id)
@@ -1856,12 +1872,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }, [user.username]);
 
   useEffect(() => {
+    if (!openSections.driveBackup) return;
     if (googleAccessToken) {
       void refreshDriveFileStatus(googleAccessToken);
     } else {
       setDriveBackupFiles([]);
     }
-  }, [googleAccessToken, refreshDriveFileStatus]);
+  }, [googleAccessToken, openSections.driveBackup, refreshDriveFileStatus]);
 
   const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -5322,7 +5339,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
             </div>
 
             {/* Bereich Design 2: Grau, Silber & Glassy + Freie Farbauswahl */}
-            <div className="rounded-xl bg-gradient-to-br from-slate-700/25 via-slate-800/35 to-slate-900/40 backdrop-blur-md border border-slate-400/25 p-4 space-y-3">
+            <div className="rounded-xl bg-gradient-to-br from-slate-700/25 via-slate-800/35 to-slate-900/40 border border-slate-400/25 p-4 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h4 className="font-display text-xs sm:text-sm font-semibold text-slate-100">
@@ -5354,7 +5371,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                       type="button"
                       onClick={() => handleSelectTheme(themeOpt.id)}
                       aria-pressed={active || autoApplied}
-                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 backdrop-blur-md transition-colors ${
+                      className={`w-full p-3.5 rounded-xl border text-left flex items-center justify-between gap-3 transition-colors ${
                         active || autoApplied
                           ? 'bg-slate-600/40 border-slate-200/70 text-white shadow-lg'
                           : 'bg-slate-700/25 border-slate-400/25 hover:border-slate-300/50 text-slate-200'
@@ -5362,7 +5379,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                     >
                       <div className="flex items-center gap-3 min-w-0">
                         <div
-                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-300/35 shrink-0 backdrop-blur-sm"
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-300/35 shrink-0"
                           style={{
                             background:
                               'linear-gradient(135deg, rgba(148,163,184,0.35), rgba(30,41,59,0.75))',
@@ -5404,7 +5421,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 const isExpanded = openCustomPicker.design2;
                 return (
                   <div
-                    className={`rounded-xl border backdrop-blur-md transition-colors ${
+                    className={`rounded-xl border transition-colors ${
                       isCustomActive
                         ? 'bg-slate-600/35 border-slate-200/65 shadow-lg'
                         : 'bg-slate-800/35 border-slate-400/25'
@@ -5423,7 +5440,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                         className="flex items-center gap-3 text-left min-w-0 flex-1"
                       >
                         <div
-                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-300/35 shrink-0 backdrop-blur-sm"
+                          className="flex items-center gap-1 p-1.5 rounded-lg border border-slate-300/35 shrink-0"
                           style={{ backgroundColor: palette.background }}
                         >
                           <span
@@ -5495,7 +5512,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                           return (
                             <div
                               key={comp.key}
-                              className="p-3 rounded-xl bg-slate-800/45 backdrop-blur-md border border-slate-400/20 space-y-2.5"
+                              className="p-3 rounded-xl bg-slate-800/55 border border-slate-400/20 space-y-2.5"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="min-w-0">
@@ -10094,3 +10111,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     </div>
   );
 };
+
+export const ProfileView = React.memo(ProfileViewComponent);
+ProfileView.displayName = 'ProfileView';

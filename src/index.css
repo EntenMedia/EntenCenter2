@@ -123,15 +123,8 @@
   }
 }
 
-html[data-theme] body,
-html[data-theme] aside,
-html[data-theme] header,
-html[data-theme] main,
-html[data-theme] section,
-html[data-theme] button,
-html[data-theme] input,
-html[data-theme] select {
-  transition: background-color 220ms ease, border-color 220ms ease, color 180ms ease;
+html[data-theme]:not([data-is-tv='true']):not([data-reduce-motion='true']) body {
+  transition: background-color 180ms ease, color 160ms ease;
 }
 
 html[data-theme] .bg-\[\#0B0E14\],
@@ -415,7 +408,7 @@ html[data-theme='silver-glass'] #root > .min-h-screen.bg-\[\#0B0E14\] {
     radial-gradient(circle at 86% 18%, rgba(148, 163, 184, 0.2) 0%, transparent 45%),
     radial-gradient(circle at 52% 88%, rgba(203, 213, 225, 0.14) 0%, transparent 48%),
     linear-gradient(145deg, #272c35 0%, #1d2128 52%, #2c323c 100%);
-  background-attachment: fixed;
+  background-attachment: scroll;
 }
 
 html[data-theme='silver-glass'] aside,
@@ -427,11 +420,15 @@ html[data-theme='silver-glass'] .bg-\[\#161B26\]\/90,
 html[data-theme='silver-glass'] .bg-\[\#171E2C\],
 html[data-theme='silver-glass'] .bg-\[\#0E131D\] {
   background-color: var(--mc-surface);
-  backdrop-filter: blur(18px) saturate(140%);
-  -webkit-backdrop-filter: blur(18px) saturate(140%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.15),
-    0 10px 30px -12px rgba(2, 6, 23, 0.55);
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 8px 22px -12px rgba(2, 6, 23, 0.5);
+}
+
+html[data-theme='silver-glass']:not([data-is-tv='true']):not([data-native-shell='android']):not([data-reduce-motion='true']) aside,
+html[data-theme='silver-glass']:not([data-is-tv='true']):not([data-native-shell='android']):not([data-reduce-motion='true']) header {
+  backdrop-filter: blur(14px) saturate(130%);
+  -webkit-backdrop-filter: blur(14px) saturate(130%);
 }
 
 html[data-theme='silver-glass'] aside {
@@ -439,9 +436,7 @@ html[data-theme='silver-glass'] aside {
 }
 
 html[data-theme='silver-glass'] header.bg-\[\#0B0E14\]\/95 {
-  background-color: rgba(45, 51, 61, 0.62);
-  backdrop-filter: blur(20px) saturate(145%);
-  -webkit-backdrop-filter: blur(20px) saturate(145%);
+  background-color: rgba(45, 51, 61, 0.82);
   box-shadow: inset 0 -1px 0 rgba(226, 232, 240, 0.18);
 }
 
@@ -450,9 +445,7 @@ html[data-theme='silver-glass'] main .bg-\[\#0B0E14\]\/85,
 html[data-theme='silver-glass'] main .bg-\[\#0B0E14\]\/75,
 html[data-theme='silver-glass'] main .bg-\[\#0B0E14\]\/70,
 html[data-theme='silver-glass'] [role='dialog'] .bg-\[\#0B0E14\] {
-  background-color: rgba(34, 39, 48, 0.58);
-  backdrop-filter: blur(12px) saturate(130%);
-  -webkit-backdrop-filter: blur(12px) saturate(130%);
+  background-color: rgba(34, 39, 48, 0.72);
 }
 
 html[data-theme='silver-glass'] .border-slate-800,
@@ -606,7 +599,7 @@ html[data-custom-theme='design2'] #root > .min-h-screen.bg-\[\#0B0E14\] {
     radial-gradient(circle at 14% 12%, color-mix(in srgb, var(--mc-custom-accent) 22%, transparent) 0%, transparent 42%),
     radial-gradient(circle at 86% 18%, color-mix(in srgb, var(--mc-custom-border) 22%, transparent) 0%, transparent 45%),
     linear-gradient(145deg, color-mix(in srgb, var(--mc-custom-bg) 88%, white 12%) 0%, var(--mc-custom-bg) 55%, color-mix(in srgb, var(--mc-custom-surface) 75%, var(--mc-custom-bg)) 100%);
-  background-attachment: fixed;
+  background-attachment: scroll;
   color: var(--mc-custom-text);
 }
 
@@ -671,7 +664,8 @@ html[data-is-tv='true'] .mc-card-perf {
   contain: layout style paint;
 }
 
-html[data-is-tv='true'] [data-dp-home-section='true'] {
+html[data-is-tv='true'] [data-dp-home-section='true'],
+main[data-app-main='true'] section {
   contain: layout style;
 }
 
@@ -679,6 +673,19 @@ html[data-is-tv='true'] .animate-pulse {
   animation: none !important;
 }
 
+html[data-native-shell='android'] .backdrop-blur-md,
+html[data-native-shell='android'] .backdrop-blur-sm,
+html[data-native-shell='android'] .backdrop-blur-lg,
+html[data-reduce-motion='true'] .backdrop-blur-md,
+html[data-reduce-motion='true'] .backdrop-blur-sm,
+html[data-reduce-motion='true'] .backdrop-blur-lg {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-reduce-motion='true'] *,
+html[data-reduce-motion='true'] *::before,
+html[data-reduce-motion='true'] *::after,
 html[data-is-tv='true'] *,
 html[data-is-tv='true'] *::before,
 html[data-is-tv='true'] *::after {

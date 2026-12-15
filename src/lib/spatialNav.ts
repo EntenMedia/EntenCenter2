@@ -68,8 +68,13 @@ export function shouldThrottleSpatialRepeat(
     throttledEventDecisions.set(e, false);
     return false;
   }
+  const eventDelay = e.timeStamp > 0 && e.timeStamp <= now ? now - e.timeStamp : 0;
+  if (eventDelay > 170) {
+    throttledEventDecisions.set(e, true);
+    return true;
+  }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 88 : 40);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 92 : 40);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     throttledEventDecisions.set(e, true);
     return true;
@@ -120,6 +125,10 @@ function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandi
   const isDialogScope = scopeRoot.getAttribute('role') === 'dialog';
   const selector = isDialogScope ? FOCUSABLE_SELECTOR_DIALOG : FOCUSABLE_SELECTOR_BROWSE;
   const raw = scopeRoot.querySelectorAll<HTMLElement>(selector);
+  const checkLockedGates =
+    scopeRoot.dataset.ententhekeRoot === 'true' ||
+    Boolean(scopeRoot.querySelector('[data-dp-tv-gate-locked="true"]'));
+  const checkInactiveViews = Boolean(scopeRoot.querySelector('[data-dp-inactive-view="true"]'));
   const result: MeasuredSpatialCandidate[] = [];
 
   for (let i = 0; i < raw.length; i++) {
@@ -127,7 +136,10 @@ function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandi
     if (el.hidden || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
       continue;
     }
-    if (isInsideLockedTvGate(el)) {
+    if (checkInactiveViews && el.closest('[data-dp-inactive-view="true"]')) {
+      continue;
+    }
+    if (checkLockedGates && isInsideLockedTvGate(el)) {
       continue;
     }
     const rect = resolveElementRect(el);
@@ -793,13 +805,67 @@ export function findNextSpatialElement(
     return pickInitialSpatialElementInScope(scopeRoot);
   }
 
-  const candidates = collectMeasuredCandidates(scopeRoot);
-  if (candidates.length === 0) return null;
-
   const curRect = resolveElementRect(current);
   if (curRect.width < 2 || curRect.height < 2) {
-    return pickInitialSpatialElementFromMeasured(candidates);
+    const fallbackAll = collectMeasuredCandidates(scopeRoot);
+    return fallbackAll.length > 0 ? pickInitialSpatialElementFromMeasured(fallbackAll) : null;
   }
+
+  // Section-scoped fast path for multi-section menus (ProfileView, AdminView, StatisticsView, etc.):
+  // avoid measuring 200+ offscreen controls across collapsed/sibling sections on every keypress.
+  if (scopeRoot.dataset.ententhekeRoot !== 'true') {
+    const curSection = current.closest<HTMLElement>('section');
+    if (curSection && scopeRoot.contains(curSection) && curSection !== scopeRoot) {
+      const sameSectionMatch = scoreCandidatesFromRect(
+        collectMeasuredCandidates(curSection),
+        current,
+        curRect,
+        direction
+      );
+      if (sameSectionMatch) {
+        return sameSectionMatch;
+      }
+
+      if (direction === 'up' || direction === 'down') {
+        const allSections = scopeRoot.querySelectorAll<HTMLElement>('section');
+        if (allSections.length > 1) {
+          let curSecIdx = -1;
+          for (let i = 0; i < allSections.length; i++) {
+            if (allSections[i] === curSection) {
+              curSecIdx = i;
+              break;
+            }
+          }
+          if (curSecIdx !== -1) {
+            const step = direction === 'down' ? 1 : -1;
+            let checked = 0;
+            for (let i = curSecIdx + step; i >= 0 && i < allSections.length; i += step) {
+              const neighborSec = allSections[i];
+              if (neighborSec.hidden || curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
+                continue;
+              }
+              const neighborCandidates = collectMeasuredCandidates(neighborSec);
+              if (neighborCandidates.length === 0) continue;
+              const neighborMatch = scoreCandidatesFromRect(
+                neighborCandidates,
+                current,
+                curRect,
+                direction
+              );
+              if (neighborMatch) {
+                return neighborMatch;
+              }
+              checked++;
+              if (checked >= 2) break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const candidates = collectMeasuredCandidates(scopeRoot);
+  if (candidates.length === 0) return null;
 
   return scoreCandidatesFromRect(candidates, current, curRect, direction);
 }
@@ -984,13 +1050,31 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const container =
       scrollTarget.closest<HTMLElement>('.overflow-y-auto, nav') ?? dialogEl ?? undefined;
     const cRect = container ? container.getBoundingClientRect() : null;
+    const curScrollTop = container ? container.scrollTop : 0;
     try {
       target.focus({ preventScroll: true });
     } catch {
       target.focus();
     }
-    if (cRect && rect.top >= cRect.top + 4 && rect.bottom <= cRect.bottom - 4) {
-      return;
+    if (cRect && container) {
+      const pad = 6;
+      if (rect.top >= cRect.top + pad && rect.bottom <= cRect.bottom - pad) {
+        return;
+      }
+      let deltaTop = 0;
+      if (rect.top < cRect.top + pad) {
+        deltaTop = rect.top - (cRect.top + pad);
+      } else if (rect.bottom > cRect.bottom - pad) {
+        deltaTop = rect.bottom - (cRect.bottom - pad);
+      }
+      if (Math.abs(deltaTop) > 1 && container.scrollHeight > container.clientHeight) {
+        if (scrollBehavior === 'auto') {
+          container.scrollTop = Math.max(0, curScrollTop + deltaTop);
+        } else {
+          container.scrollBy({ top: deltaTop, behavior: 'smooth' });
+        }
+        return;
+      }
     }
     try {
       scrollTarget.scrollIntoView({
@@ -1046,6 +1130,9 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const homeSecRect = homeSection ? homeSection.getBoundingClientRect() : null;
     const homeSecHeight = homeSecRect ? homeSecRect.height : 0;
     const homeSecAbsTop = homeSecRect ? homeSecRect.top + winScrollY : 0;
+    const targetRect = !homeSection && !inHeader && !inHomeControls
+      ? scrollTarget.getBoundingClientRect()
+      : null;
 
     try {
       target.focus({ preventScroll: true });
@@ -1104,10 +1191,20 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     }
 
     lastTvCenteredSection = null;
-    try {
-      scrollTarget.scrollIntoView({ behavior: 'auto', block: 'nearest', inline: 'nearest' });
-    } catch {
-      scrollTarget.scrollIntoView();
+    if (targetRect) {
+      const topSafe = Math.max(18, overscanY + 14);
+      const bottomSafe = vh - Math.max(18, overscanY + 14);
+      let deltaY = 0;
+      if (targetRect.top < topSafe) {
+        deltaY = targetRect.top - topSafe;
+      } else if (targetRect.bottom > bottomSafe) {
+        const pushDown = targetRect.bottom - bottomSafe;
+        const maxSafe = Math.max(0, targetRect.top - topSafe);
+        deltaY = targetRect.height > bottomSafe - topSafe ? targetRect.top - topSafe : Math.min(pushDown, maxSafe);
+      }
+      if (Math.abs(deltaY) > 2) {
+        window.scrollTo(0, Math.max(0, Math.round(winScrollY + deltaY)));
+      }
     }
     return;
   }

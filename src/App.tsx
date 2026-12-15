@@ -567,36 +567,82 @@ import {
   verifyAndSyncAuthorizedDeviceFolder,
 } from './lib/offlineDownloadStore';
 
+const loadSeriesCalendarView = () => import('./components/SeriesCalendarView');
+const loadFilmStartsView = () => import('./components/FilmStartsView');
+const loadStatisticsView = () => import('./components/StatisticsView');
+const loadGeminiAssistantView = () => import('./components/GeminiAssistantView');
+const loadMediaPlayerModal = () => import('./components/MediaPlayerModal');
+const loadProfileView = () => import('./components/ProfileView');
+const loadAdminView = () => import('./components/AdminView');
+const loadNotificationsView = () => import('./components/NotificationsView');
+const loadSystemUpdateView = () => import('./components/SystemUpdateView');
+const loadDownloadsView = () => import('./components/DownloadsView');
+
 const SeriesCalendarView = lazy(() =>
-  import('./components/SeriesCalendarView').then((m) => ({ default: m.SeriesCalendarView }))
+  loadSeriesCalendarView().then((m) => ({ default: m.SeriesCalendarView }))
 );
 const FilmStartsView = lazy(() =>
-  import('./components/FilmStartsView').then((m) => ({ default: m.FilmStartsView }))
+  loadFilmStartsView().then((m) => ({ default: m.FilmStartsView }))
 );
 const StatisticsView = lazy(() =>
-  import('./components/StatisticsView').then((m) => ({ default: m.StatisticsView }))
+  loadStatisticsView().then((m) => ({ default: m.StatisticsView }))
 );
 const GeminiAssistantView = lazy(() =>
-  import('./components/GeminiAssistantView').then((m) => ({ default: m.GeminiAssistantView }))
+  loadGeminiAssistantView().then((m) => ({ default: m.GeminiAssistantView }))
 );
 const MediaPlayerModal = lazy(() =>
-  import('./components/MediaPlayerModal').then((m) => ({ default: m.MediaPlayerModal }))
+  loadMediaPlayerModal().then((m) => ({ default: m.MediaPlayerModal }))
 );
 const ProfileView = lazy(() =>
-  import('./components/ProfileView').then((m) => ({ default: m.ProfileView }))
+  loadProfileView().then((m) => ({ default: m.ProfileView }))
 );
 const AdminView = lazy(() =>
-  import('./components/AdminView').then((m) => ({ default: m.AdminView }))
+  loadAdminView().then((m) => ({ default: m.AdminView }))
 );
 const NotificationsView = lazy(() =>
-  import('./components/NotificationsView').then((m) => ({ default: m.NotificationsView }))
+  loadNotificationsView().then((m) => ({ default: m.NotificationsView }))
 );
 const SystemUpdateView = lazy(() =>
-  import('./components/SystemUpdateView').then((m) => ({ default: m.SystemUpdateView }))
+  loadSystemUpdateView().then((m) => ({ default: m.SystemUpdateView }))
 );
 const DownloadsView = lazy(() =>
-  import('./components/DownloadsView').then((m) => ({ default: m.DownloadsView }))
+  loadDownloadsView().then((m) => ({ default: m.DownloadsView }))
 );
+
+function preloadSectionChunk(sectionId: SectionId): void {
+  switch (sectionId) {
+    case 'profile':
+      void loadProfileView();
+      break;
+    case 'calendar':
+      void loadSeriesCalendarView();
+      break;
+    case 'filmstarts':
+      void loadFilmStartsView();
+      break;
+    case 'statistics':
+      void loadStatisticsView();
+      break;
+    case 'downloads':
+      void loadDownloadsView();
+      break;
+    case 'notifications':
+      void loadNotificationsView();
+      break;
+    case 'chat':
+    case 'vision':
+      void loadGeminiAssistantView();
+      break;
+    case 'admin':
+      void loadAdminView();
+      break;
+    case 'about-update':
+      void loadSystemUpdateView();
+      break;
+    default:
+      break;
+  }
+}
 
 const ViewLoadingFallback: React.FC = () => (
   <AppSkeleton variant="library" />
@@ -3127,17 +3173,15 @@ export default function App() {
   }, [section, user?.role]);
 
   const scrollViewportToTop = useCallback(() => {
-    window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
-    document.documentElement.scrollTop = 0;
-    document.body.scrollTop = 0;
+    if (window.scrollY > 0 || document.documentElement.scrollTop > 0) {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+    }
   }, []);
 
   useEffect(() => {
     scrollViewportToTop();
-    const rafId = window.requestAnimationFrame(() => {
-      scrollViewportToTop();
-    });
-    return () => window.cancelAnimationFrame(rafId);
   }, [section, homeResetSignal, scrollViewportToTop]);
 
   const [pendingLibraryDetail, setPendingLibraryDetail] = useState<{
@@ -3156,13 +3200,16 @@ export default function App() {
     (targetSection: SectionId, closeMobile = false) => {
       setNotificationsOpen(false);
       setNasStatusMenuOpen(false);
-      setSection(targetSection);
-      if (targetSection === 'library') {
-        setHomeResetSignal((n) => n + 1);
-      }
-      if (closeMobile) {
-        setMobileMenuOpen(false);
-      }
+      preloadSectionChunk(targetSection);
+      startTransition(() => {
+        setSection(targetSection);
+        if (targetSection === 'library') {
+          setHomeResetSignal((n) => n + 1);
+        }
+        if (closeMobile) {
+          setMobileMenuOpen(false);
+        }
+      });
       scrollViewportToTop();
     },
     [scrollViewportToTop]
@@ -3177,7 +3224,24 @@ export default function App() {
   const [nasCatalogCount, setNasCatalogCount] = useState<number | null>(null);
   const [nasMountPath, setNasMountPath] = useState<string>('/mnt/nas/.entencenter');
   const [nasLastHeartbeat, setNasLastHeartbeat] = useState<string | null>(null);
+  const nasLastHeartbeatRef = useRef<string | null>(null);
   const [nasStatusMenuOpen, setNasStatusMenuOpen] = useState(false);
+  const nasStatusMenuOpenRef = useRef(false);
+  nasStatusMenuOpenRef.current = nasStatusMenuOpen;
+
+  const updateNasLatency = useCallback((nextMs: number | null) => {
+    setNasLatencyMs((prev) => {
+      if (nextMs === prev) return prev;
+      if (nextMs === null || prev === null || nasStatusMenuOpenRef.current) return nextMs;
+      return Math.abs(nextMs - prev) >= 20 ? nextMs : prev;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (nasStatusMenuOpen && nasLastHeartbeatRef.current) {
+      setNasLastHeartbeat(nasLastHeartbeatRef.current);
+    }
+  }, [nasStatusMenuOpen]);
   const [nasDeepDiagTarget, setNasDeepDiagTarget] = useState<string>('');
   const [nasDeepDiagLoading, setNasDeepDiagLoading] = useState(false);
   const [nasDeepDiagResult, setNasDeepDiagResult] = useState<DeepNetworkDiagnosticsResult | null>(
@@ -3695,19 +3759,23 @@ export default function App() {
         return;
       }
 
+      const entenRoot =
+        section === 'library'
+          ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
+          : null;
+
       if (
         isTvMode &&
         isEnter &&
         isTvTextInputControl(activeEl) &&
         activeEl.dataset.tvInputActive !== 'true' &&
-        !activeEl.closest('[data-ententheke-root="true"]')
+        (!entenRoot || !entenRoot.contains(activeEl))
       ) {
         e.preventDefault();
         activateTvTextInput(activeEl);
         return;
       }
 
-      const entenRoot = document.querySelector<HTMLElement>('[data-ententheke-root="true"]');
       const allDialogs = firstDialog
         ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
         : [];
@@ -6879,7 +6947,7 @@ export default function App() {
           serverTime?: string;
         };
         const rtt = Math.max(1, Math.round(performance.now() - startMs));
-        setNasLatencyMs(rtt);
+        updateNasLatency(rtt);
         setNasTransport('polling');
         setNasConnStatus(data.status === 'online' ? 'connected' : 'reconnecting');
         if (data.mountPath) setNasMountPath(data.mountPath);
@@ -6887,7 +6955,11 @@ export default function App() {
         if (data.lastScanTimestamp) setLastScanTs(data.lastScanTimestamp);
         if (data.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(data.assistantAvatarUrl));
         if (data.smartHomeState) setSmartHomeState(data.smartHomeState);
-        setNasLastHeartbeat(data.serverTime ?? new Date().toISOString());
+        const nextHb = data.serverTime ?? new Date().toISOString();
+        nasLastHeartbeatRef.current = nextHb;
+        if (nasStatusMenuOpenRef.current) {
+          setNasLastHeartbeat(nextHb);
+        }
         syncServerIfRevisionChanged(
           activeToken,
           data.catalogUpdatedAt,
@@ -7507,7 +7579,7 @@ export default function App() {
             setSmartHomeState(msg.smartHomeState);
           }
           if (msg.type === 'pong' && typeof msg.clientTs === 'number') {
-            setNasLatencyMs(Math.max(1, Math.round(performance.now() - msg.clientTs)));
+            updateNasLatency(Math.max(1, Math.round(performance.now() - msg.clientTs)));
           }
           setNasTransport('websocket');
           if (msg.status) {
@@ -7517,7 +7589,11 @@ export default function App() {
           if (typeof msg.catalogCount === 'number') setNasCatalogCount(msg.catalogCount);
           if (msg.lastScanTimestamp) setLastScanTs(msg.lastScanTimestamp);
           if (msg.assistantAvatarUrl) setAssistantAvatarUrl(resolveAssistantAvatarSrc(msg.assistantAvatarUrl));
-          setNasLastHeartbeat(msg.serverTime ?? new Date().toISOString());
+          const nextWsHb = msg.serverTime ?? new Date().toISOString();
+          nasLastHeartbeatRef.current = nextWsHb;
+          if (nasStatusMenuOpenRef.current) {
+            setNasLastHeartbeat(nextWsHb);
+          }
 
           const isExplicitHistoryOnlyPush = msg.type === 'nas:history_updated';
           const isExplicitCatalogOrHistoryPush =
@@ -10802,8 +10878,10 @@ export default function App() {
     return raw;
   }, []);
 
+  const googleTvSelectedChannelsKey = (preferences.googleTvSelectedChannels ?? []).join('|');
+
   const refreshGoogleTvState = useCallback(async () => {
-    if (!token || !user) {
+    if (!token || !user?.username) {
       setGoogleTvState(null);
       return null;
     }
@@ -10828,22 +10906,24 @@ export default function App() {
     }
   }, [
     displayInfo.isTv,
+    googleTvSelectedChannelsKey,
     myDeviceId,
     myDeviceKind,
     myDeviceName,
-    preferences.googleTvSelectedChannels,
     token,
-    user,
+    user?.displayName,
+    user?.fskLimit,
+    user?.username,
   ]);
   refreshGoogleTvStateRef.current = refreshGoogleTvState;
 
   useEffect(() => {
-    if (!token || !user) {
+    if (!token || !user?.username) {
       setGoogleTvState(null);
       return;
     }
     void refreshGoogleTvState();
-  }, [refreshGoogleTvState, token, user]);
+  }, [refreshGoogleTvState, token, user?.username]);
 
   const refreshDesign5State = useCallback(async () => {
     if (!token || !user || isLocalFallbackToken(token)) {
@@ -13743,12 +13823,12 @@ export default function App() {
     ]
   );
 
-  const handleOpenCalendarSection = useCallback(() => setSection('calendar'), []);
-  const handleOpenFilmStartsSection = useCallback(() => setSection('filmstarts'), []);
-  const handleOpenAssistantSection = useCallback(() => setSection('chat'), []);
-  const handleOpenProfileSection = useCallback(() => setSection('profile'), []);
-  const handleOpenDownloadsSection = useCallback(() => setSection('downloads'), []);
-  const handleOpenStatisticsSection = useCallback(() => setSection('statistics'), []);
+  const handleOpenCalendarSection = useCallback(() => navigateToSection('calendar'), [navigateToSection]);
+  const handleOpenFilmStartsSection = useCallback(() => navigateToSection('filmstarts'), [navigateToSection]);
+  const handleOpenAssistantSection = useCallback(() => navigateToSection('chat'), [navigateToSection]);
+  const handleOpenProfileSection = useCallback(() => navigateToSection('profile'), [navigateToSection]);
+  const handleOpenDownloadsSection = useCallback(() => navigateToSection('downloads'), [navigateToSection]);
+  const handleOpenStatisticsSection = useCallback(() => navigateToSection('statistics'), [navigateToSection]);
   const handleToggleDesign5Notifications = useCallback(
     () => setNotificationsOpen((o) => !o),
     []
@@ -13761,6 +13841,139 @@ export default function App() {
   );
   const handleConsumePendingDetailRequest = useCallback(() => setPendingLibraryDetail(null), []);
   const handleConsumePendingAskDuckRequest = useCallback(() => setPendingAskDuckRequest(null), []);
+
+  const [profileMounted, setProfileMounted] = useState<boolean>(() => section === 'profile');
+  useEffect(() => {
+    if (section === 'profile') {
+      setProfileMounted(true);
+    }
+  }, [section]);
+
+  // Idle preload of high-traffic view bundles after login settles so switching to Profile/Calendar/etc. never stalls.
+  useEffect(() => {
+    if (!token || !user?.username) return;
+    let cancelled = false;
+    const isAdminUser = user.role === 'admin';
+    const queue: Array<() => Promise<unknown>> = [
+      loadProfileView,
+      loadMediaPlayerModal,
+      loadSeriesCalendarView,
+      loadFilmStartsView,
+      loadStatisticsView,
+      loadDownloadsView,
+      loadNotificationsView,
+      ...(isAdminUser ? [loadAdminView] : []),
+    ];
+    let idx = 0;
+    let timerId: number | null = null;
+    const pump = () => {
+      if (cancelled || idx >= queue.length) return;
+      if (document.visibilityState === 'hidden' || isTvRemoteBusy(2500)) {
+        timerId = window.setTimeout(pump, 1400);
+        return;
+      }
+      const loadFn = queue[idx++];
+      void loadFn().catch(() => null);
+      if (idx < queue.length) {
+        timerId = window.setTimeout(pump, 450);
+      }
+    };
+    timerId = window.setTimeout(pump, 1100);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [token, user?.role, user?.username]);
+
+  const handleProfileViewUpdated = useCallback(
+    (newToken: string, updatedUser: NasUser) => {
+      justAuthenticatedTokenRef.current = newToken;
+      persistStoredSession(newToken, updatedUser);
+      setToken(newToken);
+      setUser(updatedUser);
+      void loadAllNasData(newToken);
+    },
+    [loadAllNasData]
+  );
+
+  const handleProfilePreferencesUpdated = useCallback(
+    (updatedPrefs: UserPreferences, opts?: { remoteCommitted?: boolean }) => {
+      const activeUser = resolveCanonicalUsername(
+        user?.username,
+        currentUsernameRef.current,
+        fallbackBuffer?.user?.username,
+        readStoredSession()?.user?.username
+      );
+      lastLocalPreferencesWriteMsRef.current = Date.now();
+      if (updatedPrefs.updatedAt) {
+        lastKnownPreferencesUpdatedAtRef.current = updatedPrefs.updatedAt;
+        persistStoredPreferencesUpdatedAt(updatedPrefs.updatedAt, activeUser);
+      }
+      if (updatedPrefs.calendarDisplaySettings) {
+        saveStoredCalendarDisplaySettings(updatedPrefs.calendarDisplaySettings);
+      }
+      persistStoredPreferences(updatedPrefs, activeUser);
+      setPreferences(updatedPrefs);
+      if (opts?.remoteCommitted && token && isLocalFallbackToken(token)) {
+        lastBridgePrefsRawRef.current = JSON.stringify(updatedPrefs, null, 2);
+        void resolveLiveBridgeTargetAndRoot(false)
+          .then(({ roomKey }) => {
+            notifyBridgePeers(
+              'bridge:user_db_updated',
+              {
+                updatedAt: updatedPrefs.updatedAt ?? new Date().toISOString(),
+                revision: userDbRevisionRef.current,
+              },
+              { roomKey }
+            );
+          })
+          .catch(() => null);
+      }
+    },
+    [fallbackBuffer?.user?.username, resolveLiveBridgeTargetAndRoot, token, user?.username]
+  );
+
+  const handleProfileSmartHomeChange = useCallback((next: SmartHomeRemoteState) => {
+    lastSmartHomeSeqRef.current = next.commandSeq;
+    setSmartHomeState(next);
+  }, []);
+
+  const handleRequestGoogleTvChannelConfirmation = useCallback((channelKey: HomeRowKey) => {
+    setPendingTvChannelApproval({
+      channelKey,
+      label: HOME_ROW_TEXT_META[channelKey]?.label ?? channelKey,
+      remainingKeys: [],
+    });
+  }, []);
+
+  const handleProfileGoogleTvChannelsUpdated = useCallback(
+    (nextChannels: HomeRowKey[]) => {
+      if (nextChannels.length > 0 && !googleTvState?.priorityUsername && token && user?.username) {
+        void claimGoogleTvDeviceDefaultApi({
+          token,
+          deviceId: myDeviceId,
+          deviceName: myDeviceName,
+          deviceKind: myDeviceKind,
+          isTv: displayInfo.isTv,
+          actingUsername: user.username,
+        })
+          .then(() => refreshGoogleTvState())
+          .catch(() => {});
+      } else {
+        void refreshGoogleTvState();
+      }
+    },
+    [
+      displayInfo.isTv,
+      googleTvState?.priorityUsername,
+      myDeviceId,
+      myDeviceKind,
+      myDeviceName,
+      refreshGoogleTvState,
+      token,
+      user?.username,
+    ]
+  );
   const handleStartPhotoSlideshow = useCallback(
     (
       imgs: NasMediaItem[],
@@ -14622,6 +14835,8 @@ export default function App() {
                       aria-current={childActive ? 'page' : undefined}
                       aria-label={child.label}
                       title={child.label}
+                      onPointerEnter={() => preloadSectionChunk(child.id)}
+                      onFocus={() => preloadSectionChunk(child.id)}
                       onClick={() => {
                         if (child.adminTab !== undefined) {
                           setAdminActiveTab(child.adminTab);
@@ -14677,6 +14892,8 @@ export default function App() {
               : item.label
           }
           title={item.label}
+          onPointerEnter={() => preloadSectionChunk(item.id)}
+          onFocus={() => preloadSectionChunk(item.id)}
           onClick={() => navigateToSection(item.id, isMobile)}
           className={`relative w-full ${
             iconOnly
@@ -16253,7 +16470,11 @@ export default function App() {
             </section>
           )}
 
-          {section === 'library' && (
+          <div
+            className={section === 'library' ? undefined : 'hidden'}
+            aria-hidden={section !== 'library'}
+            data-dp-inactive-view={section !== 'library' ? 'true' : undefined}
+          >
             <MediaLibraryView
               items={libraryItems}
               loading={loadingData}
@@ -16358,7 +16579,7 @@ export default function App() {
               onReauth={handleReauthFromError}
               reduceMotion={preferences.reduceAnimations === true}
             />
-          )}
+          </div>
 
           <Suspense fallback={<ViewLoadingFallback />}>
             {section === 'downloads' && (
@@ -16519,97 +16740,41 @@ export default function App() {
               />
             )}
 
-            {section === 'profile' && (
-              <ProfileView
-                user={user}
-                token={token}
-                preferences={preferences}
-                storage={nasStorage}
-                storageLoading={storageLoading}
-                onRefreshStorage={handleRefreshStorage}
-                syncMode={syncMode}
-                lastScanTs={lastScanTs}
-                scanningNas={scanningNas}
-                onUpdateSyncMode={handleUpdateSyncMode}
-                onRunNasScan={handleRunNasScan}
-                onProfileUpdated={(newToken, updatedUser) => {
-                  justAuthenticatedTokenRef.current = newToken;
-                  persistStoredSession(newToken, updatedUser);
-                  setToken(newToken);
-                  setUser(updatedUser);
-                  void loadAllNasData(newToken);
-                }}
-                onPersistPreferences={handlePersistProfilePreferences}
-                onPreferencesUpdated={(updatedPrefs, opts) => {
-                  const activeUser = resolveCanonicalUsername(
-                    user?.username,
-                    currentUsernameRef.current,
-                    fallbackBuffer?.user?.username,
-                    readStoredSession()?.user?.username
-                  );
-                  lastLocalPreferencesWriteMsRef.current = Date.now();
-                  if (updatedPrefs.updatedAt) {
-                    lastKnownPreferencesUpdatedAtRef.current = updatedPrefs.updatedAt;
-                    persistStoredPreferencesUpdatedAt(updatedPrefs.updatedAt, activeUser);
-                  }
-                  if (updatedPrefs.calendarDisplaySettings) {
-                    saveStoredCalendarDisplaySettings(updatedPrefs.calendarDisplaySettings);
-                  }
-                  persistStoredPreferences(updatedPrefs, activeUser);
-                  setPreferences(updatedPrefs);
-                  if (opts?.remoteCommitted && isLocalFallbackToken(token)) {
-                    lastBridgePrefsRawRef.current = JSON.stringify(updatedPrefs, null, 2);
-                    void resolveLiveBridgeTargetAndRoot(false)
-                      .then(({ roomKey }) => {
-                        notifyBridgePeers(
-                          'bridge:user_db_updated',
-                          {
-                            updatedAt: updatedPrefs.updatedAt ?? new Date().toISOString(),
-                            revision: userDbRevisionRef.current,
-                          },
-                          { roomKey }
-                        );
-                      })
-                      .catch(() => null);
-                  }
-                }}
-                onRefreshRecommendations={refreshRecommendationsSilently}
-                libraryItems={libraryItems}
-                smartHomeState={smartHomeState}
-                onSmartHomeStateChange={(next) => {
-                  lastSmartHomeSeqRef.current = next.commandSeq;
-                  setSmartHomeState(next);
-                }}
-                batterySaverStatus={batterySaverStatus}
-                onCollectBackupRestoreData={handleCollectBackupRestoreData}
-                onRestoreBackupPayload={handleRestoreBackupPayload}
-                googleTvBlockedRubrics={googleTvState?.blockedRubrics}
-                googleTvDeviceState={googleTvState}
-                googleTvNativeStatus={googleTvNativeStatus}
-                onRequestGoogleTvChannelConfirmation={(channelKey) => {
-                  setPendingTvChannelApproval({
-                    channelKey,
-                    label: HOME_ROW_TEXT_META[channelKey]?.label ?? channelKey,
-                    remainingKeys: [],
-                  });
-                }}
-                onGoogleTvChannelsUpdated={(nextChannels) => {
-                  if (nextChannels.length > 0 && !googleTvState?.priorityUsername) {
-                    void claimGoogleTvDeviceDefaultApi({
-                      token,
-                      deviceId: myDeviceId,
-                      deviceName: myDeviceName,
-                      deviceKind: myDeviceKind,
-                      isTv: displayInfo.isTv,
-                      actingUsername: user.username,
-                    })
-                      .then(() => refreshGoogleTvState())
-                      .catch(() => {});
-                  } else {
-                    void refreshGoogleTvState();
-                  }
-                }}
-              />
+            {profileMounted && (
+              <div
+                className={section === 'profile' ? undefined : 'hidden'}
+                aria-hidden={section !== 'profile'}
+                data-dp-inactive-view={section !== 'profile' ? 'true' : undefined}
+              >
+                <ProfileView
+                  user={user}
+                  token={token}
+                  preferences={preferences}
+                  storage={nasStorage}
+                  storageLoading={storageLoading}
+                  onRefreshStorage={handleRefreshStorage}
+                  syncMode={syncMode}
+                  lastScanTs={lastScanTs}
+                  scanningNas={scanningNas}
+                  onUpdateSyncMode={handleUpdateSyncMode}
+                  onRunNasScan={handleRunNasScan}
+                  onProfileUpdated={handleProfileViewUpdated}
+                  onPersistPreferences={handlePersistProfilePreferences}
+                  onPreferencesUpdated={handleProfilePreferencesUpdated}
+                  onRefreshRecommendations={refreshRecommendationsSilently}
+                  libraryItems={libraryItems}
+                  smartHomeState={smartHomeState}
+                  onSmartHomeStateChange={handleProfileSmartHomeChange}
+                  batterySaverStatus={batterySaverStatus}
+                  onCollectBackupRestoreData={handleCollectBackupRestoreData}
+                  onRestoreBackupPayload={handleRestoreBackupPayload}
+                  googleTvBlockedRubrics={googleTvState?.blockedRubrics}
+                  googleTvDeviceState={googleTvState}
+                  googleTvNativeStatus={googleTvNativeStatus}
+                  onRequestGoogleTvChannelConfirmation={handleRequestGoogleTvChannelConfirmation}
+                  onGoogleTvChannelsUpdated={handleProfileGoogleTvChannelsUpdated}
+                />
+              </div>
             )}
 
             {section === 'admin' && user.role === 'admin' && (
