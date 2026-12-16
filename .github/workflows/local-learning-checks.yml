@@ -9,6 +9,10 @@ on:
       - 'src/lib/localLearning.test.ts'
       - 'src/lib/contentThemeAnalyzer.ts'
       - 'src/lib/contentThemeAnalyzer.test.ts'
+      - 'src/App.tsx'
+      - 'src/components/MediaLibraryView.tsx'
+      - 'src/components/MediaPlayerModal.tsx'
+      - 'src/lib/spatialNav.ts'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/local-learning-checks.yml'
@@ -41,3 +45,6 @@ jobs:
 
       - name: TypeScript check
         run: npm run lint
+
+      - name: Production web build
+        run: npm run build
