@@ -50,6 +50,7 @@ export interface EpisodeWatchRecord {
   episodeTitle?: string;
   episodeSummary?: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
   watchedAt: string | null;
   watchedWithoutDate?: boolean;
   completed?: boolean;
@@ -158,6 +159,7 @@ export interface NasMediaItem {
   subtitles: string[];
   totalDurationMinutes: number;
   watchedMinutes: number;
+  watchedSeconds?: number;
   episodesWatchedCount: number;
   totalEpisodes?: number;
   currentEpisode?: EpisodeInfo;
