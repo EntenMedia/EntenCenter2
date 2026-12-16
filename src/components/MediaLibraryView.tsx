@@ -491,6 +491,7 @@ interface MediaPosterCardProps {
   largeDesign3Tv?: boolean;
   isDesign4?: boolean;
   prioritizeImage?: boolean;
+  eagerImage?: boolean;
   mode: 'default' | 'continue';
   nextUnwatched?: NasSeriesEpisode;
   isRecentlyQueued: boolean;
@@ -525,6 +526,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
     largeDesign3Tv = false,
     isDesign4 = false,
     prioritizeImage = false,
+    eagerImage = false,
     mode,
     nextUnwatched,
     isRecentlyQueued,
@@ -637,7 +639,7 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               src={design4ThumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading={prioritizeImage ? 'eager' : 'lazy'}
+              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
               onError={(e) => {
@@ -1167,6 +1169,7 @@ interface Design3ContinueCardProps {
   isTv: boolean;
   isCompactTv: boolean;
   prioritizeImage: boolean;
+  eagerImage?: boolean;
   onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
   onOpenDetail: (mediaId: string, intent?: 'auto' | 'play' | 'episodes') => void;
 }
@@ -1179,6 +1182,7 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
     isTv,
     isCompactTv,
     prioritizeImage,
+    eagerImage = false,
     onPlayItem,
     onOpenDetail,
   }) => {
@@ -1249,7 +1253,7 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
               src={thumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading={prioritizeImage ? 'eager' : 'lazy'}
+              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
               onError={(e) => {
@@ -1474,12 +1478,13 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
     onScrollHorizontalTrackBy,
   }) => {
     const [rowLimit, setRowLimit] = useState<number>(() => initialLimit);
-    const expandTimerRef = useRef<number | null>(null);
+    const expandRafRef = useRef<number | null>(null);
 
     useEffect(() => {
       return () => {
-        if (expandTimerRef.current !== null) {
-          window.clearTimeout(expandTimerRef.current);
+        if (expandRafRef.current !== null) {
+          window.cancelAnimationFrame(expandRafRef.current);
+          expandRafRef.current = null;
         }
       };
     }, []);
@@ -1490,7 +1495,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
           if (minNeeded <= prev || prev >= row.rowItems.length) return prev;
           const next = Math.min(
             row.rowItems.length,
-            Math.max(prev + (isTv ? 4 : 16), minNeeded)
+            Math.max(prev + (isTv ? 6 : 16), minNeeded)
           );
           if (next === prev) return prev;
           onRowLimitChange(row.key, next);
@@ -1518,33 +1523,14 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
           if (sib.tagName === 'ARTICLE') remaining++;
           sib = sib.nextElementSibling;
         }
-        if (remaining < 3) {
-          const nextLimit = visibleRowItems.length + 4;
-          if (expandTimerRef.current !== null) {
-            window.clearTimeout(expandTimerRef.current);
-            expandTimerRef.current = null;
-          }
-          if (remaining === 0) {
-            window.requestAnimationFrame(() => {
-              startTransition(() => {
-                expandLocalRowLimit(nextLimit);
-              });
+        if (remaining < 3 && expandRafRef.current === null) {
+          const nextLimit = visibleRowItems.length + 6;
+          expandRafRef.current = window.requestAnimationFrame(() => {
+            expandRafRef.current = null;
+            startTransition(() => {
+              expandLocalRowLimit(nextLimit);
             });
-          } else {
-            const scheduleExpand = (delayMs: number) => {
-              expandTimerRef.current = window.setTimeout(() => {
-                if (isTvRemoteBusy(240)) {
-                  scheduleExpand(260);
-                  return;
-                }
-                expandTimerRef.current = null;
-                startTransition(() => {
-                  expandLocalRowLimit(nextLimit);
-                });
-              }, delayMs);
-            };
-            scheduleExpand(240);
-          }
+          });
         }
       },
       [isTv, visibleRowItems.length, row.rowItems.length, expandLocalRowLimit]
@@ -1605,6 +1591,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
             largeDesign3Tv={largeDesign3Tv}
             isDesign4={isDesign4}
             prioritizeImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
+            eagerImage={isTv ? cardIdx < 6 : isAboveFoldMediaRow && cardIdx < 6}
             mode={mode}
             nextUnwatched={nextUnwatched}
             isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -1866,6 +1853,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
                       isTv={isTv}
                       isCompactTv={isCompactTv}
                       prioritizeImage={isAboveFoldMediaRow && cardIdx < 4}
+                      eagerImage={isTv ? cardIdx < 6 : isAboveFoldMediaRow && cardIdx < 4}
                       onPlayItem={onPlayItem}
                       onOpenDetail={onOpenDetail}
                     />
@@ -2908,6 +2896,335 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
 );
 RecommendationsSpotlightSection.displayName = 'RecommendationsSpotlightSection';
 
+interface HomeSectionsFeedProps {
+  loading: boolean;
+  isTv: boolean;
+  isCompactTv: boolean;
+  isDesign3: boolean;
+  isDesign4: boolean;
+  hasTopHomeControls: boolean;
+  visibleHomeSections: HomeRowKey[];
+  initialAboveFoldSectionCount: number;
+  initialExpanded: boolean;
+  rowMap: Record<MediaRowKey, HomeMediaRowSectionData>;
+  aboveFoldMediaRowKeys: ReadonlySet<MediaRowKey>;
+  tvRowLimitsRef: React.RefObject<Partial<Record<MediaRowKey, number>>>;
+  mountedCountRef: React.MutableRefObject<number>;
+  ensureMountedRef: React.MutableRefObject<((minCount: number) => void) | null>;
+  onExpandedChange: (expanded: boolean) => void;
+  onRowLimitChange: (rowKey: MediaRowKey, nextLimit: number) => void;
+  resolvedDesign3CategoryColors: Record<MediaRowKey, string>;
+  audioPlayerMode: AudioPlayerMode;
+  isAdminSelectionMode: boolean;
+  selectedBatchIds: ReadonlySet<string>;
+  favoritePhotoSet: ReadonlySet<string>;
+  recentlyQueuedKey: string | null;
+  recentlyNextKey: string | null;
+  onOpenCategory: (nextCategory: CategoryKey) => void;
+  onToggleSelect: (mediaId: string) => void;
+  onOpenDetail: (mediaId: string, intent?: 'auto' | 'play' | 'episodes') => void;
+  onPlayItem: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onToggleWatchlist: (mediaId: string) => void;
+  onToggleFavoritePhoto?: (photoId: string) => void;
+  onQueueAdd: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onQueuePlayNext?: (item: NasMediaItem, episode?: NasSeriesEpisode) => void;
+  onMarkWatchedState: (
+    mediaId: string,
+    scope: 'item' | 'episode',
+    watched: boolean,
+    episode?: { season: number; episode: number }
+  ) => void;
+  onStartPhotoSlideshow?: (
+    images: NasMediaItem[],
+    startIndex?: number,
+    albumTitle?: string | null,
+    musicItemId?: string | null
+  ) => void;
+  design3RowTrackRefs: React.RefObject<Record<string, HTMLDivElement | null>>;
+  onScrollHorizontalTrackBy: (
+    track: HTMLDivElement | null,
+    dir: -1 | 1,
+    rowKey?: MediaRowKey,
+    totalCount?: number,
+    expandRow?: (minNeeded: number) => void
+  ) => void;
+  design4HeroNode: React.ReactNode;
+  tvSpotlightNode: React.ReactNode;
+  askDuckNode: React.ReactNode;
+  recommendationsNode: React.ReactNode;
+  duckRadarNode: React.ReactNode;
+  quickTilesNode: React.ReactNode;
+  d3BottomQuickActionsNode: React.ReactNode;
+}
+
+const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
+  ({
+    loading,
+    isTv,
+    isCompactTv,
+    isDesign3,
+    isDesign4,
+    hasTopHomeControls,
+    visibleHomeSections,
+    initialAboveFoldSectionCount,
+    initialExpanded,
+    rowMap,
+    aboveFoldMediaRowKeys,
+    tvRowLimitsRef,
+    mountedCountRef,
+    ensureMountedRef,
+    onExpandedChange,
+    onRowLimitChange,
+    resolvedDesign3CategoryColors,
+    audioPlayerMode,
+    isAdminSelectionMode,
+    selectedBatchIds,
+    favoritePhotoSet,
+    recentlyQueuedKey,
+    recentlyNextKey,
+    onOpenCategory,
+    onToggleSelect,
+    onOpenDetail,
+    onPlayItem,
+    onToggleWatchlist,
+    onToggleFavoritePhoto,
+    onQueueAdd,
+    onQueuePlayNext,
+    onMarkWatchedState,
+    onStartPhotoSlideshow,
+    design3RowTrackRefs,
+    onScrollHorizontalTrackBy,
+    design4HeroNode,
+    tvSpotlightNode,
+    askDuckNode,
+    recommendationsNode,
+    duckRadarNode,
+    quickTilesNode,
+    d3BottomQuickActionsNode,
+  }) => {
+    const [mountedHomeSectionCount, setMountedHomeSectionCount] = useState<number>(() =>
+      isTv
+        ? initialExpanded
+          ? Number.MAX_SAFE_INTEGER
+          : 5
+        : initialExpanded
+          ? Number.MAX_SAFE_INTEGER
+          : 4
+    );
+    const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
+    const effectiveMountedSectionCount = Math.max(
+      initialAboveFoldSectionCount,
+      mountedHomeSectionCount
+    );
+    mountedCountRef.current = effectiveMountedSectionCount;
+
+    const ensureMountedUpTo = useCallback(
+      (minCount: number) => {
+        setMountedHomeSectionCount((prev) => {
+          const clamped = Math.min(visibleHomeSections.length, Math.max(prev, minCount));
+          return clamped > prev ? clamped : prev;
+        });
+      },
+      [visibleHomeSections.length]
+    );
+
+    useEffect(() => {
+      ensureMountedRef.current = (minCount: number) => {
+        startTransition(() => {
+          ensureMountedUpTo(minCount);
+        });
+      };
+      return () => {
+        ensureMountedRef.current = null;
+      };
+    }, [ensureMountedRef, ensureMountedUpTo]);
+
+    useEffect(() => {
+      onExpandedChange(
+        effectiveMountedSectionCount >= Math.max(1, visibleHomeSections.length)
+      );
+    }, [effectiveMountedSectionCount, visibleHomeSections.length, onExpandedChange]);
+
+    useEffect(() => {
+      if (loading || visibleHomeSections.length === 0) {
+        return;
+      }
+      if (effectiveMountedSectionCount >= visibleHomeSections.length) {
+        return;
+      }
+      if (isTv) {
+        let cancelled = false;
+        let idleHandle: number | null = null;
+        let timerHandle: number | null = null;
+        const winWithIdle = window as Window & {
+          requestIdleCallback?: (
+            cb: () => void,
+            opts?: { timeout?: number }
+          ) => number;
+          cancelIdleCallback?: (id: number) => void;
+        };
+        const stepMount = () => {
+          if (cancelled) return;
+          startTransition(() => {
+            setMountedHomeSectionCount((prev) =>
+              Math.min(
+                visibleHomeSections.length,
+                Math.max(initialAboveFoldSectionCount, prev) + 1
+              )
+            );
+          });
+        };
+        if (typeof winWithIdle.requestIdleCallback === 'function') {
+          idleHandle = winWithIdle.requestIdleCallback(stepMount, { timeout: 60 });
+        } else {
+          timerHandle = window.setTimeout(stepMount, 16);
+        }
+        return () => {
+          cancelled = true;
+          if (idleHandle !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
+            winWithIdle.cancelIdleCallback(idleHandle);
+          }
+          if (timerHandle !== null) {
+            window.clearTimeout(timerHandle);
+          }
+        };
+      }
+      let cancelled = false;
+      const rafId = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        startTransition(() => {
+          if (effectiveMountedSectionCount < visibleHomeSections.length) {
+            setMountedHomeSectionCount(visibleHomeSections.length);
+          }
+        });
+      });
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(rafId);
+      };
+    }, [
+      loading,
+      visibleHomeSections.length,
+      effectiveMountedSectionCount,
+      initialAboveFoldSectionCount,
+      isTv,
+    ]);
+
+    useEffect(() => {
+      if (loading || effectiveMountedSectionCount >= visibleHomeSections.length) {
+        return;
+      }
+      const sentinel = homeTailSentinelRef.current;
+      if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+      const observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            startTransition(() => {
+              setMountedHomeSectionCount((prev) =>
+                Math.min(
+                  visibleHomeSections.length,
+                  Math.max(initialAboveFoldSectionCount, prev) + (isTv ? 2 : 4)
+                )
+              );
+            });
+          }
+        },
+        { rootMargin: isTv ? '480px 0px' : '500px 0px' }
+      );
+      observer.observe(sentinel);
+      return () => observer.disconnect();
+    }, [
+      loading,
+      effectiveMountedSectionCount,
+      visibleHomeSections.length,
+      initialAboveFoldSectionCount,
+      isTv,
+    ]);
+
+    const mountedHomeSections = useMemo(
+      () =>
+        effectiveMountedSectionCount >= visibleHomeSections.length
+          ? visibleHomeSections
+          : visibleHomeSections.slice(0, effectiveMountedSectionCount),
+      [visibleHomeSections, effectiveMountedSectionCount]
+    );
+
+    const firstVisibleHomeSectionKey = visibleHomeSections[0] ?? null;
+    const defaultRowLimit = isTv ? 10 : 14;
+
+    return (
+      <div
+        data-dp-home-feed="true"
+        className={
+          isDesign4
+            ? isTv
+              ? 'space-y-5'
+              : 'space-y-6'
+            : isCompactTv
+              ? 'space-y-3'
+              : isTv
+                ? 'space-y-4'
+                : 'space-y-8'
+        }
+      >
+        {design4HeroNode}
+        {mountedHomeSections.map((sectionKey) => {
+          if (sectionKey === 'tv_spotlight') return tvSpotlightNode;
+          if (sectionKey === 'ask_duck') return askDuckNode;
+          if (sectionKey === 'recommendations') return recommendationsNode;
+          if (sectionKey === 'duck_radar') return duckRadarNode;
+          if (sectionKey === 'quick_tiles') return quickTilesNode;
+          const row = rowMap[sectionKey];
+          const isFirstSection = firstVisibleHomeSectionKey === sectionKey;
+          const isAboveFoldMediaRow = aboveFoldMediaRowKeys.has(row.key);
+          const initialRowLimit = tvRowLimitsRef.current[row.key] ?? defaultRowLimit;
+          return (
+            <HomeMediaRowSection
+              key={row.key}
+              row={row}
+              initialLimit={initialRowLimit}
+              onRowLimitChange={onRowLimitChange}
+              isTv={isTv}
+              isCompactTv={isCompactTv}
+              isDesign3={isDesign3}
+              isDesign4={isDesign4}
+              isFirstSection={isFirstSection}
+              hasTopHomeControls={hasTopHomeControls}
+              isAboveFoldMediaRow={isAboveFoldMediaRow}
+              rowColorHex={resolvedDesign3CategoryColors[row.key] ?? '#FBBF24'}
+              audioPlayerMode={audioPlayerMode}
+              isAdminSelectionMode={isAdminSelectionMode}
+              selectedBatchIds={selectedBatchIds}
+              favoritePhotoSet={favoritePhotoSet}
+              recentlyQueuedKey={recentlyQueuedKey}
+              recentlyNextKey={recentlyNextKey}
+              onOpenCategory={onOpenCategory}
+              onToggleSelect={onToggleSelect}
+              onOpenDetail={onOpenDetail}
+              onPlayItem={onPlayItem}
+              onToggleWatchlist={onToggleWatchlist}
+              onToggleFavoritePhoto={onToggleFavoritePhoto}
+              onQueueAdd={onQueueAdd}
+              onQueuePlayNext={onQueuePlayNext}
+              onMarkWatchedState={onMarkWatchedState}
+              onStartPhotoSlideshow={onStartPhotoSlideshow}
+              design3RowTrackRefs={design3RowTrackRefs}
+              onScrollHorizontalTrackBy={onScrollHorizontalTrackBy}
+            />
+          );
+        })}
+        {mountedHomeSections.length < visibleHomeSections.length && (
+          <div ref={homeTailSentinelRef} aria-hidden="true" className="h-4 w-full" />
+        )}
+        {isDesign3 &&
+          mountedHomeSections.length >= visibleHomeSections.length &&
+          d3BottomQuickActionsNode}
+      </div>
+    );
+  }
+);
+HomeSectionsFeed.displayName = 'HomeSectionsFeed';
+
 const ALPHABET_INITIAL_LETTERS = [
   'A',
   'B',
@@ -3085,18 +3402,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const tvRowLimitsRef = useRef<Partial<Record<MediaRowKey, number>>>(
     initialUi?.tvRowLimits ?? {}
   );
-  const [mountedHomeSectionCount, setMountedHomeSectionCount] = useState<number>(() =>
-    displayInfo.isTv
-      ? 5
-      : initialUi?.homeSectionsExpanded
-        ? Number.MAX_SAFE_INTEGER
-        : 4
+  const initialHomeSectionsExpanded = Boolean(
+    !displayInfo.isTv && initialUi?.homeSectionsExpanded
   );
-  const mountedHomeSectionCountRef = useRef<number>(mountedHomeSectionCount);
-  mountedHomeSectionCountRef.current = mountedHomeSectionCount;
+  const homeSectionsExpandedRef = useRef<boolean>(initialHomeSectionsExpanded);
+  const mountedHomeSectionCountRef = useRef<number>(
+    displayInfo.isTv ? 5 : initialHomeSectionsExpanded ? Number.MAX_SAFE_INTEGER : 4
+  );
   const visibleHomeSectionsCountRef = useRef<number>(0);
-  const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
-  const sectionExpandTimerRef = useRef<number | null>(null);
+  const ensureHomeSectionsMountedRef = useRef<((minCount: number) => void) | null>(null);
+  const handleHomeSectionsExpandedChange = useCallback((expanded: boolean) => {
+    homeSectionsExpandedRef.current = expanded;
+    if (persistedLibraryUiState) {
+      persistedLibraryUiState.homeSectionsExpanded = expanded;
+    }
+  }, []);
   const initialCategoryGridLimit = displayInfo.isTv ? 12 : 36;
   const [categoryGridLimit, setCategoryGridLimit] = useState<number>(initialCategoryGridLimit);
   const categoryGridTailRef = useRef<HTMLDivElement | null>(null);
@@ -3204,8 +3524,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       selectedMusicAlbumKey,
       selectedMediaId,
       activeSeason,
-      homeSectionsExpanded:
-        mountedHomeSectionCount >= Math.max(1, visibleHomeSectionsCountRef.current),
+      homeSectionsExpanded: homeSectionsExpandedRef.current,
     };
   }, [
     selectedCategory,
@@ -3222,7 +3541,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     selectedMusicAlbumKey,
     selectedMediaId,
     activeSeason,
-    mountedHomeSectionCount,
   ]);
 
   type TvSectionGateKey = 'ask_duck' | 'recommendations' | 'duck_radar';
@@ -4404,7 +4722,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               const targetStage = targetSec.closest<HTMLElement>('[data-dp-tv-stage="true"]') ?? targetSec;
               let nextSecSib = targetStage.nextElementSibling;
               let remainingSections = 0;
-              while (nextSecSib && remainingSections < 2) {
+              while (nextSecSib && remainingSections < 3) {
                 if (
                   nextSecSib instanceof HTMLElement &&
                   (nextSecSib.dataset.dpHomeSection === 'true' ||
@@ -4415,33 +4733,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                 }
                 nextSecSib = nextSecSib.nextElementSibling;
               }
-              if (remainingSections < 2) {
-                if (sectionExpandTimerRef.current !== null) {
-                  window.clearTimeout(sectionExpandTimerRef.current);
-                  sectionExpandTimerRef.current = null;
-                }
-                const triggerSectionExpand = () => {
-                  startTransition(() => {
-                    setMountedHomeSectionCount((prev) =>
-                      Math.min(visibleHomeSectionsCountRef.current, Math.max(prev + 1, 6))
-                    );
-                  });
-                };
-                if (remainingSections === 0) {
-                  window.requestAnimationFrame(triggerSectionExpand);
-                } else {
-                  const scheduleSectionExpand = (delayMs: number) => {
-                    sectionExpandTimerRef.current = window.setTimeout(() => {
-                      if (isTvRemoteBusy(280)) {
-                        scheduleSectionExpand(280);
-                        return;
-                      }
-                      sectionExpandTimerRef.current = null;
-                      triggerSectionExpand();
-                    }, delayMs);
-                  };
-                  scheduleSectionExpand(280);
-                }
+              if (remainingSections < 3) {
+                const neededMin =
+                  mountedHomeSectionCountRef.current + (3 - remainingSections);
+                window.requestAnimationFrame(() => {
+                  ensureHomeSectionsMountedRef.current?.(neededMin);
+                });
               }
             }
           }
@@ -6184,19 +6481,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     askDuckActionFeedback,
   ]);
 
-  const effectiveMountedSectionCount = Math.max(
-    initialAboveFoldSectionCount,
-    mountedHomeSectionCount
-  );
-
-  const mountedHomeSections = useMemo(
-    () =>
-      effectiveMountedSectionCount >= visibleHomeSections.length
-        ? visibleHomeSections
-        : visibleHomeSections.slice(0, effectiveMountedSectionCount),
-    [visibleHomeSections, effectiveMountedSectionCount]
-  );
-
   const aboveFoldMediaRowKeys = useMemo(() => {
     const rowSet = new Set<MediaRowKey>();
     const topSlice = visibleHomeSections.slice(0, initialAboveFoldSectionCount);
@@ -6209,123 +6493,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     }
     return rowSet;
   }, [visibleHomeSections, initialAboveFoldSectionCount, rowMap, displayInfo.isTv]);
-
-  useEffect(() => {
-    if (loading || selectedCategory !== 'all' || entityFilter || visibleHomeSections.length === 0) {
-      return;
-    }
-    if (effectiveMountedSectionCount >= visibleHomeSections.length) {
-      return;
-    }
-    if (displayInfo.isTv) {
-      let cancelled = false;
-      let timerId = 0;
-      const scheduleNextIdleMount = (delayMs: number) => {
-        timerId = window.setTimeout(() => {
-          if (cancelled) return;
-          if (isTvRemoteBusy(450)) {
-            scheduleNextIdleMount(450);
-            return;
-          }
-          startTransition(() => {
-            setMountedHomeSectionCount((prev) =>
-              Math.min(visibleHomeSections.length, Math.max(initialAboveFoldSectionCount, prev) + 1)
-            );
-          });
-        }, delayMs);
-      };
-      scheduleNextIdleMount(450);
-      return () => {
-        cancelled = true;
-        window.clearTimeout(timerId);
-      };
-    }
-    let cancelled = false;
-    const rafId = window.requestAnimationFrame(() => {
-      if (cancelled) return;
-      startTransition(() => {
-        if (effectiveMountedSectionCount < visibleHomeSections.length) {
-          setMountedHomeSectionCount(visibleHomeSections.length);
-        }
-      });
-    });
-    return () => {
-      cancelled = true;
-      window.cancelAnimationFrame(rafId);
-    };
-  }, [
-    loading,
-    selectedCategory,
-    entityFilter,
-    visibleHomeSections.length,
-    effectiveMountedSectionCount,
-    initialAboveFoldSectionCount,
-    displayInfo.isTv,
-  ]);
-
-  useEffect(() => {
-    if (
-      loading ||
-      selectedCategory !== 'all' ||
-      entityFilter ||
-      effectiveMountedSectionCount >= visibleHomeSections.length
-    ) {
-      return;
-    }
-    const sentinel = homeTailSentinelRef.current;
-    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
-    let observerTimer: number | null = null;
-    const scheduleObserverExpand = (delayMs: number) => {
-      if (observerTimer !== null) window.clearTimeout(observerTimer);
-      observerTimer = window.setTimeout(() => {
-        if (isTvRemoteBusy(280)) {
-          scheduleObserverExpand(280);
-          return;
-        }
-        observerTimer = null;
-        startTransition(() => {
-          setMountedHomeSectionCount((prev) =>
-            Math.min(
-              visibleHomeSections.length,
-              Math.max(initialAboveFoldSectionCount, prev) + 1
-            )
-          );
-        });
-      }, delayMs);
-    };
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          if (displayInfo.isTv) {
-            scheduleObserverExpand(280);
-          } else {
-            startTransition(() => {
-              setMountedHomeSectionCount((prev) =>
-                Math.min(
-                  visibleHomeSections.length,
-                  Math.max(initialAboveFoldSectionCount, prev) + 4
-                )
-              );
-            });
-          }
-        }
-      },
-      { rootMargin: displayInfo.isTv ? '320px 0px' : '500px 0px' }
-    );
-    observer.observe(sentinel);
-    return () => {
-      if (observerTimer !== null) window.clearTimeout(observerTimer);
-      observer.disconnect();
-    };
-  }, [
-    loading,
-    selectedCategory,
-    entityFilter,
-    effectiveMountedSectionCount,
-    visibleHomeSections.length,
-    initialAboveFoldSectionCount,
-    displayInfo.isTv,
-  ]);
 
   const activeCategoryTotalCount = isDesign5
     ? design5FilteredCategoryItems.length
@@ -9065,125 +9232,119 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               </button>
             )}
           </div>
-        ) : (
-          <div
-            className={
-              isDesign4
-                ? displayInfo.isTv
-                  ? 'space-y-5'
-                  : 'space-y-6'
-                : isCompactTv
-                  ? 'space-y-3'
-                  : displayInfo.isTv
-                    ? 'space-y-4'
-                    : 'space-y-8'
-            }
-          >
-            {isDesign4 && design4HeroItem && (() => {
-              const heroProgressMin = design4HeroItem.watchedMinutes ?? 0;
-              const heroDur = Math.max(
-                1,
-                design4HeroItem.totalDurationMinutes || (design4HeroItem.kind === 'series' ? 42 : 90)
-              );
-              const heroCanContinue =
-                Boolean(design4HeroEpisode) ||
-                (!design4HeroItem.watchedWithoutDate &&
-                  heroProgressMin > 0 &&
-                  heroProgressMin < heroDur * 0.95);
-              return (
-                <section
-                  data-dp-home-section="true"
-                  aria-label="Design 4 Hero-Empfehlung"
-                  className={`mc-d4-hero overflow-hidden grid grid-cols-1 md:grid-cols-12 items-center gap-5 ${
-                    displayInfo.isTv
-                      ? 'min-h-[var(--app-tv-d4-hero-h,280px)] p-6 lg:p-8'
-                      : 'p-5 sm:p-7'
-                  }`}
-                >
-                  <div className="md:col-span-7 lg:col-span-8 flex flex-col justify-between gap-4 min-w-0">
-                    <div className="space-y-2.5 min-w-0">
-                      <p className="text-xs sm:text-sm font-semibold text-[var(--mc-d4-watched)] tracking-wide">
-                        {design4HeroEpisode
-                          ? `Weiterschauen · Staffel ${design4HeroEpisode.season}, Folge ${design4HeroEpisode.episode}`
-                          : heroCanContinue
-                            ? `Weiterschauen · ${heroProgressMin} / ${heroDur} Min.`
-                            : 'Aktuelle Empfehlung'}
-                      </p>
-                      <h2 className="font-display font-bold text-2xl sm:text-3xl lg:text-4xl text-white tracking-tight text-balance">
-                        {design4HeroItem.title}
-                      </h2>
-                      <p className="text-xs sm:text-sm text-[#B3B0CC] tabular-nums">
-                        {getCardKindLabel(design4HeroItem.kind)} · {design4HeroItem.year}
-                        {design4HeroItem.genre ? ` · ${design4HeroItem.genre}` : ''}
-                        {design4HeroItem.fsk !== undefined ? ` · FSK ${design4HeroItem.fsk}` : ''}
-                      </p>
-                      {design4HeroItem.synopsis && (
-                        <p className="text-sm sm:text-base text-[#CFCDE3] leading-relaxed line-clamp-2 max-w-2xl">
-                          {design4HeroItem.synopsis}
-                        </p>
-                      )}
-                    </div>
+        ) : (() => {
+          const design4HeroNode =
+            isDesign4 && design4HeroItem
+              ? (() => {
+                  const heroProgressMin = design4HeroItem.watchedMinutes ?? 0;
+                  const heroDur = Math.max(
+                    1,
+                    design4HeroItem.totalDurationMinutes ||
+                      (design4HeroItem.kind === 'series' ? 42 : 90)
+                  );
+                  const heroCanContinue =
+                    Boolean(design4HeroEpisode) ||
+                    (!design4HeroItem.watchedWithoutDate &&
+                      heroProgressMin > 0 &&
+                      heroProgressMin < heroDur * 0.95);
+                  return (
+                    <section
+                      data-dp-home-section="true"
+                      aria-label="Design 4 Hero-Empfehlung"
+                      className={`mc-d4-hero overflow-hidden grid grid-cols-1 md:grid-cols-12 items-center gap-5 ${
+                        displayInfo.isTv
+                          ? 'min-h-[var(--app-tv-d4-hero-h,280px)] p-6 lg:p-8'
+                          : 'p-5 sm:p-7'
+                      }`}
+                    >
+                      <div className="md:col-span-7 lg:col-span-8 flex flex-col justify-between gap-4 min-w-0">
+                        <div className="space-y-2.5 min-w-0">
+                          <p className="text-xs sm:text-sm font-semibold text-[var(--mc-d4-watched)] tracking-wide">
+                            {design4HeroEpisode
+                              ? `Weiterschauen · Staffel ${design4HeroEpisode.season}, Folge ${design4HeroEpisode.episode}`
+                              : heroCanContinue
+                                ? `Weiterschauen · ${heroProgressMin} / ${heroDur} Min.`
+                                : 'Aktuelle Empfehlung'}
+                          </p>
+                          <h2 className="font-display font-bold text-2xl sm:text-3xl lg:text-4xl text-white tracking-tight text-balance">
+                            {design4HeroItem.title}
+                          </h2>
+                          <p className="text-xs sm:text-sm text-[#B3B0CC] tabular-nums">
+                            {getCardKindLabel(design4HeroItem.kind)} · {design4HeroItem.year}
+                            {design4HeroItem.genre ? ` · ${design4HeroItem.genre}` : ''}
+                            {design4HeroItem.fsk !== undefined ? ` · FSK ${design4HeroItem.fsk}` : ''}
+                          </p>
+                          {design4HeroItem.synopsis && (
+                            <p className="text-sm sm:text-base text-[#CFCDE3] leading-relaxed line-clamp-2 max-w-2xl">
+                              {design4HeroItem.synopsis}
+                            </p>
+                          )}
+                        </div>
 
-                    <div className="flex flex-wrap items-center gap-3 pt-1">
-                      <button
-                        type="button"
-                        onClick={() => onPlayItem(design4HeroItem, design4HeroEpisode)}
-                        className={`mc-d4-accent-btn ${
-                          displayInfo.isTv ? 'min-h-[52px] px-7 py-3 text-base' : 'min-h-[44px] px-5 py-2.5 text-sm'
-                        } rounded-xl font-bold flex items-center gap-2.5 transition-opacity hover:opacity-90 whitespace-nowrap shrink-0`}
-                      >
-                        <Play className="w-5 h-5 fill-current shrink-0" />
-                        <span>{heroCanContinue ? 'Fortsetzen' : 'Abspielen'}</span>
-                      </button>
+                        <div className="flex flex-wrap items-center gap-3 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => onPlayItem(design4HeroItem, design4HeroEpisode)}
+                            className={`mc-d4-accent-btn ${
+                              displayInfo.isTv
+                                ? 'min-h-[52px] px-7 py-3 text-base'
+                                : 'min-h-[44px] px-5 py-2.5 text-sm'
+                            } rounded-xl font-bold flex items-center gap-2.5 transition-opacity hover:opacity-90 whitespace-nowrap shrink-0`}
+                          >
+                            <Play className="w-5 h-5 fill-current shrink-0" />
+                            <span>{heroCanContinue ? 'Fortsetzen' : 'Abspielen'}</span>
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openMediaDetail(
-                            design4HeroItem.id,
-                            design4HeroItem.kind === 'series' ? 'episodes' : 'play'
-                          )
-                        }
-                        className={`${
-                          displayInfo.isTv ? 'min-h-[52px] px-6 py-3 text-base' : 'min-h-[44px] px-5 py-2.5 text-sm'
-                        } rounded-xl bg-[#1A1630]/90 hover:bg-[#2A2350] border border-[#322B56] text-[#F1EFFA] font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
-                      >
-                        <Info className="w-5 h-5 text-[var(--mc-d4-accent)] shrink-0" />
-                        <span>Details</span>
-                      </button>
-                    </div>
-                  </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openMediaDetail(
+                                design4HeroItem.id,
+                                design4HeroItem.kind === 'series' ? 'episodes' : 'play'
+                              )
+                            }
+                            className={`${
+                              displayInfo.isTv
+                                ? 'min-h-[52px] px-6 py-3 text-base'
+                                : 'min-h-[44px] px-5 py-2.5 text-sm'
+                            } rounded-xl bg-[#1A1630]/90 hover:bg-[#2A2350] border border-[#322B56] text-[#F1EFFA] font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
+                          >
+                            <Info className="w-5 h-5 text-[var(--mc-d4-accent)] shrink-0" />
+                            <span>Details</span>
+                          </button>
+                        </div>
+                      </div>
 
-                  <div className="hidden md:flex md:col-span-5 lg:col-span-4 justify-end">
-                    <div className="w-full max-w-[340px] aspect-video rounded-2xl overflow-hidden border border-white/15 bg-[#090714] shadow-2xl">
-                      <img
-                        src={
-                          design4HeroEpisode?.screenshotUrl ||
-                          resolveEffectiveMediaCoverUrl(design4HeroItem)
-                        }
-                        alt={design4HeroItem.title}
-                        referrerPolicy="no-referrer"
-                        loading="eager"
-                        decoding="async"
-                        className="w-full h-full object-cover"
-                      />
-                    </div>
-                  </div>
-                </section>
-              );
-            })()}
-            {mountedHomeSections.map((sectionKey) => {
-              const isFirstSection = firstVisibleHomeSectionKey === sectionKey;
-              if (sectionKey === 'tv_spotlight') {
-                if (!displayInfo.isTv || !tvSpotlightItem) return null;
-                return wrapTvSectionStage(
+                      <div className="hidden md:flex md:col-span-5 lg:col-span-4 justify-end">
+                        <div className="w-full max-w-[340px] aspect-video rounded-2xl overflow-hidden border border-white/15 bg-[#090714] shadow-2xl">
+                          <img
+                            src={
+                              design4HeroEpisode?.screenshotUrl ||
+                              resolveEffectiveMediaCoverUrl(design4HeroItem)
+                            }
+                            alt={design4HeroItem.title}
+                            referrerPolicy="no-referrer"
+                            loading="eager"
+                            decoding="async"
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                      </div>
+                    </section>
+                  );
+                })()
+              : null;
+
+          const tvSpotlightNode =
+            visibleHomeSections.includes('tv_spotlight') && displayInfo.isTv && tvSpotlightItem
+              ? wrapTvSectionStage(
                   <section
                     key="tv_spotlight"
                     data-dp-home-section="true"
                     aria-label="TV-Spotlight Empfehlung"
                     className={`rounded-2xl border border-slate-800/90 bg-[#101622] overflow-hidden flex flex-col md:flex-row items-stretch ${
                       isDesign3
-                        ? isFirstSection
+                        ? firstVisibleHomeSectionKey === 'tv_spotlight'
                           ? hasTopHomeControls
                             ? 'min-h-[calc(var(--app-tv-first-controls-section-h,460px)-0.5rem)]'
                             : 'min-h-[calc(var(--app-tv-first-section-h,540px)-0.5rem)]'
@@ -9277,10 +9438,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           type="button"
                           onClick={() => onPlayItem(tvSpotlightItem, tvSpotlightEpisode)}
                           className={`${
-                            isCompactTv ? 'min-h-[42px] px-4 py-2 text-sm' : 'min-h-[48px] px-6 py-2.5 text-sm lg:text-base'
+                            isCompactTv
+                              ? 'min-h-[42px] px-4 py-2 text-sm'
+                              : 'min-h-[48px] px-6 py-2.5 text-sm lg:text-base'
                           } rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-bold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                         >
-                          <Play className={`${isCompactTv ? 'w-4 h-4' : 'w-5 h-5'} fill-current shrink-0`} />
+                          <Play
+                            className={`${isCompactTv ? 'w-4 h-4' : 'w-5 h-5'} fill-current shrink-0`}
+                          />
                           <span>
                             {tvSpotlightEpisode
                               ? 'Folge fortsetzen'
@@ -9309,11 +9474,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             )
                           }
                           className={`${
-                            isCompactTv ? 'min-h-[42px] px-4 py-2 text-sm' : 'min-h-[48px] px-5 py-2.5 text-sm lg:text-base'
+                            isCompactTv
+                              ? 'min-h-[42px] px-4 py-2 text-sm'
+                              : 'min-h-[48px] px-5 py-2.5 text-sm lg:text-base'
                           } rounded-xl bg-[#161E2E] hover:bg-slate-800 border border-slate-700 text-white font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0`}
                         >
-                          <Info className={`${isCompactTv ? 'w-4 h-4' : 'w-5 h-5'} text-amber-400 shrink-0`} />
-                          <span>{tvSpotlightItem.kind === 'series' ? 'Details & Folgen' : 'Details'}</span>
+                          <Info
+                            className={`${isCompactTv ? 'w-4 h-4' : 'w-5 h-5'} text-amber-400 shrink-0`}
+                          />
+                          <span>
+                            {tvSpotlightItem.kind === 'series' ? 'Details & Folgen' : 'Details'}
+                          </span>
                         </button>
 
                         <button
@@ -9321,7 +9492,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           onClick={() => onToggleWatchlist(tvSpotlightItem.id)}
                           aria-pressed={Boolean(tvSpotlightItem.inWatchlist)}
                           className={`${
-                            isCompactTv ? 'min-h-[42px] px-3.5 py-2 text-xs sm:text-sm' : 'min-h-[48px] px-4 py-2.5 text-sm'
+                            isCompactTv
+                              ? 'min-h-[42px] px-3.5 py-2 text-xs sm:text-sm'
+                              : 'min-h-[48px] px-4 py-2.5 text-sm'
                           } rounded-xl border font-semibold flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
                             tvSpotlightItem.inWatchlist
                               ? 'bg-amber-400/15 border-amber-400 text-amber-300'
@@ -9360,7 +9533,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         fetchPriority="high"
                         onError={(e) => {
                           if (
-                            (tvSpotlightItem.kind === 'movie' || tvSpotlightItem.kind === 'series') &&
+                            (tvSpotlightItem.kind === 'movie' ||
+                              tvSpotlightItem.kind === 'series') &&
                             e.currentTarget.dataset.coverFallbackApplied !== '1'
                           ) {
                             e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -9369,7 +9543,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         }}
                         className={`w-full h-full ${
                           isDesign3
-                            ? isFirstSection
+                            ? firstVisibleHomeSectionKey === 'tv_spotlight'
                               ? hasTopHomeControls
                                 ? 'max-h-[calc(var(--app-tv-first-controls-section-h,460px)-2.5rem)]'
                                 : 'max-h-[calc(var(--app-tv-first-section-h,540px)-3rem)]'
@@ -9380,100 +9554,110 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     </div>
                   </section>,
                   'tv-stage-spotlight',
-                  isFirstSection
-                );
-              }
-              if (sectionKey === 'ask_duck') {
-                if (
-                  isDesign3 &&
-                  !displayInfo.isTv &&
-                  !showDesign3AskDuckExpanded &&
-                  !askDuckResult &&
-                  !askDuckLoading &&
-                  !askDuckError &&
-                  !askDuckActionFeedback
-                ) {
-                  return (
-                    <div key="ask_duck_mobile_wrap" className="lg:hidden">
-                      {renderAskDuckSection()}
-                    </div>
-                  );
-                }
-                return wrapTvSectionStage(renderAskDuckSection(), 'tv-stage-ask-duck', isFirstSection);
-              }
-              if (sectionKey === 'recommendations') {
-                return wrapTvSectionStage(
-                  renderRecommendationsSection(isFirstSection),
-                  'tv-stage-recommendations',
-                  isFirstSection
-                );
-              }
-              if (sectionKey === 'duck_radar') {
-                return wrapTvSectionStage(
-                  renderDuckRadarSection(),
-                  'tv-stage-duck-radar',
-                  isFirstSection
-                );
-              }
-              if (sectionKey === 'quick_tiles') {
-                if (!isDesign3) return null;
-                return wrapTvSectionStage(
+                  firstVisibleHomeSectionKey === 'tv_spotlight'
+                )
+              : null;
+
+          const askDuckNode = visibleHomeSections.includes('ask_duck')
+            ? isDesign3 &&
+              !displayInfo.isTv &&
+              !showDesign3AskDuckExpanded &&
+              !askDuckResult &&
+              !askDuckLoading &&
+              !askDuckError &&
+              !askDuckActionFeedback
+              ? (
+                  <div key="ask_duck_mobile_wrap" className="lg:hidden">
+                    {renderAskDuckSection()}
+                  </div>
+                )
+              : wrapTvSectionStage(
+                  renderAskDuckSection(),
+                  'tv-stage-ask-duck',
+                  firstVisibleHomeSectionKey === 'ask_duck'
+                )
+            : null;
+
+          const recommendationsNode = visibleHomeSections.includes('recommendations')
+            ? wrapTvSectionStage(
+                renderRecommendationsSection(firstVisibleHomeSectionKey === 'recommendations'),
+                'tv-stage-recommendations',
+                firstVisibleHomeSectionKey === 'recommendations'
+              )
+            : null;
+
+          const duckRadarNode = visibleHomeSections.includes('duck_radar')
+            ? wrapTvSectionStage(
+                renderDuckRadarSection(),
+                'tv-stage-duck-radar',
+                firstVisibleHomeSectionKey === 'duck_radar'
+              )
+            : null;
+
+          const quickTilesNode =
+            isDesign3 && visibleHomeSections.includes('quick_tiles')
+              ? wrapTvSectionStage(
                   renderDesign3CategoryQuickTiles(),
                   'tv-stage-d3-quick-tiles',
-                  isFirstSection
-                );
-              }
-              const row = rowMap[sectionKey];
-              const isAboveFoldMediaRow = aboveFoldMediaRowKeys.has(row.key);
-              const defaultRowLimit = displayInfo.isTv ? 10 : 14;
-              const initialRowLimit = tvRowLimitsRef.current[row.key] ?? defaultRowLimit;
-              return (
-                <HomeMediaRowSection
-                  key={row.key}
-                  row={row}
-                  initialLimit={initialRowLimit}
-                  onRowLimitChange={handleRowLimitChange}
-                  isTv={displayInfo.isTv}
-                  isCompactTv={isCompactTv}
-                  isDesign3={isDesign3}
-                  isDesign4={isDesign4}
-                  isFirstSection={isFirstSection}
-                  hasTopHomeControls={hasTopHomeControls}
-                  isAboveFoldMediaRow={isAboveFoldMediaRow}
-                  rowColorHex={resolvedDesign3CategoryColors[row.key] ?? '#FBBF24'}
-                  audioPlayerMode={audioPlayerMode}
-                  isAdminSelectionMode={isAdmin && selectionMode}
-                  selectedBatchIds={isAdmin && selectionMode ? selectedBatchIds : EMPTY_STRING_SET}
-                  favoritePhotoSet={favoritePhotoSet}
-                  recentlyQueuedKey={recentlyQueuedKey}
-                  recentlyNextKey={recentlyNextKey}
-                  onOpenCategory={openCategory}
-                  onToggleSelect={toggleBatchSelect}
-                  onOpenDetail={openMediaDetail}
-                  onPlayItem={onPlayItem}
-                  onToggleWatchlist={onToggleWatchlist}
-                  onToggleFavoritePhoto={onToggleFavoritePhoto}
-                  onQueueAdd={triggerQueueAdd}
-                  onQueuePlayNext={onPrependPlayNext ? triggerQueuePlayNext : undefined}
-                  onMarkWatchedState={handleCardMarkWatchedState}
-                  onStartPhotoSlideshow={onStartPhotoSlideshow}
-                  design3RowTrackRefs={design3RowTrackRefs}
-                  onScrollHorizontalTrackBy={scrollHorizontalTrackBy}
-                />
-              );
-            })}
-            {mountedHomeSections.length < visibleHomeSections.length && (
-              <div ref={homeTailSentinelRef} aria-hidden="true" className="h-4 w-full" />
-            )}
-            {isDesign3 &&
-              mountedHomeSections.length >= visibleHomeSections.length &&
-              wrapTvSectionStage(
+                  firstVisibleHomeSectionKey === 'quick_tiles'
+                )
+              : null;
+
+          const d3BottomQuickActionsNode = isDesign3
+            ? wrapTvSectionStage(
                 renderDesign3BottomQuickActions(),
                 'tv-stage-d3-bottom-actions',
                 false
-              )}
-          </div>
-        )
+              )
+            : null;
+
+          return (
+            <HomeSectionsFeed
+              loading={loading}
+              isTv={displayInfo.isTv}
+              isCompactTv={isCompactTv}
+              isDesign3={isDesign3}
+              isDesign4={isDesign4}
+              hasTopHomeControls={hasTopHomeControls}
+              visibleHomeSections={visibleHomeSections}
+              initialAboveFoldSectionCount={initialAboveFoldSectionCount}
+              initialExpanded={initialHomeSectionsExpanded}
+              rowMap={rowMap}
+              aboveFoldMediaRowKeys={aboveFoldMediaRowKeys}
+              tvRowLimitsRef={tvRowLimitsRef}
+              mountedCountRef={mountedHomeSectionCountRef}
+              ensureMountedRef={ensureHomeSectionsMountedRef}
+              onExpandedChange={handleHomeSectionsExpandedChange}
+              onRowLimitChange={handleRowLimitChange}
+              resolvedDesign3CategoryColors={resolvedDesign3CategoryColors}
+              audioPlayerMode={audioPlayerMode}
+              isAdminSelectionMode={isAdmin && selectionMode}
+              selectedBatchIds={isAdmin && selectionMode ? selectedBatchIds : EMPTY_STRING_SET}
+              favoritePhotoSet={favoritePhotoSet}
+              recentlyQueuedKey={recentlyQueuedKey}
+              recentlyNextKey={recentlyNextKey}
+              onOpenCategory={openCategory}
+              onToggleSelect={toggleBatchSelect}
+              onOpenDetail={openMediaDetail}
+              onPlayItem={onPlayItem}
+              onToggleWatchlist={onToggleWatchlist}
+              onToggleFavoritePhoto={onToggleFavoritePhoto}
+              onQueueAdd={triggerQueueAdd}
+              onQueuePlayNext={onPrependPlayNext ? triggerQueuePlayNext : undefined}
+              onMarkWatchedState={handleCardMarkWatchedState}
+              onStartPhotoSlideshow={onStartPhotoSlideshow}
+              design3RowTrackRefs={design3RowTrackRefs}
+              onScrollHorizontalTrackBy={scrollHorizontalTrackBy}
+              design4HeroNode={design4HeroNode}
+              tvSpotlightNode={tvSpotlightNode}
+              askDuckNode={askDuckNode}
+              recommendationsNode={recommendationsNode}
+              duckRadarNode={duckRadarNode}
+              quickTilesNode={quickTilesNode}
+              d3BottomQuickActionsNode={d3BottomQuickActionsNode}
+            />
+          );
+        })()
       ) : isDesign5 ? (
         /* Design 5 Rubrik-Ansicht: Titel + Zähler, Filter-Chips, gleichmäßiges Kachelraster (2:3 Filme/Serien, 1:1 Musik/Fotos) */
         (() => {

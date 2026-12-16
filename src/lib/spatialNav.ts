@@ -249,11 +249,11 @@ export function collectVisibleModalDialogsPruned(root?: HTMLElement | null): HTM
   if (typeof document === 'undefined') return [];
   const start = root ?? document.body;
   if (!start || !start.isConnected) return [];
+  const raw = start.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+  if (raw.length === 0) return [];
   const dialogs: HTMLElement[] = [];
-  const stack: HTMLElement[] = [start];
-
-  while (stack.length > 0) {
-    const el = stack.pop()!;
+  for (let i = 0; i < raw.length; i++) {
+    const el = raw[i];
     if (
       el.hidden ||
       el.classList.contains('hidden') ||
@@ -263,26 +263,13 @@ export function collectVisibleModalDialogsPruned(root?: HTMLElement | null): HTM
     ) {
       continue;
     }
-    const tag = el.tagName;
-    if (tag === 'SVG' || tag === 'ARTICLE' || tag === 'ASIDE' || tag === 'HEADER') {
+    const blockedAncestor = el.parentElement?.closest(
+      '[hidden], .hidden, [data-dp-inactive-view="true"], [aria-hidden="true"], [inert]'
+    );
+    if (blockedAncestor) {
       continue;
     }
-    if (
-      el.dataset.dpRowTrack === 'true' ||
-      el.dataset.dpHomeSection === 'true' ||
-      el.dataset.dpTvStage === 'true' ||
-      el.dataset.dpStructuralGrid === 'true'
-    ) {
-      continue;
-    }
-    if (el.getAttribute('role') === 'dialog' && el.getAttribute('aria-modal') === 'true') {
-      dialogs.push(el);
-    }
-    const children = el.children;
-    for (let i = children.length - 1; i >= 0; i--) {
-      const ch = children[i];
-      if (ch instanceof HTMLElement) stack.push(ch);
-    }
+    dialogs.push(el);
   }
   return dialogs;
 }
@@ -649,6 +636,44 @@ function findFastStructuralGridNeighbor(
   return { handled: false, target: null };
 }
 
+const homeFeedCache = new WeakMap<HTMLElement, HTMLElement>();
+
+function resolveHomeSectionFromFeedChild(node: Element): HTMLElement | null {
+  if (!(node instanceof HTMLElement)) return null;
+  if (node.dataset.dpHomeSection === 'true') return node;
+  if (node.dataset.dpTvStage === 'true') {
+    const first = node.firstElementChild;
+    if (first instanceof HTMLElement && first.dataset.dpHomeSection === 'true') {
+      return first;
+    }
+    return node.querySelector<HTMLElement>('[data-dp-home-section="true"]');
+  }
+  return null;
+}
+
+function collectHomeSectionsFast(scopeRoot: HTMLElement): HTMLElement[] {
+  let feed = homeFeedCache.get(scopeRoot);
+  if (!feed || !feed.isConnected || !scopeRoot.contains(feed)) {
+    const found = scopeRoot.querySelector<HTMLElement>('[data-dp-home-feed="true"]');
+    if (found) {
+      homeFeedCache.set(scopeRoot, found);
+      feed = found;
+    } else {
+      feed = undefined;
+    }
+  }
+  if (feed) {
+    const sections: HTMLElement[] = [];
+    const children = feed.children;
+    for (let i = 0; i < children.length; i++) {
+      const sec = resolveHomeSectionFromFeedChild(children[i]);
+      if (sec) sections.push(sec);
+    }
+    if (sections.length > 0) return sections;
+  }
+  return Array.from(scopeRoot.querySelectorAll<HTMLElement>('[data-dp-home-section="true"]'));
+}
+
 function pickFastFocusTargetInContainer(container: HTMLElement): HTMLElement | null {
   if (container.dataset.dpTvGateLocked === 'true') {
     return !container.hidden && container.tabIndex >= 0 ? container : null;
@@ -663,6 +688,9 @@ function pickFastFocusTargetInContainer(container: HTMLElement): HTMLElement | n
       if (!(art instanceof HTMLElement) || art.tagName !== 'ARTICLE' || art.hidden) continue;
       const primary = art.querySelector<HTMLElement>('[data-dp-card-primary="true"]');
       if (!primary || primary.hidden || primary.hasAttribute('disabled')) continue;
+      if (scrollLeft <= 2) {
+        return primary;
+      }
       if (!firstPrimary) firstPrimary = primary;
       if (art.offsetLeft + art.offsetWidth > scrollLeft + 8) {
         return primary;
@@ -824,15 +852,23 @@ export function findNextSpatialElement(
       (direction === 'up' || direction === 'down') &&
       scopeRoot.dataset.ententhekeRoot === 'true'
     ) {
-      const homeSections = scopeRoot.querySelectorAll<HTMLElement>('[data-dp-home-section="true"]');
+      const homeSections = collectHomeSectionsFast(scopeRoot);
       if (homeSections.length > 0) {
         const curSection = current.closest<HTMLElement>('[data-dp-home-section="true"]');
         if (curSection) {
           if (isTv) {
-            // Fast TV structural intra-section check (skip if already handled by structural grid above)
+            // Fast TV structural intra-section check (skip if already in media row track or structural grid)
             const inStructGrid = Boolean(current.closest('[data-dp-structural-grid="true"]'));
-            const isMediaRow = Boolean(curSection.querySelector('[data-dp-row-track="true"]'));
-            if (!isMediaRow && !inStructGrid && curSection.dataset.dpTvGateLocked !== 'true') {
+            const onRowControl =
+              current.dataset.dpCardPrimary === 'true' ||
+              current.dataset.dpRowOpener === 'true' ||
+              Boolean(current.closest('[data-dp-row-track="true"]'));
+            if (
+              !onRowControl &&
+              !inStructGrid &&
+              curSection.dataset.dpTvGateLocked !== 'true' &&
+              !curSection.querySelector('[data-dp-row-track="true"]')
+            ) {
               const enabledList = collectFocusableElementsPruned(curSection, false, 16);
               if (enabledList.length > 1 && enabledList.length <= 14) {
                 let insideCurIdx = -1;
@@ -1686,7 +1722,7 @@ export function findCrossRegionSpatialTarget(
     if (controls) {
       partial.push(...collectMeasuredCandidates(controls));
     }
-    const homeSections = entenRoot.querySelectorAll<HTMLElement>('[data-dp-home-section="true"]');
+    const homeSections = collectHomeSectionsFast(entenRoot);
     const maxSec = Math.min(homeSections.length, 3);
     for (let i = 0; i < maxSec; i++) {
       partial.push(...collectVisibleRowSectionCandidates(homeSections[i]));

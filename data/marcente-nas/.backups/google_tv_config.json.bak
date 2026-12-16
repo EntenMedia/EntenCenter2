@@ -6,15 +6,15 @@
       "deviceName": "Tablet-Browser",
       "deviceKind": "tablet",
       "isTv": false,
-      "lastSeenAt": "2026-12-15T14:18:24.371Z",
+      "lastSeenAt": "2026-12-16T13:14:12.519Z",
       "firstSetupByUsername": null,
       "priorityUsername": null,
       "priorityAutoAssigned": false,
       "publishedChannelKeys": [],
       "publishedChannelLabels": [],
       "publishedAt": null,
-      "updatedAt": "2026-12-15T14:18:24.371Z"
+      "updatedAt": "2026-12-16T13:14:12.519Z"
     }
   },
-  "updatedAt": "2026-12-15T14:18:24.372Z"
+  "updatedAt": "2026-12-16T13:14:12.519Z"
 }

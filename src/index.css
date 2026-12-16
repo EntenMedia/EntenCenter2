@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Outfit", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-display: "Space Grotesk", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
@@ -660,8 +660,7 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
 }
 
 html[data-is-tv='true'] [data-dp-tv-stage='true'] {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 560px;
+  content-visibility: visible;
   contain: layout style;
 }
 
