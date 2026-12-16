@@ -3,11 +3,14 @@ name: Build EntenCenter Android APK
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     paths:
       - 'src/**'
       - 'public/**'
       - 'index.html'
       - 'package.json'
+      - 'bun.lock'
       - 'vite.config.ts'
       - 'app/**'
       - 'build.gradle.kts'
@@ -15,7 +18,6 @@ on:
       - 'gradle.properties'
       - 'gradle/**'
       - 'gradlew'
-      - '.github/workflows/build-apk.yml'
 
 permissions:
   contents: write
@@ -32,10 +34,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Node.js einrichten
+      - name: Node.js 24.12.0 einrichten
         uses: actions/setup-node@v5
         with:
-          node-version: '22'
+          node-version: '24.12.0'
+
+      - name: Bun einrichten
+        uses: oven-sh/setup-bun@v2
 
       - name: Set up JDK 17
         uses: actions/setup-java@v5
@@ -93,12 +98,8 @@ jobs:
 
       - name: Web-Assets bauen und für Debug-APK einbetten
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
-          npm run build
+          bun install --no-save
+          bun run build
           rm -rf app/src/main/assets/www
           mkdir -p app/src/main/assets/www
           cp -r dist/. app/src/main/assets/www/
@@ -131,6 +132,7 @@ jobs:
           echo "DEBUG_APK_PATH=$DEBUG_APK" >> "$GITHUB_ENV"
 
       - name: Debug-APK als GitHub Release bereitstellen
+        if: ${{ !contains(github.event.head_commit.message || '', '[ci-validation-only]') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -168,6 +170,7 @@ jobs:
           done
 
       - name: Upload APK Artifact
+        if: ${{ !contains(github.event.head_commit.message || '', '[ci-validation-only]') }}
         continue-on-error: true
         uses: actions/upload-artifact@v6
         with:
