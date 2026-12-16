@@ -9818,6 +9818,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   let entry = history.watches.find(
     (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId
   );
+  const hadPreviousEntry = Boolean(entry);
   const previousProgressAt = entry?.updatedAt;
   const previousWatchedMinutes = entry?.watchedMinutes;
   const previousSeason = entry?.currentSeason;
@@ -10019,7 +10020,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   }
 
   const isNewSession = isNewPlaybackSession({
-    hadPreviousEntry: Boolean(previousProgressAt) || previousWatchedMinutes !== undefined,
+    hadPreviousEntry,
     previousUpdatedAt: previousProgressAt,
     nowIso,
     previousWatchedMinutes,
