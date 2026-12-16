@@ -530,7 +530,8 @@ class MainActivity : ComponentActivity() {
             isAppearanceLightNavigationBars = false
         }
 
-        localProxyServer = LocalMediaProxyServer(cacheDir).apply { ensureStarted() }
+        // Lazy start: the local proxy opens its socket/thread only when a proxy feature is first used.
+        localProxyServer = LocalMediaProxyServer(cacheDir)
         chromecastHelper = ChromecastBridgeHelper(applicationContext)
         networkToolsHelper = NetworkToolsHelper(applicationContext)
 
