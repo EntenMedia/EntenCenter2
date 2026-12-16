@@ -110,6 +110,7 @@ import {
   type ContentRecentActionInput,
   type ContentWatchedItemInput,
 } from './src/lib/contentThemeAnalyzer.ts';
+import { buildCompactLearningProfile, isNewPlaybackSession } from './src/lib/localLearning.ts';
 import {
   parseId3MetadataFromBuffer,
   parseImageMetadataFromBuffer,
@@ -259,6 +260,7 @@ interface EpisodeWatchServerRecord {
   episodeTitle?: string;
   episodeSummary?: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
   watchedAt: string | null;
   watchedWithoutDate?: boolean;
   completed?: boolean;
@@ -275,6 +277,8 @@ interface WatchHistoryEntry {
   mediaType: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
   genre: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
+  positionUpdatedAtMs?: number;
   playSessionCount?: number;
   episodesWatched: number;
   currentSeason?: number;
@@ -345,7 +349,7 @@ function getUserRatingsMap(username: string): Map<string, MediaRatingRecord> {
   const store = readJsonFile<RatingsStore>('ratings.json', { ratings: [] });
   const map = new Map<string, MediaRatingRecord>();
   for (const r of store.ratings) {
-    if (r.username === username && normalizeServerStarRating(r.rating) !== null) {
+    if (r.username.trim().toLowerCase() === username.trim().toLowerCase() && normalizeServerStarRating(r.rating) !== null) {
       map.set(r.mediaId, r);
     }
   }
@@ -4094,6 +4098,7 @@ function buildLibraryClientPayload(
     subtitles: item.subtitles,
     totalDurationMinutes: item.totalDurationMinutes,
     watchedMinutes: watch?.watchedMinutes ?? 0,
+    ...(watch?.watchedSeconds !== undefined ? { watchedSeconds: watch.watchedSeconds } : {}),
     episodesWatchedCount: watch?.episodesWatched ?? 0,
     totalEpisodes: item.totalEpisodes,
     currentEpisode: resolvedSeriesCurrentEpisode,
@@ -4286,7 +4291,8 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
     });
 
   const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
-  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const prefsUserKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+  const userPrefs = sanitizePreferences(prefsStore.users[prefsUserKey]);
   const seriesStartsScope = userPrefs.calendarSeriesStartsScope;
   const newEpisodesScope = userPrefs.calendarNewEpisodesScope;
 
@@ -9788,10 +9794,12 @@ const PLAYBACK_SESSION_GAP_MS = 30 * 60 * 1000;
 // Update watch state directly on NAS
 app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const { mediaId, watchedMinutes, incrementEpisode, completed, season, episode, episodeTitle } =
+  const { mediaId, watchedMinutes, watchedSeconds, positionUpdatedAtMs, incrementEpisode, completed, season, episode, episodeTitle } =
     req.body as {
       mediaId: string;
       watchedMinutes: number;
+      watchedSeconds?: number;
+      positionUpdatedAtMs?: number;
       incrementEpisode?: boolean;
       completed?: boolean;
       season?: number;
@@ -9817,7 +9825,24 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   let entry = history.watches.find(
     (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId
   );
+  const hadPreviousEntry = Boolean(entry);
   const previousProgressAt = entry?.updatedAt;
+  const previousWatchedMinutes = entry?.watchedMinutes;
+  const previousPositionUpdatedAtMs = entry?.positionUpdatedAtMs ?? 0;
+  const incomingPositionUpdatedAtMs = Number.isFinite(positionUpdatedAtMs)
+    ? Math.max(0, Math.floor(positionUpdatedAtMs as number))
+    : Date.now();
+  const acceptPositionUpdate = !entry || incomingPositionUpdatedAtMs >= previousPositionUpdatedAtMs;
+  const safeWatchedSeconds = Number.isFinite(watchedSeconds)
+    ? Math.max(0, Math.floor(watchedSeconds as number))
+    : Math.max(0, Math.floor(watchedMinutes * 60));
+  const previousSeason = entry?.currentSeason;
+  const previousEpisode = entry?.currentEpisode;
+  const previousTargetSeason = season ?? entry?.currentSeason ?? media.defaultSeason ?? 1;
+  const previousTargetEpisode = episode ?? entry?.currentEpisode ?? media.defaultEpisode ?? 1;
+  const previousTargetEpisodeCompleted = Boolean(
+    entry?.episodeWatches?.[formatEpisodeKey(previousTargetSeason, previousTargetEpisode)]?.completed
+  );
 
   const mediaCoverUrl =
     sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
@@ -9878,6 +9903,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           watchedMinutes: isCompleted95
             ? effectiveDur
             : Math.max(1, watchedMinutes || effectiveDur),
+          watchedSeconds: isCompleted95 ? effectiveDur * 60 : safeWatchedSeconds,
           watchedAt: nowIso,
           watchedWithoutDate: false,
           completed: isCompleted95,
@@ -9904,6 +9930,8 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       mediaType: media.kind,
       genre: media.genre,
       watchedMinutes: normalizedWatchedMin,
+      watchedSeconds: media.kind === 'series' && seriesAdvancedToNextEp ? 0 : safeWatchedSeconds,
+      positionUpdatedAtMs: incomingPositionUpdatedAtMs,
       episodesWatched: media.kind === 'series' ? watchedSet.size : 1,
       currentSeason: nextCurSeason,
       currentEpisode: nextCurEpisode,
@@ -9929,13 +9957,13 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     if (mediaCoverUrl) entry.coverUrl = mediaCoverUrl;
     entry.fsk = mediaFsk;
     Object.assign(entry, mediaSnapshot);
-    if (season !== undefined && media.kind === 'series') {
+    if (acceptPositionUpdate && season !== undefined && media.kind === 'series') {
       entry.currentSeason = season;
     }
-    if (episode !== undefined && media.kind === 'series') {
+    if (acceptPositionUpdate && episode !== undefined && media.kind === 'series') {
       entry.currentEpisode = episode;
     }
-    if (episodeTitle !== undefined && media.kind === 'series') {
+    if (acceptPositionUpdate && episodeTitle !== undefined && media.kind === 'series') {
       entry.currentEpisodeTitle = episodeTitle;
     }
     if (media.kind === 'series') {
@@ -9948,13 +9976,20 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
         matchedEp?.durationMinutes || media.totalDurationMinutes || 42
       );
       const epCompleted95 = Boolean(
-        incrementEpisode ||
-          completed ||
-          (watchedMinutes > 0 && watchedMinutes >= effectiveEpDur * 0.95)
+        acceptPositionUpdate &&
+          (incrementEpisode ||
+            completed ||
+            (watchedMinutes > 0 && watchedMinutes >= effectiveEpDur * 0.95))
       );
-      entry.watchedMinutes = epCompleted95
-        ? effectiveEpDur
-        : Math.min(effectiveEpDur, Math.max(0, watchedMinutes));
+      if (acceptPositionUpdate) {
+        entry.watchedMinutes = epCompleted95
+          ? effectiveEpDur
+          : Math.min(effectiveEpDur, Math.max(0, watchedMinutes));
+        entry.watchedSeconds = epCompleted95
+          ? effectiveEpDur * 60
+          : Math.min(effectiveEpDur * 60, safeWatchedSeconds);
+        entry.positionUpdatedAtMs = incomingPositionUpdatedAtMs;
+      }
       const resolvedEpTitle =
         episodeTitle ?? matchedEp?.title ?? entry.currentEpisodeTitle ?? `Folge ${curE}`;
       if (epCompleted95) {
@@ -9963,7 +9998,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       const existingEpCompleted = Boolean(
         watchedSet.has(curEpKey) || entry.episodeWatches?.[curEpKey]?.completed
       );
-      if (epCompleted95 || watchedMinutes > 0) {
+      if (acceptPositionUpdate && (epCompleted95 || watchedMinutes > 0 || safeWatchedSeconds > 0)) {
         entry.episodeWatches = {
           ...(entry.episodeWatches ?? {}),
           [curEpKey]: {
@@ -9974,6 +10009,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
             watchedMinutes: epCompleted95
               ? effectiveEpDur
               : Math.max(1, watchedMinutes || effectiveEpDur),
+            watchedSeconds: epCompleted95 ? effectiveEpDur * 60 : safeWatchedSeconds,
             watchedAt: nowIso,
             watchedWithoutDate: false,
             completed: epCompleted95 || existingEpCompleted,
@@ -9992,9 +10028,11 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           entry.currentEpisodeTitle = nextUnwatched.title;
           const nextEpKey = formatEpisodeKey(nextUnwatched.season, nextUnwatched.episode);
           entry.watchedMinutes = entry.episodeWatches?.[nextEpKey]?.watchedMinutes ?? 0;
+          entry.watchedSeconds = entry.episodeWatches?.[nextEpKey]?.watchedSeconds ?? 0;
         } else {
           entry.currentEpisode = curE + 1;
           entry.watchedMinutes = 0;
+          entry.watchedSeconds = 0;
         }
       }
       entry.watchedEpisodeKeys = Array.from(watchedSet);
@@ -10004,9 +10042,15 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       const movieCompleted95 = Boolean(
         completed || (watchedMinutes > 0 && watchedMinutes >= effectiveDur * 0.95)
       );
-      entry.watchedMinutes = movieCompleted95
-        ? effectiveDur
-        : Math.min(effectiveDur, Math.max(0, watchedMinutes));
+      if (acceptPositionUpdate) {
+        entry.watchedMinutes = movieCompleted95
+          ? effectiveDur
+          : Math.min(effectiveDur, Math.max(0, watchedMinutes));
+        entry.watchedSeconds = movieCompleted95
+          ? effectiveDur * 60
+          : Math.min(effectiveDur * 60, safeWatchedSeconds);
+        entry.positionUpdatedAtMs = incomingPositionUpdatedAtMs;
+      }
       entry.episodesWatched = 1;
     }
     entry.lastWatchedAt = nowIso;
@@ -10014,22 +10058,25 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     entry.updatedAt = nowIso;
   }
 
-  const previousProgressAtMs = previousProgressAt ? Date.parse(previousProgressAt) : Number.NaN;
-  const isNewPlaybackSession =
-    !Number.isFinite(previousProgressAtMs) || Date.parse(nowIso) - previousProgressAtMs > PLAYBACK_SESSION_GAP_MS;
-  if (isNewPlaybackSession) {
+  const isNewSession = isNewPlaybackSession({
+    hadPreviousEntry,
+    previousUpdatedAt: previousProgressAt,
+    nowIso,
+    previousWatchedMinutes,
+    currentWatchedMinutes: entry.watchedMinutes,
+    previousSeason,
+    previousEpisode,
+    currentSeason: entry.currentSeason,
+    currentEpisode: entry.currentEpisode,
+    gapMs: PLAYBACK_SESSION_GAP_MS,
+  });
+  if (isNewSession) {
     const previousSessionCount = entry.playSessionCount;
     entry.playSessionCount = Math.min(
       100000,
       Math.max(0, Math.floor(previousSessionCount ?? 0)) + 1
     );
-    const learningProfile = history.watches
-      .filter((watch) =>
-        watch.username.trim().toLowerCase() === userKey &&
-        typeof watch.playSessionCount === 'number' &&
-        watch.playSessionCount > 0
-      )
-      .map((watch) => ({ mediaId: watch.mediaId, playSessionCount: watch.playSessionCount }));
+    const learningProfile = buildCompactLearningProfile(history.watches, userKey);
     if (Buffer.byteLength(JSON.stringify(learningProfile), 'utf8') > LOCAL_LEARNING_MAX_BYTES_PER_USER) {
       if (previousSessionCount === undefined) delete entry.playSessionCount;
       else entry.playSessionCount = previousSessionCount;
@@ -10041,7 +10088,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   syncUserProfileDataSnapshot(username);
   assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   recordUserAction(username, {
-    type: isNewPlaybackSession ? 'play' : 'progress',
+    type: isNewSession ? 'play' : 'progress',
     mediaId: media.id,
     mediaKind: media.kind,
     title: media.title,
@@ -10067,12 +10114,24 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     updatedAt: nowIso,
   }).catch(() => null);
 
-  // Sync calendar & auto-favorites after watch update
-  const calendarSync = syncCalendarAndAlerts(username);
+  // Calendar matching and automatic series favorites only depend on meaningful
+  // series-history changes, not on every periodic playback-position checkpoint.
+  const calendarSeason = season ?? previousSeason ?? media.defaultSeason ?? 1;
+  const calendarEpisode = episode ?? previousEpisode ?? media.defaultEpisode ?? 1;
+  const completedSeriesEpisode = Boolean(
+    media.kind === 'series' &&
+      !previousTargetEpisodeCompleted &&
+      entry.episodeWatches?.[formatEpisodeKey(calendarSeason, calendarEpisode)]?.completed
+  );
+  const shouldSyncCalendar =
+    media.kind === 'series' &&
+    (!hadPreviousEntry || incrementEpisode || completed || completedSeriesEpisode);
+
+  const calendarSync = shouldSyncCalendar ? syncCalendarAndAlerts(username) : null;
   res.json({
     entry,
     historyUpdatedAt: getServerHistoryUpdatedAt(username),
-    ...calendarSync,
+    ...(calendarSync ?? {}),
   });
 });
 
@@ -19934,6 +19993,8 @@ function assembleServerUserCanonicalDatabase(
       year: cat?.year ?? w.year ?? new Date().getFullYear(),
       coverUrl: cat?.customCoverUrl || cat?.coverUrl || w.coverUrl,
       watchedMinutes: w.watchedMinutes ?? 0,
+      ...(w.watchedSeconds !== undefined ? { watchedSeconds: w.watchedSeconds } : {}),
+      ...(w.positionUpdatedAtMs !== undefined ? { positionUpdatedAtMs: w.positionUpdatedAtMs } : {}),
       episodesWatched: w.episodesWatched ?? 0,
       ...(w.currentSeason !== undefined ? { currentSeason: w.currentSeason } : {}),
       ...(w.currentEpisode !== undefined ? { currentEpisode: w.currentEpisode } : {}),
@@ -25725,6 +25786,8 @@ interface RemoteBridgeWatchRecordPayload {
   year: number;
   coverUrl?: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
+  positionUpdatedAtMs?: number;
   episodesWatched: number;
   currentSeason?: number;
   currentEpisode?: number;
@@ -28457,7 +28520,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const collectionsStore = readJsonFileReadonly<CollectionsStore>('collections.json', { users: {} });
   const behaviorStore = readJsonFileReadonly<BehaviorStore>('behavior.json', { users: {} });
   const prefsStore = readJsonFileReadonly<PreferencesStore>('preferences.json', { users: {} });
-  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const prefsUserKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+  const userPrefs = sanitizePreferences(prefsStore.users[prefsUserKey]);
   const assistantToneStyle = normalizeDuckAssistantToneStyle(userPrefs.duckAssistantToneStyle);
   const assistantOpeningWord = normalizeDuckAssistantOpeningWord(userPrefs.duckAssistantOpeningWord);
   const userRatingsMap = getUserRatingsMap(username);
@@ -28513,13 +28577,17 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       userWatchById.set(matchedItem.id, w);
     }
   }
+  const watchlistUserKey = resolveCaseInsensitiveUserKey(watchlistStore.users, username) ?? username;
+  const collectionsUserKey = resolveCaseInsensitiveUserKey(collectionsStore.users, username) ?? username;
+  const behaviorUserKey = resolveCaseInsensitiveUserKey(behaviorStore.users, username) ?? username;
+  const favoritesUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
   const userWatchlistIds = new Set(
-    (watchlistStore.users[username] ?? []).filter((id) => allowedIds.has(id))
+    (watchlistStore.users[watchlistUserKey] ?? []).filter((id) => allowedIds.has(id))
   );
-  const userCollections = collectionsStore.users[username] ?? [];
-  const userBehavior = behaviorStore.users[username] ?? { recentSearches: [], recentActions: [] };
+  const userCollections = collectionsStore.users[collectionsUserKey] ?? [];
+  const userBehavior = behaviorStore.users[behaviorUserKey] ?? { recentSearches: [], recentActions: [] };
 
-  const userFav = favs.users[username] ?? { auto: [], manual: [], muted: [] };
+  const userFav = favs.users[favoritesUserKey] ?? { auto: [], manual: [], muted: [] };
   const mutedTitles = new Set(userFav.muted.map((t) => t.toLowerCase()));
   const favTitles = new Set(
     [...userFav.auto, ...userFav.manual]
@@ -28688,7 +28756,10 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const mapCatalogRecord = (item: NasLibraryRecord): ContentCatalogItemInput | null => {
     if (item.kind !== 'movie' && item.kind !== 'series') return null;
     const watchEntry = userWatchById.get(item.id);
-    const itemRatingRec = userRatingsMap.get(item.id);
+    const itemRatingRec =
+      userRatingsMap.get(item.id) ??
+      userRatingsByTitle.get(`${item.kind}:${item.title.trim().toLowerCase()}`) ??
+      userRatingsByTitle.get(item.title.trim().toLowerCase());
     const itemStarRating = itemRatingRec ? normalizeServerStarRating(itemRatingRec.rating) : null;
     const totalEp =
       item.totalEpisodes ??
@@ -28732,6 +28803,16 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const catalogItemsInput = allowedCatalog
     .map(mapCatalogRecord)
     .filter((entry): entry is ContentCatalogItemInput => entry !== null);
+
+  const collectionMembershipById = new Map<string, number>();
+  for (const collection of userCollections) {
+    for (const mediaId of new Set(collection.mediaIds)) {
+      collectionMembershipById.set(mediaId, (collectionMembershipById.get(mediaId) ?? 0) + 1);
+    }
+  }
+  for (const item of catalogItemsInput) {
+    item.collectionMembershipCount = collectionMembershipById.get(item.id) ?? 0;
+  }
 
   const catalogInputById = new Map(catalogItemsInput.map((c) => [c.id, c]));
 
@@ -28886,7 +28967,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
             s.item.kind === 'series' ? 'Serie' : 'Film'
           } | Epoche/Welt: ${s.worldLabel} | Ton: ${s.toneLabel} | Status: ${status}${
             s.item.inWatchlist ? ' | Auf Merkliste' : ''
-          } | Genre: ${s.item.genre} | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
+          }${s.item.collectionMembershipCount ? ` | In ${s.item.collectionMembershipCount} gespeicherten Sammlung(en)` : ''} | Genre: ${s.item.genre} | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
             s.candidateClusters.length > 0
               ? ` | Handlungsmotive: ${s.candidateClusters.join(', ')}`
               : ''
@@ -29044,6 +29125,7 @@ ${candidatesForAi}`;
           (entry) => !scoredById.get(entry.mediaId)?.hasProfileContradiction
         );
         const abandonedTitleSet = new Set(localResult.abandonedTitles.map((t) => t.toLowerCase()));
+        const zeroStarTitleSet = new Set(localResult.zeroStarExcluded.map((t) => t.toLowerCase()));
         const aiItems: typeof recommendedOutputItems = [];
         const seenIds = new Set<string>();
 
@@ -29053,7 +29135,7 @@ ${candidatesForAi}`;
             continue;
           }
           const scoredEntry = scoredById.get(mediaId);
-          if (!scoredEntry) continue;
+          if (!scoredEntry || scoredEntry.starRating === 0) continue;
           if (scoredEntry.hasProfileContradiction && hasNonContradictoryAlternatives) {
             continue;
           }
@@ -29076,7 +29158,11 @@ ${candidatesForAi}`;
                 return false;
               }
               const watchedProfile = localResult.watchedProfilesByTitle.get(lowerRef);
-              if (watchedProfile && candidateProfile) {
+              if (!watchedProfile || abandonedTitleSet.has(lowerRef) || zeroStarTitleSet.has(lowerRef)) {
+                strippedIncompatibleRef = true;
+                return false;
+              }
+              if (candidateProfile) {
                 const compat = evaluatePairCompatibility(watchedProfile, candidateProfile);
                 if (!compat.compatible) {
                   strippedIncompatibleRef = true;
@@ -29094,7 +29180,7 @@ ${candidatesForAi}`;
             const reasonLower = aiReasonRaw.toLowerCase();
             for (const [wTitleLower, wProfile] of localResult.watchedProfilesByTitle.entries()) {
               if (wTitleLower.length >= 4 && reasonLower.includes(wTitleLower)) {
-                if (!evaluatePairCompatibility(wProfile, candidateProfile).compatible || abandonedTitleSet.has(wTitleLower)) {
+                if (!evaluatePairCompatibility(wProfile, candidateProfile).compatible || abandonedTitleSet.has(wTitleLower) || zeroStarTitleSet.has(wTitleLower)) {
                   reasonMentionsIncompatibleTitle = true;
                   break;
                 }
