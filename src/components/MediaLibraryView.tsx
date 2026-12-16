@@ -1887,7 +1887,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
                       isTv={isTv}
                       isCompactTv={isCompactTv}
                       prioritizeImage={isAboveFoldMediaRow && cardIdx < 4}
-                      eagerImage={isTv ? cardIdx < 6 : isAboveFoldMediaRow && cardIdx < 4}
+                      eagerImage={isTv ? cardIdx < 6 : cardIdx < 4}
                       onPlayItem={onPlayItem}
                       onOpenDetail={onOpenDetail}
                     />
