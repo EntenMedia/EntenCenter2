@@ -1,3 +1,4 @@
+import { buildRecentActionSignals } from './localLearning.ts';
 import {
   type DuckAssistantToneStyle,
   type DuckRecommendationData,
@@ -934,6 +935,7 @@ export interface ContentCatalogItemInput {
   inWatchlist: boolean;
   isFavorite: boolean;
   isMuted: boolean;
+  collectionMembershipCount?: number;
 }
 
 export interface ContentRecentActionInput {
@@ -963,6 +965,18 @@ export interface ContentScoredEntry {
   hasProfileContradiction: boolean;
   worldLabel: string;
   toneLabel: string;
+}
+
+export function selectRecommendationScoringPool<T extends Pick<ContentScoredEntry, 'starRating' | 'hasProfileContradiction'>>(
+  allScored: T[]
+): T[] {
+  // 0-Sterne-Titel bleiben immer ausgeschlossen – auch wenn der gesamte Katalog
+  // nur aus abgelehnten Titeln besteht.
+  const nonDisliked = allScored.filter((entry) => entry.starRating !== 0);
+  const nonContradictory = nonDisliked.filter((entry) => !entry.hasProfileContradiction);
+  // Bei mindestens zwei passenden Titeln keine widersprüchlichen Kandidaten auffüllen.
+  // Gibt es weniger, dürfen weitere nicht abgelehnte Titel als Fallback dienen.
+  return nonContradictory.length >= 2 ? nonContradictory : nonDisliked;
 }
 
 export interface ContentRecommendationInput {
@@ -1112,29 +1126,10 @@ export function buildContentAwareRecommendations(
   } = input;
 
   // Aktions-Boosts aus Taten ("play", "progress", "watchlist_add", "collection_save", "mark_watched")
-  const recentActionBoostById = new Map<string, number>();
-  let recentPlayActionsCount = 0;
-  let recentWatchlistActionsCount = 0;
-  for (const act of recentActions) {
-    const ageMult = computeActionAgeMultiplier(act.timestamp);
-    if (act.type === 'play' || act.type === 'progress') recentPlayActionsCount += 1;
-    if (act.type === 'watchlist_add') recentWatchlistActionsCount += 1;
-    if (!act.mediaId) continue;
-    const basePts =
-      act.type === 'play'
-        ? 18
-        : act.type === 'progress'
-          ? 14
-          : act.type === 'mark_watched'
-            ? 12
-            : act.type === 'watchlist_add'
-              ? 16
-              : 10;
-    recentActionBoostById.set(
-      act.mediaId,
-      Math.min(48, (recentActionBoostById.get(act.mediaId) ?? 0) + Math.round(basePts * ageMult))
-    );
-  }
+  const recentActionSignals = buildRecentActionSignals(recentActions);
+  const recentActionBoostById = recentActionSignals.boostByMediaId;
+  const recentPlayActionsCount = recentActionSignals.uniquePlayMediaCount;
+  const recentWatchlistActionsCount = recentActionSignals.uniqueWatchlistMediaCount;
 
   const genreWeights = new Map<string, number>();
   const moodWeights = new Map<string, number>();
@@ -1956,6 +1951,11 @@ export function buildContentAwareRecommendations(
       if (item.isFavorite && !hasProfileContradiction) {
         score += 18;
       }
+      if (item.collectionMembershipCount && item.starRating !== 0 && !hasProfileContradiction) {
+        const collectionBoost = Math.min(24, item.collectionMembershipCount * 6);
+        score += collectionBoost;
+        matchedSignals.push(`In ${item.collectionMembershipCount} gespeicherten Sammlung(en)`);
+      }
       if (item.isMuted) {
         score -= 90;
       }
@@ -2043,15 +2043,7 @@ export function buildContentAwareRecommendations(
     })
     .sort((a, b) => b.score - a.score);
 
-  const nonDisliked = allScored.filter((s) => s.starRating !== 0);
-  const nonContradictory = nonDisliked.filter((s) => !s.hasProfileContradiction);
-  // Strikt widerspruchsfreie Titel bevorzugen; nur zurückgreifen falls weniger als 2 passende Titel im gesamten Katalog sind
-  const scoringPool =
-    nonContradictory.length >= 2
-      ? nonContradictory
-      : nonDisliked.length > 0
-        ? nonDisliked
-        : allScored;
+  const scoringPool = selectRecommendationScoringPool(allScored);
 
   const topSeries = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 3);
   const topMovies = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 3);
