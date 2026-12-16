@@ -10076,12 +10076,23 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     updatedAt: nowIso,
   }).catch(() => null);
 
-  // Sync calendar & auto-favorites after watch update
-  const calendarSync = syncCalendarAndAlerts(username);
+  // Calendar matching and automatic series favorites only depend on meaningful
+  // series-history changes, not on every periodic playback-position checkpoint.
+  const calendarSeason = season ?? previousSeason ?? media.defaultSeason ?? 1;
+  const calendarEpisode = episode ?? previousEpisode ?? media.defaultEpisode ?? 1;
+  const completedSeriesEpisode = Boolean(
+    media.kind === 'series' &&
+      entry.episodeWatches?.[formatEpisodeKey(calendarSeason, calendarEpisode)]?.completed
+  );
+  const shouldSyncCalendar =
+    media.kind === 'series' &&
+    (!hadPreviousEntry || incrementEpisode || completed || completedSeriesEpisode);
+
+  const calendarSync = shouldSyncCalendar ? syncCalendarAndAlerts(username) : null;
   res.json({
     entry,
     historyUpdatedAt: getServerHistoryUpdatedAt(username),
-    ...calendarSync,
+    ...(calendarSync ?? {}),
   });
 });
 
