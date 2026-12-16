@@ -8,6 +8,7 @@ on:
       - 'src/lib/localLearning.ts'
       - 'src/lib/localLearning.test.ts'
       - 'src/lib/contentThemeAnalyzer.ts'
+      - 'src/lib/contentThemeAnalyzer.test.ts'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/local-learning-checks.yml'
