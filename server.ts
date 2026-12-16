@@ -4098,7 +4098,7 @@ function buildLibraryClientPayload(
     subtitles: item.subtitles,
     totalDurationMinutes: item.totalDurationMinutes,
     watchedMinutes: watch?.watchedMinutes ?? 0,
-    watchedSeconds: watch?.watchedSeconds ?? 0,
+    ...(watch?.watchedSeconds !== undefined ? { watchedSeconds: watch.watchedSeconds } : {}),
     episodesWatchedCount: watch?.episodesWatched ?? 0,
     totalEpisodes: item.totalEpisodes,
     currentEpisode: resolvedSeriesCurrentEpisode,
@@ -10028,9 +10028,11 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           entry.currentEpisodeTitle = nextUnwatched.title;
           const nextEpKey = formatEpisodeKey(nextUnwatched.season, nextUnwatched.episode);
           entry.watchedMinutes = entry.episodeWatches?.[nextEpKey]?.watchedMinutes ?? 0;
+          entry.watchedSeconds = entry.episodeWatches?.[nextEpKey]?.watchedSeconds ?? 0;
         } else {
           entry.currentEpisode = curE + 1;
           entry.watchedMinutes = 0;
+          entry.watchedSeconds = 0;
         }
       }
       entry.watchedEpisodeKeys = Array.from(watchedSet);
