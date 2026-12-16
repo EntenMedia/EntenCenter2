@@ -260,6 +260,7 @@ interface EpisodeWatchServerRecord {
   episodeTitle?: string;
   episodeSummary?: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
   watchedAt: string | null;
   watchedWithoutDate?: boolean;
   completed?: boolean;
@@ -276,6 +277,8 @@ interface WatchHistoryEntry {
   mediaType: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
   genre: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
+  positionUpdatedAtMs?: number;
   playSessionCount?: number;
   episodesWatched: number;
   currentSeason?: number;
@@ -9790,10 +9793,12 @@ const PLAYBACK_SESSION_GAP_MS = 30 * 60 * 1000;
 // Update watch state directly on NAS
 app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
-  const { mediaId, watchedMinutes, incrementEpisode, completed, season, episode, episodeTitle } =
+  const { mediaId, watchedMinutes, watchedSeconds, positionUpdatedAtMs, incrementEpisode, completed, season, episode, episodeTitle } =
     req.body as {
       mediaId: string;
       watchedMinutes: number;
+      watchedSeconds?: number;
+      positionUpdatedAtMs?: number;
       incrementEpisode?: boolean;
       completed?: boolean;
       season?: number;
@@ -9822,6 +9827,14 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   const hadPreviousEntry = Boolean(entry);
   const previousProgressAt = entry?.updatedAt;
   const previousWatchedMinutes = entry?.watchedMinutes;
+  const previousPositionUpdatedAtMs = entry?.positionUpdatedAtMs ?? 0;
+  const incomingPositionUpdatedAtMs = Number.isFinite(positionUpdatedAtMs)
+    ? Math.max(0, Math.floor(positionUpdatedAtMs as number))
+    : Date.now();
+  const acceptPositionUpdate = !entry || incomingPositionUpdatedAtMs >= previousPositionUpdatedAtMs;
+  const safeWatchedSeconds = Number.isFinite(watchedSeconds)
+    ? Math.max(0, Math.floor(watchedSeconds as number))
+    : Math.max(0, Math.floor(watchedMinutes * 60));
   const previousSeason = entry?.currentSeason;
   const previousEpisode = entry?.currentEpisode;
   const previousTargetSeason = season ?? entry?.currentSeason ?? media.defaultSeason ?? 1;
@@ -9889,6 +9902,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           watchedMinutes: isCompleted95
             ? effectiveDur
             : Math.max(1, watchedMinutes || effectiveDur),
+          watchedSeconds: isCompleted95 ? effectiveDur * 60 : safeWatchedSeconds,
           watchedAt: nowIso,
           watchedWithoutDate: false,
           completed: isCompleted95,
@@ -9915,6 +9929,8 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       mediaType: media.kind,
       genre: media.genre,
       watchedMinutes: normalizedWatchedMin,
+      watchedSeconds: media.kind === 'series' && seriesAdvancedToNextEp ? 0 : safeWatchedSeconds,
+      positionUpdatedAtMs: incomingPositionUpdatedAtMs,
       episodesWatched: media.kind === 'series' ? watchedSet.size : 1,
       currentSeason: nextCurSeason,
       currentEpisode: nextCurEpisode,
@@ -9963,9 +9979,15 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
           completed ||
           (watchedMinutes > 0 && watchedMinutes >= effectiveEpDur * 0.95)
       );
-      entry.watchedMinutes = epCompleted95
-        ? effectiveEpDur
-        : Math.min(effectiveEpDur, Math.max(0, watchedMinutes));
+      if (acceptPositionUpdate) {
+        entry.watchedMinutes = epCompleted95
+          ? effectiveEpDur
+          : Math.min(effectiveEpDur, Math.max(0, watchedMinutes));
+        entry.watchedSeconds = epCompleted95
+          ? effectiveEpDur * 60
+          : Math.min(effectiveEpDur * 60, safeWatchedSeconds);
+        entry.positionUpdatedAtMs = incomingPositionUpdatedAtMs;
+      }
       const resolvedEpTitle =
         episodeTitle ?? matchedEp?.title ?? entry.currentEpisodeTitle ?? `Folge ${curE}`;
       if (epCompleted95) {
@@ -9985,6 +10007,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
             watchedMinutes: epCompleted95
               ? effectiveEpDur
               : Math.max(1, watchedMinutes || effectiveEpDur),
+            watchedSeconds: epCompleted95 ? effectiveEpDur * 60 : safeWatchedSeconds,
             watchedAt: nowIso,
             watchedWithoutDate: false,
             completed: epCompleted95 || existingEpCompleted,
@@ -10015,9 +10038,15 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       const movieCompleted95 = Boolean(
         completed || (watchedMinutes > 0 && watchedMinutes >= effectiveDur * 0.95)
       );
-      entry.watchedMinutes = movieCompleted95
-        ? effectiveDur
-        : Math.min(effectiveDur, Math.max(0, watchedMinutes));
+      if (acceptPositionUpdate) {
+        entry.watchedMinutes = movieCompleted95
+          ? effectiveDur
+          : Math.min(effectiveDur, Math.max(0, watchedMinutes));
+        entry.watchedSeconds = movieCompleted95
+          ? effectiveDur * 60
+          : Math.min(effectiveDur * 60, safeWatchedSeconds);
+        entry.positionUpdatedAtMs = incomingPositionUpdatedAtMs;
+      }
       entry.episodesWatched = 1;
     }
     entry.lastWatchedAt = nowIso;
