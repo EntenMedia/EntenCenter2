@@ -9011,6 +9011,8 @@ export default function App() {
       episode?: number;
       episodeTitle?: string;
       keepalive?: boolean;
+      watchedSeconds?: number;
+      positionUpdatedAtMs?: number;
     }
   ) => {
     if (!token) return;
@@ -9071,6 +9073,9 @@ export default function App() {
                     watchedMinutes: epCompleted
                       ? epDuration
                       : Math.max(1, watchedMinutes || epDuration),
+                    watchedSeconds: epCompleted
+                      ? epDuration * 60
+                      : Math.max(0, Math.min(epDuration * 60, options?.watchedSeconds ?? watchedMinutes * 60)),
                     watchedAt: nowIso,
                     watchedWithoutDate: false,
                     completed: epCompleted || Boolean(item.episodeWatches?.[epKey]?.completed),
@@ -9130,6 +9135,9 @@ export default function App() {
               ? { episodeWatches: nextEpisodeWatches }
               : {}),
             watchedMinutes: nextWatchedMinutes,
+            watchedSeconds: epCompleted
+              ? (nextCurEp ? nextEpisodeWatches[nextEpKey ?? '']?.watchedSeconds ?? 0 : 0)
+              : Math.max(0, Math.min(epDuration * 60, options?.watchedSeconds ?? watchedMinutes * 60)),
             episodesWatchedCount: nasWatchedCount + extCount,
             lastWatchedAt: nowIso,
             watchedWithoutDate: false,
@@ -9149,6 +9157,9 @@ export default function App() {
           watchedMinutes: movieCompleted
             ? itemTotalDur
             : Math.max(0, Math.min(itemTotalDur, watchedMinutes)),
+          watchedSeconds: movieCompleted
+            ? itemTotalDur * 60
+            : Math.max(0, Math.min(itemTotalDur * 60, options?.watchedSeconds ?? watchedMinutes * 60)),
           lastWatchedAt: nowIso,
           watchedWithoutDate: false,
           watchUpdatedAt: nowIso,
@@ -9327,6 +9338,8 @@ export default function App() {
           season: activeEp?.season,
           episode: activeEp?.episode,
           episodeTitle: activeEp?.title,
+          watchedSeconds: options?.watchedSeconds,
+          positionUpdatedAtMs: options?.positionUpdatedAtMs,
         }),
       });
       if (res.ok) {
@@ -9921,11 +9934,20 @@ export default function App() {
         : matchesCurrentEp && item.watchedMinutes > 0
           ? item.watchedMinutes
           : 0;
+    const rawSavedSec = episode.watched
+      ? 0
+      : epWatch && typeof epWatch.watchedSeconds === 'number'
+        ? epWatch.watchedSeconds
+        : matchesCurrentEp && typeof item.watchedSeconds === 'number'
+          ? item.watchedSeconds
+          : rawSavedMin * 60;
     const resumeMin = rawSavedMin >= epDur * 0.95 ? 0 : Math.max(0, rawSavedMin);
+    const resumeSec = rawSavedMin >= epDur * 0.95 ? 0 : Math.max(0, rawSavedSec);
     return {
       ...item,
       nasPath: episode.nasPath,
       watchedMinutes: resumeMin,
+      watchedSeconds: resumeSec,
       totalDurationMinutes: episode.durationMinutes,
       currentEpisode: {
         season: episode.season,
