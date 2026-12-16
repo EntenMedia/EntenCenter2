@@ -6631,7 +6631,15 @@ export default function App() {
         ) {
           triggerSilentServerSync(activeToken, true, bypassIdleGuard);
         }
-        if (userDbChanged && !favoritesChanged && !forceFavoritesRefresh) {
+        // A history-only push already refreshes playback/history data above.
+        // Favorites have their own revision; do not reload calendar, film starts,
+        // notifications and favorites for a playback-position checkpoint.
+        if (
+          userDbChanged &&
+          !watchStateOnlyHint &&
+          !favoritesChanged &&
+          !forceFavoritesRefresh
+        ) {
           void refreshServerFavoritesSilently(activeToken, nextFavoritesTs ?? null);
         }
       }
