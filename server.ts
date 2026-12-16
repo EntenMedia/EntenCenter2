@@ -346,7 +346,7 @@ function getUserRatingsMap(username: string): Map<string, MediaRatingRecord> {
   const store = readJsonFile<RatingsStore>('ratings.json', { ratings: [] });
   const map = new Map<string, MediaRatingRecord>();
   for (const r of store.ratings) {
-    if (r.username === username && normalizeServerStarRating(r.rating) !== null) {
+    if (r.username.trim().toLowerCase() === username.trim().toLowerCase() && normalizeServerStarRating(r.rating) !== null) {
       map.set(r.mediaId, r);
     }
   }
@@ -4287,7 +4287,8 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
     });
 
   const prefsStore = readJsonFile<PreferencesStore>('preferences.json', { users: {} });
-  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const prefsUserKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+  const userPrefs = sanitizePreferences(prefsStore.users[prefsUserKey]);
   const seriesStartsScope = userPrefs.calendarSeriesStartsScope;
   const newEpisodesScope = userPrefs.calendarNewEpisodesScope;
 
@@ -28521,13 +28522,17 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       userWatchById.set(matchedItem.id, w);
     }
   }
+  const watchlistUserKey = resolveCaseInsensitiveUserKey(watchlistStore.users, username) ?? username;
+  const collectionsUserKey = resolveCaseInsensitiveUserKey(collectionsStore.users, username) ?? username;
+  const behaviorUserKey = resolveCaseInsensitiveUserKey(behaviorStore.users, username) ?? username;
+  const favoritesUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
   const userWatchlistIds = new Set(
-    (watchlistStore.users[username] ?? []).filter((id) => allowedIds.has(id))
+    (watchlistStore.users[watchlistUserKey] ?? []).filter((id) => allowedIds.has(id))
   );
-  const userCollections = collectionsStore.users[username] ?? [];
-  const userBehavior = behaviorStore.users[username] ?? { recentSearches: [], recentActions: [] };
+  const userCollections = collectionsStore.users[collectionsUserKey] ?? [];
+  const userBehavior = behaviorStore.users[behaviorUserKey] ?? { recentSearches: [], recentActions: [] };
 
-  const userFav = favs.users[username] ?? { auto: [], manual: [], muted: [] };
+  const userFav = favs.users[favoritesUserKey] ?? { auto: [], manual: [], muted: [] };
   const mutedTitles = new Set(userFav.muted.map((t) => t.toLowerCase()));
   const favTitles = new Set(
     [...userFav.auto, ...userFav.manual]
