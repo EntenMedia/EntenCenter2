@@ -28741,6 +28741,16 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
     .map(mapCatalogRecord)
     .filter((entry): entry is ContentCatalogItemInput => entry !== null);
 
+  const collectionMembershipById = new Map<string, number>();
+  for (const collection of userCollections) {
+    for (const mediaId of new Set(collection.mediaIds)) {
+      collectionMembershipById.set(mediaId, (collectionMembershipById.get(mediaId) ?? 0) + 1);
+    }
+  }
+  for (const item of catalogItemsInput) {
+    item.collectionMembershipCount = collectionMembershipById.get(item.id) ?? 0;
+  }
+
   const catalogInputById = new Map(catalogItemsInput.map((c) => [c.id, c]));
 
   const watchlistItemsInput = Array.from(userWatchlistIds)
