@@ -9956,13 +9956,13 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     if (mediaCoverUrl) entry.coverUrl = mediaCoverUrl;
     entry.fsk = mediaFsk;
     Object.assign(entry, mediaSnapshot);
-    if (season !== undefined && media.kind === 'series') {
+    if (acceptPositionUpdate && season !== undefined && media.kind === 'series') {
       entry.currentSeason = season;
     }
-    if (episode !== undefined && media.kind === 'series') {
+    if (acceptPositionUpdate && episode !== undefined && media.kind === 'series') {
       entry.currentEpisode = episode;
     }
-    if (episodeTitle !== undefined && media.kind === 'series') {
+    if (acceptPositionUpdate && episodeTitle !== undefined && media.kind === 'series') {
       entry.currentEpisodeTitle = episodeTitle;
     }
     if (media.kind === 'series') {
@@ -9975,9 +9975,10 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
         matchedEp?.durationMinutes || media.totalDurationMinutes || 42
       );
       const epCompleted95 = Boolean(
-        incrementEpisode ||
-          completed ||
-          (watchedMinutes > 0 && watchedMinutes >= effectiveEpDur * 0.95)
+        acceptPositionUpdate &&
+          (incrementEpisode ||
+            completed ||
+            (watchedMinutes > 0 && watchedMinutes >= effectiveEpDur * 0.95))
       );
       if (acceptPositionUpdate) {
         entry.watchedMinutes = epCompleted95
@@ -9996,7 +9997,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
       const existingEpCompleted = Boolean(
         watchedSet.has(curEpKey) || entry.episodeWatches?.[curEpKey]?.completed
       );
-      if (epCompleted95 || watchedMinutes > 0) {
+      if (acceptPositionUpdate && (epCompleted95 || watchedMinutes > 0 || safeWatchedSeconds > 0)) {
         entry.episodeWatches = {
           ...(entry.episodeWatches ?? {}),
           [curEpKey]: {
