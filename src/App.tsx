@@ -9210,11 +9210,13 @@ export default function App() {
             return {
               ...prev,
               watchedMinutes,
+              watchedSeconds: options?.watchedSeconds ?? watchedMinutes * 60,
             };
           }
           return {
             ...prev,
             watchedMinutes,
+            watchedSeconds: options?.watchedSeconds ?? watchedMinutes * 60,
             currentEpisode:
               incrementEpisode && updatedTargetItem?.currentEpisode
                 ? updatedTargetItem.currentEpisode
@@ -9368,11 +9370,13 @@ export default function App() {
             return {
               ...prev,
               watchedMinutes,
+              watchedSeconds: options?.watchedSeconds ?? watchedMinutes * 60,
             };
           }
           return {
             ...prev,
             watchedMinutes,
+            watchedSeconds: options?.watchedSeconds ?? watchedMinutes * 60,
             currentEpisode:
               incrementEpisode && prev.currentEpisode
                 ? { ...prev.currentEpisode, episode: prev.currentEpisode.episode + 1 }
