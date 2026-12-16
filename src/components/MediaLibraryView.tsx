@@ -3036,14 +3036,15 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
     quickTilesNode,
     d3BottomQuickActionsNode,
   }) => {
+    // Mount the tablet feed in idle-time slices even when the user previously
+    // expanded it. This prevents a saved "expanded" state from recreating every
+    // poster row in one main-thread burst after opening the library.
     const [mountedHomeSectionCount, setMountedHomeSectionCount] = useState<number>(() =>
       isTv
         ? initialExpanded
           ? Number.MAX_SAFE_INTEGER
           : 5
-        : initialExpanded
-          ? Number.MAX_SAFE_INTEGER
-          : 4
+        : 4
     );
     const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
     const effectiveMountedSectionCount = Math.max(
@@ -6559,7 +6560,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     }
     const sentinel = categoryGridTailRef.current;
     if (!sentinel || typeof IntersectionObserver === 'undefined') return;
-    const step = displayInfo.isTv ? 12 : 12;
+    const step = 12;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
