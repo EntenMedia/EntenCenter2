@@ -8394,7 +8394,7 @@ app.get('/api/nas/uploads/:fileName', (req: Request, res: Response) => {
     { cacheControl: false, lastModified: true },
     (err) => {
       if (err && !res.headersSent) {
-        res.status(err.statusCode ?? 500).end();
+        res.status(500).end();
       }
     }
   );
