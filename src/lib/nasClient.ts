@@ -4687,6 +4687,8 @@ export interface BridgeWatchHistoryRecord {
   year?: number;
   coverUrl?: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
+  positionUpdatedAtMs?: number;
   episodesWatched: number;
   currentSeason?: number;
   currentEpisode?: number;
