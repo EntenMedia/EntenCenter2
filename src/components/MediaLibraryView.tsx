@@ -517,6 +517,22 @@ interface MediaPosterCardProps {
   ) => void;
 }
 
+// Remember only which poster URLs have completed loading. This tiny bounded set lets
+// remounted category/continue cards request previously seen images eagerly without
+// retaining decoded image bitmaps or creating a background cache process.
+const recentlyLoadedPosterUrls = new Map<string, true>();
+const MAX_REMEMBERED_POSTER_URLS = 256;
+
+function rememberLoadedPosterUrl(url: string): void {
+  if (!url) return;
+  recentlyLoadedPosterUrls.delete(url);
+  recentlyLoadedPosterUrls.set(url, true);
+  if (recentlyLoadedPosterUrls.size > MAX_REMEMBERED_POSTER_URLS) {
+    const oldestUrl = recentlyLoadedPosterUrls.keys().next().value;
+    if (oldestUrl) recentlyLoadedPosterUrls.delete(oldestUrl);
+  }
+}
+
 const MediaPosterCard = React.memo<MediaPosterCardProps>(
   ({
     item,
@@ -639,9 +655,14 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               src={design4ThumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
+              loading={
+                prioritizeImage || eagerImage || recentlyLoadedPosterUrls.has(design4ThumbSrc)
+                  ? 'eager'
+                  : 'lazy'
+              }
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
+              onLoad={() => rememberLoadedPosterUrl(design4ThumbSrc)}
               onError={(e) => {
                 if (
                   (item.kind === 'movie' || item.kind === 'series') &&
