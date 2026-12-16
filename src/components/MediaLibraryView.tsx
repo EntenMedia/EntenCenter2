@@ -517,22 +517,6 @@ interface MediaPosterCardProps {
   ) => void;
 }
 
-// Remember only which poster URLs have completed loading. This tiny bounded set lets
-// remounted category/continue cards request previously seen images eagerly without
-// retaining decoded image bitmaps or creating a background cache process.
-const recentlyLoadedPosterUrls = new Map<string, true>();
-const MAX_REMEMBERED_POSTER_URLS = 256;
-
-function rememberLoadedPosterUrl(url: string): void {
-  if (!url) return;
-  recentlyLoadedPosterUrls.delete(url);
-  recentlyLoadedPosterUrls.set(url, true);
-  if (recentlyLoadedPosterUrls.size > MAX_REMEMBERED_POSTER_URLS) {
-    const oldestUrl = recentlyLoadedPosterUrls.keys().next().value;
-    if (oldestUrl) recentlyLoadedPosterUrls.delete(oldestUrl);
-  }
-}
-
 const MediaPosterCard = React.memo<MediaPosterCardProps>(
   ({
     item,
@@ -656,17 +640,12 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               alt={item.title}
               referrerPolicy="no-referrer"
               loading={
-                prioritizeImage || eagerImage || recentlyLoadedPosterUrls.has(design4ThumbSrc)
+                prioritizeImage || eagerImage
                   ? 'eager'
                   : 'lazy'
               }
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
-              onLoad={(e) => {
-                if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
-                  rememberLoadedPosterUrl(design4ThumbSrc);
-                }
-              }}
               onError={(e) => {
                 if (
                   (item.kind === 'movie' || item.kind === 'series') &&
@@ -1279,17 +1258,12 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
               alt={item.title}
               referrerPolicy="no-referrer"
               loading={
-                prioritizeImage || eagerImage || recentlyLoadedPosterUrls.has(thumbSrc)
+                prioritizeImage || eagerImage
                   ? 'eager'
                   : 'lazy'
               }
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
-              onLoad={(e) => {
-                if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
-                  rememberLoadedPosterUrl(thumbSrc);
-                }
-              }}
               onError={(e) => {
                 if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                   e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -9990,12 +9964,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             alt={item.title}
                             referrerPolicy="no-referrer"
                             loading={
-                              idx < (displayInfo.isTv ? 6 : 12) || recentlyLoadedPosterUrls.has(coverUrl)
+                              idx < (displayInfo.isTv ? 6 : 4)
                                 ? 'eager'
                                 : 'lazy'
                             }
                             decoding="async"
-                            onLoad={() => rememberLoadedPosterUrl(coverUrl)}
                             onError={(e) => {
                               e.currentTarget.style.display = 'none';
                             }}
