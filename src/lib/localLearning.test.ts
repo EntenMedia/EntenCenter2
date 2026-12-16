@@ -54,3 +54,18 @@ test('learning profile is isolated by normalized user and excludes invalid count
   ], 'alice');
   assert.deepEqual(profile, [{ mediaId: 'movie-1', playSessionCount: 3 }]);
 });
+
+import { buildRecentActionSignals } from './localLearning.ts';
+
+test('recent action scoring caps progress spam and counts unique items', () => {
+  const now = Date.parse('2026-12-16T12:00:00.000Z');
+  const actions = Array.from({ length: 20 }, () => ({ type: 'progress' as const, mediaId: 'film-a', timestamp: '2026-12-16T11:00:00.000Z' }));
+  actions.push({ type: 'play', mediaId: 'film-a', timestamp: '2026-12-16T11:30:00.000Z' });
+  actions.push({ type: 'play', mediaId: 'film-b', timestamp: '2026-12-16T11:30:00.000Z' });
+  actions.push({ type: 'watchlist_add', mediaId: 'film-a', timestamp: '2026-12-16T11:45:00.000Z' });
+  const signals = buildRecentActionSignals(actions, now);
+  assert.equal(signals.uniquePlayMediaCount, 2);
+  assert.equal(signals.uniqueWatchlistMediaCount, 1);
+  assert.equal(signals.boostByMediaId.get('film-a'), 28);
+  assert.equal(signals.boostByMediaId.get('film-b'), 14);
+});
