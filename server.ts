@@ -110,6 +110,7 @@ import {
   type ContentRecentActionInput,
   type ContentWatchedItemInput,
 } from './src/lib/contentThemeAnalyzer.ts';
+import { buildCompactLearningProfile, isNewPlaybackSession } from './src/lib/localLearning.ts';
 import {
   parseId3MetadataFromBuffer,
   parseImageMetadataFromBuffer,
@@ -9818,6 +9819,9 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId
   );
   const previousProgressAt = entry?.updatedAt;
+  const previousWatchedMinutes = entry?.watchedMinutes;
+  const previousSeason = entry?.currentSeason;
+  const previousEpisode = entry?.currentEpisode;
 
   const mediaCoverUrl =
     sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
@@ -10014,22 +10018,25 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     entry.updatedAt = nowIso;
   }
 
-  const previousProgressAtMs = previousProgressAt ? Date.parse(previousProgressAt) : Number.NaN;
-  const isNewPlaybackSession =
-    !Number.isFinite(previousProgressAtMs) || Date.parse(nowIso) - previousProgressAtMs > PLAYBACK_SESSION_GAP_MS;
-  if (isNewPlaybackSession) {
+  const isNewSession = isNewPlaybackSession({
+    hadPreviousEntry: Boolean(previousProgressAt) || previousWatchedMinutes !== undefined,
+    previousUpdatedAt: previousProgressAt,
+    nowIso,
+    previousWatchedMinutes,
+    currentWatchedMinutes: entry.watchedMinutes,
+    previousSeason,
+    previousEpisode,
+    currentSeason: entry.currentSeason,
+    currentEpisode: entry.currentEpisode,
+    gapMs: PLAYBACK_SESSION_GAP_MS,
+  });
+  if (isNewSession) {
     const previousSessionCount = entry.playSessionCount;
     entry.playSessionCount = Math.min(
       100000,
       Math.max(0, Math.floor(previousSessionCount ?? 0)) + 1
     );
-    const learningProfile = history.watches
-      .filter((watch) =>
-        watch.username.trim().toLowerCase() === userKey &&
-        typeof watch.playSessionCount === 'number' &&
-        watch.playSessionCount > 0
-      )
-      .map((watch) => ({ mediaId: watch.mediaId, playSessionCount: watch.playSessionCount }));
+    const learningProfile = buildCompactLearningProfile(history.watches, userKey);
     if (Buffer.byteLength(JSON.stringify(learningProfile), 'utf8') > LOCAL_LEARNING_MAX_BYTES_PER_USER) {
       if (previousSessionCount === undefined) delete entry.playSessionCount;
       else entry.playSessionCount = previousSessionCount;
@@ -10041,7 +10048,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   syncUserProfileDataSnapshot(username);
   assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   recordUserAction(username, {
-    type: isNewPlaybackSession ? 'play' : 'progress',
+    type: isNewSession ? 'play' : 'progress',
     mediaId: media.id,
     mediaKind: media.kind,
     title: media.title,
