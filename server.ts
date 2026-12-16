@@ -9824,13 +9824,10 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   const previousWatchedMinutes = entry?.watchedMinutes;
   const previousSeason = entry?.currentSeason;
   const previousEpisode = entry?.currentEpisode;
+  const previousTargetSeason = season ?? entry?.currentSeason ?? media.defaultSeason ?? 1;
+  const previousTargetEpisode = episode ?? entry?.currentEpisode ?? media.defaultEpisode ?? 1;
   const previousTargetEpisodeCompleted = Boolean(
-    entry?.episodeWatches?.[
-      formatEpisodeKey(
-        season ?? entry.currentSeason ?? media.defaultSeason ?? 1,
-        episode ?? entry.currentEpisode ?? media.defaultEpisode ?? 1
-      )
-    ]?.completed
+    entry?.episodeWatches?.[formatEpisodeKey(previousTargetSeason, previousTargetEpisode)]?.completed
   );
 
   const mediaCoverUrl =
