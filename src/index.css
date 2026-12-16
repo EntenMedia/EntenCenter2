@@ -695,9 +695,12 @@ html[data-is-tv='true'] .animate-pulse {
   animation: none !important;
 }
 
-html[data-is-tv='true'] *,
-html[data-is-tv='true'] *::before,
-html[data-is-tv='true'] *::after {
+html[data-is-tv='true'] .transition,
+html[data-is-tv='true'] .transition-colors,
+html[data-is-tv='true'] .transition-transform,
+html[data-is-tv='true'] .transition-opacity,
+html[data-is-tv='true'] .transition-all,
+html[data-is-tv='true'] [class*='transition-'] {
   transition-property: none !important;
   transition-duration: 0s !important;
 }

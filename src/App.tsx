@@ -363,9 +363,11 @@ import {
 import {
   SpatialDirection,
   activateTvTextInput,
+  collectVisibleModalDialogsPruned,
   deactivateTvTextInput,
   findCrossRegionSpatialTarget,
   findNextSpatialElement,
+  findTopVisibleModalDialog,
   focusSpatialElement,
   getMsSinceTvRemoteActivity,
   isTvRemoteBusy,
@@ -3214,13 +3216,22 @@ export default function App() {
 
   const sectionRef = useRef<SectionId>(section);
   sectionRef.current = section;
+  const tvSectionFocusRafRef = useRef<number | null>(null);
+  const [profileMounted, setProfileMounted] = useState<boolean>(() => section === 'profile');
 
   const navigateToSection = useCallback(
     (targetSection: SectionId, closeMobile = false) => {
       const prevSection = sectionRef.current;
+      if (tvSectionFocusRafRef.current !== null) {
+        window.cancelAnimationFrame(tvSectionFocusRafRef.current);
+        tvSectionFocusRafRef.current = null;
+      }
       setNotificationsOpen(false);
       setNasStatusMenuOpen(false);
       preloadSectionChunk(targetSection);
+      if (targetSection === 'profile') {
+        setProfileMounted(true);
+      }
       setSection(targetSection);
       if (targetSection === 'library') {
         setHomeResetSignal((n) => n + 1);
@@ -3234,9 +3245,11 @@ export default function App() {
         document.documentElement.dataset.isTv === 'true' &&
         targetSection !== prevSection
       ) {
-        window.requestAnimationFrame(() => {
-          const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
-          if (dialog) return;
+        let attempts = 0;
+        const handoffFocus = () => {
+          tvSectionFocusRafRef.current = null;
+          if (sectionRef.current !== targetSection) return;
+          if (findTopVisibleModalDialog()) return;
           const scope =
             targetSection === 'library'
               ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
@@ -3258,11 +3271,22 @@ export default function App() {
                   return main;
                 })();
           if (!scope) return;
-          const first = pickInitialSpatialElementInScope(scope);
+          const active = document.activeElement;
+          if (active instanceof HTMLElement && scope.contains(active)) return;
+          const isSkeleton =
+            scope.getAttribute('aria-busy') === 'true' ||
+            Boolean(scope.firstElementChild?.getAttribute('aria-busy') === 'true');
+          const first = isSkeleton ? null : pickInitialSpatialElementInScope(scope);
           if (first) {
             focusSpatialElement(first, true);
+            return;
           }
-        });
+          if (attempts < 10) {
+            attempts++;
+            tvSectionFocusRafRef.current = window.requestAnimationFrame(handoffFocus);
+          }
+        };
+        tvSectionFocusRafRef.current = window.requestAnimationFrame(handoffFocus);
       }
     },
     [scrollViewportToTop]
@@ -3856,10 +3880,7 @@ export default function App() {
         return;
       }
 
-      const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
-      const allDialogs = firstDialog
-        ? Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'))
-        : [];
+      const allDialogs = collectVisibleModalDialogsPruned();
       const topDialog = allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : null;
 
       // 1. If an EntenTheke-owned modal is on top, MediaLibraryView handles it synchronously
@@ -9919,7 +9940,7 @@ export default function App() {
           const data = (await res.json()) as { remoteState?: SmartHomeRemoteState };
           if (data.remoteState) {
             lastSmartHomeSeqRef.current = data.remoteState.commandSeq;
-            setSmartHomeState(data.remoteState);
+            updateSmartHomeStateIfChanged(data.remoteState);
           }
         }
       } catch {
@@ -13932,7 +13953,6 @@ export default function App() {
   const handleConsumePendingDetailRequest = useCallback(() => setPendingLibraryDetail(null), []);
   const handleConsumePendingAskDuckRequest = useCallback(() => setPendingAskDuckRequest(null), []);
 
-  const [profileMounted, setProfileMounted] = useState<boolean>(() => section === 'profile');
   useEffect(() => {
     if (section === 'profile') {
       setProfileMounted(true);
@@ -14024,10 +14044,13 @@ export default function App() {
     [fallbackBuffer?.user?.username, resolveLiveBridgeTargetAndRoot, token, user?.username]
   );
 
-  const handleProfileSmartHomeChange = useCallback((next: SmartHomeRemoteState) => {
-    lastSmartHomeSeqRef.current = next.commandSeq;
-    setSmartHomeState(next);
-  }, []);
+  const handleProfileSmartHomeChange = useCallback(
+    (next: SmartHomeRemoteState) => {
+      lastSmartHomeSeqRef.current = next.commandSeq;
+      updateSmartHomeStateIfChanged(next);
+    },
+    [updateSmartHomeStateIfChanged]
+  );
 
   const handleRequestGoogleTvChannelConfirmation = useCallback((channelKey: HomeRowKey) => {
     setPendingTvChannelApproval({

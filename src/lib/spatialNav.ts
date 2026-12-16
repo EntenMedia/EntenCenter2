@@ -225,7 +225,11 @@ function collectVisibleSectionsPruned(scopeRoot: HTMLElement): HTMLElement[] {
       el.classList.contains('hidden') ||
       el.dataset.dpInactiveView === 'true' ||
       el.getAttribute('aria-hidden') === 'true' ||
-      el.hasAttribute('inert')
+      el.hasAttribute('inert') ||
+      el.tagName === 'ARTICLE' ||
+      el.tagName === 'SVG' ||
+      el.dataset.dpRowTrack === 'true' ||
+      el.dataset.dpStructuralGrid === 'true'
     ) {
       continue;
     }
@@ -239,6 +243,53 @@ function collectVisibleSectionsPruned(scopeRoot: HTMLElement): HTMLElement[] {
     }
   }
   return sections;
+}
+
+export function collectVisibleModalDialogsPruned(root?: HTMLElement | null): HTMLElement[] {
+  if (typeof document === 'undefined') return [];
+  const start = root ?? document.body;
+  if (!start || !start.isConnected) return [];
+  const dialogs: HTMLElement[] = [];
+  const stack: HTMLElement[] = [start];
+
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    if (
+      el.hidden ||
+      el.classList.contains('hidden') ||
+      el.dataset.dpInactiveView === 'true' ||
+      el.getAttribute('aria-hidden') === 'true' ||
+      el.hasAttribute('inert')
+    ) {
+      continue;
+    }
+    const tag = el.tagName;
+    if (tag === 'SVG' || tag === 'ARTICLE' || tag === 'ASIDE' || tag === 'HEADER') {
+      continue;
+    }
+    if (
+      el.dataset.dpRowTrack === 'true' ||
+      el.dataset.dpHomeSection === 'true' ||
+      el.dataset.dpTvStage === 'true' ||
+      el.dataset.dpStructuralGrid === 'true'
+    ) {
+      continue;
+    }
+    if (el.getAttribute('role') === 'dialog' && el.getAttribute('aria-modal') === 'true') {
+      dialogs.push(el);
+    }
+    const children = el.children;
+    for (let i = children.length - 1; i >= 0; i--) {
+      const ch = children[i];
+      if (ch instanceof HTMLElement) stack.push(ch);
+    }
+  }
+  return dialogs;
+}
+
+export function findTopVisibleModalDialog(root?: HTMLElement | null): HTMLElement | null {
+  const dialogs = collectVisibleModalDialogsPruned(root);
+  return dialogs.length > 0 ? dialogs[dialogs.length - 1] : null;
 }
 
 function collectMeasuredCandidates(scopeRoot: HTMLElement): MeasuredSpatialCandidate[] {

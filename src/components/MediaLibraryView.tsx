@@ -114,6 +114,7 @@ import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
   activateTvTextInput,
+  collectVisibleModalDialogsPruned,
   deactivateTvTextInput,
   findCrossRegionSpatialTarget,
   findNextSpatialElement,
@@ -4323,13 +4324,12 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     };
 
     const resolveActiveEntenScope = (root: HTMLElement): HTMLElement | null => {
-      const firstDialog = document.querySelector<HTMLElement>('[role="dialog"][aria-modal="true"]');
-      if (!firstDialog) return root;
-      const allDialogs = document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
+      const allDialogs = collectVisibleModalDialogsPruned();
+      if (allDialogs.length === 0) return root;
       for (let i = 0; i < allDialogs.length; i++) {
         if (!root.contains(allDialogs[i])) return null;
       }
-      return allDialogs.length > 0 ? allDialogs[allDialogs.length - 1] : root;
+      return allDialogs[allDialogs.length - 1];
     };
 
     const handleGlobalDpadKeyDown = (e: KeyboardEvent): boolean => {
