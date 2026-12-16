@@ -8385,8 +8385,19 @@ app.get('/api/nas/uploads/:fileName', (req: Request, res: Response) => {
 
   const mimeType = inferMimeType(filePath);
   res.setHeader('Content-Type', mimeType);
+  // Keep authenticated cover responses in the browser's private cache. sendFile adds
+  // ETag and Last-Modified validators so expired covers can be revalidated with 304
+  // instead of transferring and decoding the complete image again.
   res.setHeader('Cache-Control', 'private, max-age=3600');
-  fs.createReadStream(filePath).pipe(res);
+  res.sendFile(
+    filePath,
+    { cacheControl: false, lastModified: true },
+    (err) => {
+      if (err && !res.headersSent) {
+        res.status(err.statusCode ?? 500).end();
+      }
+    }
+  );
 });
 
 async function readHeadBytesForCatalogItem(
