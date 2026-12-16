@@ -967,6 +967,18 @@ export interface ContentScoredEntry {
   toneLabel: string;
 }
 
+export function selectRecommendationScoringPool<T extends Pick<ContentScoredEntry, 'starRating' | 'hasProfileContradiction'>>(
+  allScored: T[]
+): T[] {
+  // 0-Sterne-Titel bleiben immer ausgeschlossen – auch wenn der gesamte Katalog
+  // nur aus abgelehnten Titeln besteht.
+  const nonDisliked = allScored.filter((entry) => entry.starRating !== 0);
+  const nonContradictory = nonDisliked.filter((entry) => !entry.hasProfileContradiction);
+  // Bei mindestens zwei passenden Titeln keine widersprüchlichen Kandidaten auffüllen.
+  // Gibt es weniger, dürfen weitere nicht abgelehnte Titel als Fallback dienen.
+  return nonContradictory.length >= 2 ? nonContradictory : nonDisliked;
+}
+
 export interface ContentRecommendationInput {
   watchedItems: ContentWatchedItemInput[];
   catalogItems: ContentCatalogItemInput[];
@@ -2031,15 +2043,7 @@ export function buildContentAwareRecommendations(
     })
     .sort((a, b) => b.score - a.score);
 
-  const nonDisliked = allScored.filter((s) => s.starRating !== 0);
-  const nonContradictory = nonDisliked.filter((s) => !s.hasProfileContradiction);
-  // Strikt widerspruchsfreie Titel bevorzugen; nur zurückgreifen falls weniger als 2 passende Titel im gesamten Katalog sind
-  const scoringPool =
-    nonContradictory.length >= 2
-      ? nonContradictory
-      : nonDisliked.length > 0
-        ? nonDisliked
-        : allScored;
+  const scoringPool = selectRecommendationScoringPool(allScored);
 
   const topSeries = scoringPool.filter((s) => s.item.kind === 'series').slice(0, 3);
   const topMovies = scoringPool.filter((s) => s.item.kind === 'movie').slice(0, 3);
