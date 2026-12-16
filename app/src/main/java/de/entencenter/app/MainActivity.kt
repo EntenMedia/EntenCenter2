@@ -119,6 +119,8 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HostnameVerifier
@@ -258,7 +260,26 @@ class MainActivity : ComponentActivity() {
     private var tvBackLongPressEnabled: Boolean = false
     @Volatile
     private var cachedTvDeviceFlags: Triple<Boolean, Boolean, Boolean>? = null
-    private val nasBridgeIoExecutor = Executors.newFixedThreadPool(4)
+    @Volatile
+    private var lastDispatchedLifecyclePhase: String? = null
+    private val nasBridgeIoExecutor = ThreadPoolExecutor(
+        4,
+        4,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ) { runnable ->
+        Thread(runnable, "EntenNasBridgeIo").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
+    private val castConnectExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue()
+    ) { runnable ->
+        Thread(runnable, "EntenCastConnect").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
 
     private val voiceRecognitionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -1359,6 +1380,10 @@ class MainActivity : ComponentActivity() {
             "background", "closing", "foreground" -> phase
             else -> return
         }
+        if (safePhase != "foreground" && lastDispatchedLifecyclePhase == safePhase) {
+            return
+        }
+        lastDispatchedLifecyclePhase = safePhase
         val mediaActionJs = when (safePhase) {
             "background" -> {
                 if (backgroundAudioActive) {
@@ -1478,6 +1503,7 @@ class MainActivity : ComponentActivity() {
             runCatching { stopNativeVideoPlaybackInternal() }
         }
         runCatching { nasBridgeIoExecutor.shutdownNow() }
+        runCatching { castConnectExecutor.shutdownNow() }
         runCatching { releaseNativeExoPlayer() }
         runCatching { localProxyServer.stop() }
         runCatching { chromecastHelper.destroy() }
@@ -2144,10 +2170,17 @@ class MainActivity : ComponentActivity() {
         val payload = obj.toString()
         lastNativePlayerStateJson = if (attachTracks) {
             payload
-        } else {
-            obj.put("audioTracks", cachedAudioTracksJson)
-                .put("subtitleTracks", cachedSubtitleTracksJson)
+        } else if (payload.endsWith("}")) {
+            StringBuilder(payload.length + 128)
+                .append(payload, 0, payload.length - 1)
+                .append(",\"audioTracks\":")
+                .append(cachedAudioTracksJson.toString())
+                .append(",\"subtitleTracks\":")
+                .append(cachedSubtitleTracksJson.toString())
+                .append('}')
                 .toString()
+        } else {
+            payload
         }
         if (::webView.isInitialized && !isDestroyed && !isFinishing) {
             webView.post {
@@ -2306,11 +2339,18 @@ class MainActivity : ComponentActivity() {
         } ?: return null
 
         val effectiveName = if (!normalized.contains('.')) "index.html" else normalized
-        val responseHeaders = mapOf(
-            "Cache-Control" to "no-store, no-cache, must-revalidate, max-age=0",
-            "Pragma" to "no-cache",
-            "Expires" to "0"
-        )
+        val isImmutableHashedAsset = effectiveName.startsWith("assets/") && effectiveName != "index.html"
+        val responseHeaders = if (isImmutableHashedAsset) {
+            mapOf(
+                "Cache-Control" to "public, max-age=31536000, immutable"
+            )
+        } else {
+            mapOf(
+                "Cache-Control" to "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma" to "no-cache",
+                "Expires" to "0"
+            )
+        }
         return WebResourceResponse(
             guessAssetMimeType(effectiveName),
             "UTF-8",
@@ -2490,10 +2530,16 @@ class MainActivity : ComponentActivity() {
 
     private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun nowIsoUtc(): String =
+    private val isoUtcFormatThreadLocal = ThreadLocal.withInitial {
         SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
-        }.format(Date())
+        }
+    }
+
+    private fun nowIsoUtc(): String =
+        (isoUtcFormatThreadLocal.get() ?: SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }).format(Date())
 
     private fun requiredStoragePermissions(): Array<String> = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
@@ -2719,7 +2765,6 @@ class MainActivity : ComponentActivity() {
 
     @Keep
     inner class EntenCenterAndroidBridge {
-        private val castConnectExecutor = Executors.newSingleThreadExecutor()
         private val castConnectRunning = AtomicBoolean(false)
         @Volatile
         private var lastCastConnectResultJson: String = JSONObject()

@@ -168,12 +168,20 @@ import {
   type ContentCatalogItemInput,
   type ContentWatchedItemInput,
 } from './lib/contentThemeAnalyzer';
-import { LoginScreen } from './components/LoginScreen';
+const LoginScreen = lazy(() =>
+  import('./components/LoginScreen').then((m) => ({
+    default: m.LoginScreen,
+  }))
+);
 import { MediaLibraryView } from './components/MediaLibraryView';
 import type { ManualSeriesInput } from './components/SeriesCalendarView';
 import type { AdminSectionTab } from './components/AdminView';
 import { LiveClockBadge } from './components/LiveClockBadge';
-import { NetworkPortComparisonTable } from './components/NetworkPortComparisonTable';
+const NetworkPortComparisonTable = lazy(() =>
+  import('./components/NetworkPortComparisonTable').then((m) => ({
+    default: m.NetworkPortComparisonTable,
+  }))
+);
 import { ErrorStatusIndicator } from './components/ErrorStatusIndicator';
 import { AppErrorBoundary } from './components/AppErrorBoundary';
 import {
@@ -14716,11 +14724,13 @@ export default function App() {
 
   if (!token || !user) {
     return (
-      <LoginScreen
-        onAuthenticated={handleAuthenticated}
-        initialNasFailureMessage={nasLoginRedirectError}
-        onClearNasFailureMessage={() => setNasLoginRedirectError(null)}
-      />
+      <Suspense fallback={<AppSkeleton />}>
+        <LoginScreen
+          onAuthenticated={handleAuthenticated}
+          initialNasFailureMessage={nasLoginRedirectError}
+          onClearNasFailureMessage={() => setNasLoginRedirectError(null)}
+        />
+      </Suspense>
     );
   }
 
@@ -17922,11 +17932,13 @@ export default function App() {
                       )}
                     </div>
 
-                    <NetworkPortComparisonTable
-                      result={nasDeepDiagResult}
-                      storageBridgeActive={isNasStorageSynced || isBridgeActive}
-                      backendPath={effectiveSyncedBackendPath}
-                    />
+                    <Suspense fallback={null}>
+                      <NetworkPortComparisonTable
+                        result={nasDeepDiagResult}
+                        storageBridgeActive={isNasStorageSynced || isBridgeActive}
+                        backendPath={effectiveSyncedBackendPath}
+                      />
+                    </Suspense>
                   </div>
                 )}
               </div>

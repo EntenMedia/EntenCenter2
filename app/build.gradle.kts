@@ -156,4 +156,5 @@ dependencies {
     implementation("androidx.tvprovider:tvprovider:1.1.0")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("androidx.media:media:1.7.1")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 }

@@ -1,7 +1,6 @@
 export const DEFAULT_ASSISTANT_AVATAR_URL = '/assets/assistant_duck_avatar.jpg';
 
-export const MISSING_MEDIA_COVER_URL =
-  '/assets/aistudio/file_00000000e50c8210ba800f0fed21fa69_66b402e9.png';
+export const MISSING_MEDIA_COVER_URL = '/assets/missing_media_cover.jpg';
 
 export const MARCENTE_ASSETS = {
   duckMascot: '/assets/marcente_duck_mascot_1794527516120.jpg',

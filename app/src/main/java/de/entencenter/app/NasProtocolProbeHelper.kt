@@ -30,6 +30,12 @@ import javax.crypto.spec.SecretKeySpec
 object NasProtocolProbeHelper {
     private val cachedWorkingSmbUser = ConcurrentHashMap<String, String>()
     private val cachedDnsIps = ConcurrentHashMap<String, Pair<String, Long>>()
+    private val urlSchemePrefixRegex = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://")
+    private val isoUtcFormatThreadLocal = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+    }
 
     private data class PooledSmbStream(
         val key: String,
@@ -109,7 +115,7 @@ object NasProtocolProbeHelper {
     fun cleanHost(raw: String): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
-        val noScheme = trimmed.replace(Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://"), "")
+        val noScheme = trimmed.replace(urlSchemePrefixRegex, "")
         val hostPort = noScheme.substringBefore('/')
         return if (hostPort.startsWith("[")) {
             hostPort.substringAfter("[").substringBefore("]")
@@ -169,11 +175,10 @@ object NasProtocolProbeHelper {
         }
     }
 
-    private fun isoNowUtc(): String {
-        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
-        fmt.timeZone = TimeZone.getTimeZone("UTC")
-        return fmt.format(Date())
-    }
+    private fun isoNowUtc(): String =
+        (isoUtcFormatThreadLocal.get() ?: SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }).format(Date())
 
     // -----------------------------------------------------------------------
     // Pure Kotlin MD4 + HMAC-MD5 + NTLMv2 for real SMB2/3 verification

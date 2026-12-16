@@ -805,16 +805,34 @@ export function clearGlobalLegacyCachesForUserSwitch(): void {
   }
 }
 
+const localCanonicalDbCache = new Map<string, { raw: string; db: UserCanonicalDatabase }>();
+
 export function readLocalUserCanonicalDb(
   username?: string | null
 ): UserCanonicalDatabase | null {
   if (typeof window === 'undefined') return null;
   const resolvedUser = resolveCanonicalUsername(username, readActiveSyncUsername());
+  const storageKey = userDbLocalStorageKey(resolvedUser);
   try {
-    const raw = window.localStorage.getItem(userDbLocalStorageKey(resolvedUser));
-    if (!raw) return null;
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) {
+      localCanonicalDbCache.delete(storageKey);
+      return null;
+    }
+    const cached = localCanonicalDbCache.get(storageKey);
+    if (cached && cached.raw === raw) {
+      return cached.db;
+    }
     const parsed = JSON.parse(raw);
-    return normalizeUserCanonicalDatabase(parsed, resolvedUser);
+    const normalized = normalizeUserCanonicalDatabase(parsed, resolvedUser);
+    localCanonicalDbCache.set(storageKey, { raw, db: normalized });
+    if (localCanonicalDbCache.size > 8) {
+      const oldestKey = localCanonicalDbCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        localCanonicalDbCache.delete(oldestKey);
+      }
+    }
+    return normalized;
   } catch {
     return null;
   }
@@ -823,14 +841,14 @@ export function readLocalUserCanonicalDb(
 export function saveLocalUserCanonicalDb(db: UserCanonicalDatabase): UserCanonicalDatabase {
   const normalized = normalizeUserCanonicalDatabase(db, db.username);
   if (typeof window !== 'undefined') {
+    const storageKey = userDbLocalStorageKey(normalized.username);
     try {
-      window.localStorage.setItem(
-        userDbLocalStorageKey(normalized.username),
-        JSON.stringify(normalized)
-      );
+      const serialized = JSON.stringify(normalized);
+      window.localStorage.setItem(storageKey, serialized);
+      localCanonicalDbCache.set(storageKey, { raw: serialized, db: normalized });
       setActiveSyncUsername(normalized.username);
     } catch {
-      // ignore storage quota errors
+      localCanonicalDbCache.delete(storageKey);
     }
   }
   return normalized;

@@ -105,8 +105,29 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
     private val tvRemoteSessions = HashMap<String, TvRemoteSessionEntry>()
     private val tvRemoteAllowedActions = setOf("submit", "clear", "up", "down", "left", "right", "enter", "back")
 
-    private fun sha256Bytes(value: String): ByteArray =
-        MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+    private val sha256ThreadLocal = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+    private val secureRandom by lazy { SecureRandom() }
+    private val hexUpper = "0123456789ABCDEF".toCharArray()
+    private val hexLower = "0123456789abcdef".toCharArray()
+    private val rewriteProxyUrlRegex = Regex("^https?://[^/]+(/(?:stream|offline-file)/([^/?#]+)[^#]*)$", RegexOption.IGNORE_CASE)
+    private val safeFileNameRegex = Regex("[^a-zA-Z0-9._-]")
+    private val rangeHeaderRegex = Regex("bytes\\s*=\\s*(\\d*)\\s*-\\s*(\\d*)", RegexOption.IGNORE_CASE)
+
+    private fun bytesToHex(bytes: ByteArray, table: CharArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = table[v ushr 4]
+            out[i * 2 + 1] = table[v and 0x0F]
+        }
+        return String(out)
+    }
+
+    private fun sha256Bytes(value: String): ByteArray {
+        val md = sha256ThreadLocal.get() ?: MessageDigest.getInstance("SHA-256")
+        md.reset()
+        return md.digest(value.toByteArray(Charsets.UTF_8))
+    }
 
     private fun pruneTvRemoteSessionsLocked(now: Long = System.currentTimeMillis()) {
         val it = tvRemoteSessions.entries.iterator()
@@ -124,13 +145,13 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         if (port <= 0) {
             return JSONObject().put("ok", false).put("error", "Lokaler Server nicht gestartet.").toString()
         }
-        val rnd = SecureRandom()
+        val rnd = secureRandom
         val codeBytes = ByteArray(4)
         val secretBytes = ByteArray(16)
         rnd.nextBytes(codeBytes)
         rnd.nextBytes(secretBytes)
-        val code = codeBytes.joinToString("") { "%02X".format(it) }
-        val secret = secretBytes.joinToString("") { "%02x".format(it) }
+        val code = bytesToHex(codeBytes, hexUpper)
+        val secret = bytesToHex(secretBytes, hexLower)
         val now = System.currentTimeMillis()
         synchronized(tvRemoteLock) {
             pruneTvRemoteSessionsLocked(now)
@@ -223,8 +244,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         if (trimmed.isEmpty()) return trimmed
         val port = ensureStarted()
         if (port <= 0) return trimmed
-        val match = Regex("^https?://[^/]+(/(?:stream|offline-file)/([^/?#]+)[^#]*)$", RegexOption.IGNORE_CASE)
-            .find(trimmed) ?: return trimmed
+        val match = rewriteProxyUrlRegex.find(trimmed) ?: return trimmed
         val pathAndQuery = match.groupValues.getOrNull(1) ?: return trimmed
         val token = try {
             URLDecoder.decode(match.groupValues.getOrNull(2) ?: "", "UTF-8")
@@ -287,7 +307,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         val dedupKey = "$protocol|$host|$targetPort|$shareOrPath|$username|$targetPath"
 
         val rawFileName = targetPath.substringAfterLast('/').ifBlank { "media.mp4" }
-        val safeFileName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val safeFileName = rawFileName.replace(safeFileNameRegex, "_")
         val mimeType = inferMimeType(rawFileName)
 
         val token = synchronized(streamRegistryLock) {
@@ -638,7 +658,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
         val offlineDir = File(baseDir, "offline_play").apply { mkdirs() }
         pruneOldOfflineFiles(offlineDir)
 
-        val safeFileName = rawFileName.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "media.mp4" }
+        val safeFileName = rawFileName.replace(safeFileNameRegex, "_").ifBlank { "media.mp4" }
         val mimeType = inferMimeType(safeFileName)
         val token = UUID.randomUUID().toString().replace("-", "")
         val targetFile = File(offlineDir, "${token}_$safeFileName")
@@ -854,7 +874,7 @@ class LocalMediaProxyServer(private val cacheDir: File? = null) {
 
     private fun parseRangeHeader(header: String?): Pair<Long?, Long?> {
         if (header.isNullOrBlank()) return null to null
-        val match = Regex("bytes\\s*=\\s*(\\d*)\\s*-\\s*(\\d*)", RegexOption.IGNORE_CASE).find(header)
+        val match = rangeHeaderRegex.find(header)
             ?: return null to null
         val start = match.groupValues.getOrNull(1)?.toLongOrNull()
         val end = match.groupValues.getOrNull(2)?.toLongOrNull()

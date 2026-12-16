@@ -1,4 +1,5 @@
-import { createFile, ISOFile, MP4BoxBuffer, Movie } from 'mp4box';
+import type { ISOFile, Movie } from 'mp4box';
+type Mp4BoxModule = typeof import('mp4box');
 
 export interface Mp4MseReadyInfo {
   durationSec: number;
@@ -234,8 +235,8 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
     pumpQueue(q);
   };
 
-  const createConfiguredIsoFile = (): ISOFile => {
-    const iso: ISOFile = createFile(true);
+  const createConfiguredIsoFile = (mp4box: Mp4BoxModule): ISOFile => {
+    const iso: ISOFile = mp4box.createFile(true);
     mp4boxfile = iso;
 
     iso.onError = (_module: string, message: string) => {
@@ -387,13 +388,19 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
     return iso;
   };
 
-  const appendSlice = (iso: ISOFile, bytes: Uint8Array, fileStart: number): number | undefined => {
+  const appendSlice = (
+    mp4box: Mp4BoxModule,
+    iso: ISOFile,
+    bytes: Uint8Array,
+    fileStart: number
+  ): number | undefined => {
     const rawBuf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
-    const mp4Buf = MP4BoxBuffer.fromArrayBuffer(rawBuf, fileStart);
+    const mp4Buf = mp4box.MP4BoxBuffer.fromArrayBuffer(rawBuf, fileStart);
     return iso.appendBuffer(mp4Buf);
   };
 
   const runRangeGuidedPlayback = async (
+    mp4box: Mp4BoxModule,
     iso: ISOFile,
     totalBytes: number,
     initialBytes: Uint8Array | null,
@@ -455,7 +462,7 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
       }
 
       const chunkEnd = cursor + buf.byteLength;
-      const nextPos = appendSlice(iso, buf, cursor);
+      const nextPos = appendSlice(mp4box, iso, buf, cursor);
       if (pendingResumeOffset !== null) {
         cursor = pendingResumeOffset;
         pendingResumeOffset = null;
@@ -468,7 +475,11 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
     }
   };
 
-  const runLinearStreamPlayback = async (iso: ISOFile, response: Response) => {
+  const runLinearStreamPlayback = async (
+    mp4box: Mp4BoxModule,
+    iso: ISOFile,
+    response: Response
+  ) => {
     const contentLengthHeader = response.headers.get('Content-Length');
     const totalBytes = contentLengthHeader ? Number(contentLengthHeader) : NaN;
     if (!response.body) {
@@ -505,7 +516,7 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
         return;
       }
 
-      appendSlice(iso, value, offset);
+      appendSlice(mp4box, iso, value, offset);
       offset += value.byteLength;
     }
   };
@@ -514,7 +525,9 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
     if (disposed) return;
 
     try {
-      const iso = createConfiguredIsoFile();
+      const mp4box = await import('mp4box');
+      if (disposed || mediaSource.readyState !== 'open') return;
+      const iso = createConfiguredIsoFile(mp4box);
 
       // Zuerst kleinen Anfangs-Range abfragen: erkennt gleichzeitig HTTP 206 + Total-Größe und lädt ftyp/Anfangs-Atome
       const probeEnd = PROBE_CHUNK_BYTES - 1;
@@ -536,17 +549,17 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
         const initBuf = new Uint8Array(await probeRes.arrayBuffer());
         if (disposed) return;
 
-        const nextPos = initBuf.byteLength > 0 ? appendSlice(iso, initBuf, 0) : 0;
+        const nextPos = initBuf.byteLength > 0 ? appendSlice(mp4box, iso, initBuf, 0) : 0;
         const effectiveTotal = Number.isFinite(totalFromRange) && totalFromRange > 0 ? totalFromRange : NaN;
         if (Number.isFinite(effectiveTotal)) {
-          await runRangeGuidedPlayback(iso, effectiveTotal, initBuf, nextPos);
+          await runRangeGuidedPlayback(mp4box, iso, effectiveTotal, initBuf, nextPos);
           return;
         }
       }
 
       // Server unterstützte keinen 206 Range-Stream -> Vollstream ab Start nutzen
       if (probeRes.status === 200) {
-        await runLinearStreamPlayback(iso, probeRes);
+        await runLinearStreamPlayback(mp4box, iso, probeRes);
         return;
       }
 
@@ -558,7 +571,7 @@ export function startMp4MsePlayback(options: StartMp4MseOptions): { cleanup: () 
         failOnce(`MP4-Stream lieferte HTTP ${fullRes.status}`);
         return;
       }
-      await runLinearStreamPlayback(iso, fullRes);
+      await runLinearStreamPlayback(mp4box, iso, fullRes);
     } catch (err) {
       if (disposed || (err instanceof DOMException && err.name === 'AbortError')) {
         return;

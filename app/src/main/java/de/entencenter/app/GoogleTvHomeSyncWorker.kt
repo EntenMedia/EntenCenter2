@@ -625,10 +625,14 @@ class GoogleTvHomeSyncWorker(
             val w = drawable.intrinsicWidth.coerceAtLeast(80)
             val h = drawable.intrinsicHeight.coerceAtLeast(80)
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bitmap)
-            drawable.setBounds(0, 0, w, h)
-            drawable.draw(canvas)
-            ChannelLogoUtils.storeChannelLogo(context, channelId, bitmap)
+            try {
+                val canvas = Canvas(bitmap)
+                drawable.setBounds(0, 0, w, h)
+                drawable.draw(canvas)
+                ChannelLogoUtils.storeChannelLogo(context, channelId, bitmap)
+            } finally {
+                bitmap.recycle()
+            }
         }
     }
 }
@@ -644,9 +648,22 @@ private fun resolveLauncherPosterUri(context: Context, rawUrl: String): Uri? {
     return Uri.parse("android.resource://${context.packageName}/${R.mipmap.ic_launcher}")
 }
 
+private val WORKER_HEX_CHARS = "0123456789abcdef".toCharArray()
+private val workerSha256ThreadLocal = ThreadLocal.withInitial {
+    MessageDigest.getInstance("SHA-256")
+}
+
 private fun sha256Hex(input: String): String {
-    val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-    return digest.joinToString("") { "%02x".format(it) }
+    val md = workerSha256ThreadLocal.get() ?: MessageDigest.getInstance("SHA-256")
+    md.reset()
+    val digest = md.digest(input.toByteArray(Charsets.UTF_8))
+    val out = CharArray(digest.size * 2)
+    for (i in digest.indices) {
+        val v = digest[i].toInt() and 0xFF
+        out[i * 2] = WORKER_HEX_CHARS[v ushr 4]
+        out[i * 2 + 1] = WORKER_HEX_CHARS[v and 0x0F]
+    }
+    return String(out)
 }
 
 private fun readHashMap(raw: String?): Map<String, String> {

@@ -1,21 +1,48 @@
-import { initializeApp, getApps, getApp } from 'firebase/app';
-import {
-  getAuth,
-  GoogleAuthProvider,
-  onAuthStateChanged,
-  signInWithPopup,
-  signOut,
-  type User as FirebaseUser,
-} from 'firebase/auth';
-import firebaseConfig from '../../firebase-applet-config.json';
+import type { User as FirebaseUser } from 'firebase/auth';
 import { EncryptedCloudVaultEnvelope, NasUser, UserPreferences } from '../types/marcente';
 
 const GOOGLE_DRIVE_SCOPES = ['https://www.googleapis.com/auth/drive.file'];
 
 export const CLOUD_VAULT_FILE_NAME = 'entencenter-userdata-vault.enc.json';
 
-const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
-const auth = getAuth(firebaseApp);
+interface FirebaseAuthBundle {
+  auth: import('firebase/auth').Auth;
+  GoogleAuthProvider: typeof import('firebase/auth').GoogleAuthProvider;
+  onAuthStateChanged: typeof import('firebase/auth').onAuthStateChanged;
+  signInWithPopup: typeof import('firebase/auth').signInWithPopup;
+  signOut: typeof import('firebase/auth').signOut;
+}
+
+let firebaseAuthBundlePromise: Promise<FirebaseAuthBundle> | null = null;
+
+async function getFirebaseAuthBundle(): Promise<FirebaseAuthBundle> {
+  if (!firebaseAuthBundlePromise) {
+    firebaseAuthBundlePromise = (async () => {
+      const [
+        { initializeApp, getApps, getApp },
+        authMod,
+        { default: firebaseConfig },
+      ] = await Promise.all([
+        import('firebase/app'),
+        import('firebase/auth'),
+        import('../../firebase-applet-config.json'),
+      ]);
+      const firebaseApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+      const auth = authMod.getAuth(firebaseApp);
+      return {
+        auth,
+        GoogleAuthProvider: authMod.GoogleAuthProvider,
+        onAuthStateChanged: authMod.onAuthStateChanged,
+        signInWithPopup: authMod.signInWithPopup,
+        signOut: authMod.signOut,
+      };
+    })().catch((err) => {
+      firebaseAuthBundlePromise = null;
+      throw err;
+    });
+  }
+  return firebaseAuthBundlePromise;
+}
 
 // In-memory only OAuth access token cache (never stored in localStorage or sessionStorage)
 let cachedAccessToken: string | null = null;
@@ -158,18 +185,36 @@ export function clearInMemoryDriveToken(): void {
 export function subscribeGoogleAuth(
   callback: (user: FirebaseUser | null, accessToken: string | null) => void
 ): () => void {
-  return onAuthStateChanged(auth, (fbUser) => {
-    if (!fbUser) {
-      clearInMemoryDriveToken();
-    }
-    callback(fbUser, fbUser ? getInMemoryDriveToken() : null);
-  });
+  let cancelled = false;
+  let unsubscribe: (() => void) | null = null;
+
+  void getFirebaseAuthBundle()
+    .then(({ auth, onAuthStateChanged }) => {
+      if (cancelled) return;
+      unsubscribe = onAuthStateChanged(auth, (fbUser) => {
+        if (!fbUser) {
+          clearInMemoryDriveToken();
+        }
+        callback(fbUser, fbUser ? getInMemoryDriveToken() : null);
+      });
+    })
+    .catch(() => {
+      if (!cancelled) {
+        callback(null, null);
+      }
+    });
+
+  return () => {
+    cancelled = true;
+    unsubscribe?.();
+  };
 }
 
 export async function signInWithGoogleForDrive(): Promise<{
   user: FirebaseUser;
   accessToken: string;
 }> {
+  const { auth, GoogleAuthProvider, signInWithPopup } = await getFirebaseAuthBundle();
   const provider = new GoogleAuthProvider();
   for (const scope of GOOGLE_DRIVE_SCOPES) {
     provider.addScope(scope);
@@ -196,6 +241,7 @@ export async function signInWithGoogleForDrive(): Promise<{
 
 export async function signOutGoogleForDrive(): Promise<void> {
   clearInMemoryDriveToken();
+  const { auth, signOut } = await getFirebaseAuthBundle();
   await signOut(auth);
 }
 

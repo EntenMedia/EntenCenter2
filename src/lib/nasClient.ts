@@ -4578,19 +4578,28 @@ export async function hydrateLocalBridgeCatalogFromIndexedDb(): Promise<NasMedia
   return [];
 }
 
+let lastSavedBridgeCatalogJson: string | null = null;
+let cachedBridgeCatalogEntry: { raw: string; items: NasMediaItem[] } | null = null;
+
 export function readLocalBridgeCatalog(): NasMediaItem[] {
   if (typeof window === 'undefined') return [];
   try {
     const raw = window.localStorage.getItem(LOCAL_BRIDGE_CATALOG_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      cachedBridgeCatalogEntry = null;
+      return [];
+    }
+    if (cachedBridgeCatalogEntry && cachedBridgeCatalogEntry.raw === raw) {
+      return cachedBridgeCatalogEntry.items;
+    }
     const parsed = JSON.parse(raw) as NasMediaItem[];
-    return Array.isArray(parsed) ? stripEphemeralMediaUrlForCatalog(parsed) : [];
+    const clean = Array.isArray(parsed) ? stripEphemeralMediaUrlForCatalog(parsed) : [];
+    cachedBridgeCatalogEntry = { raw, items: clean };
+    return clean;
   } catch {
     return [];
   }
 }
-
-let lastSavedBridgeCatalogJson: string | null = null;
 
 export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
   if (typeof window === 'undefined') return;
@@ -4600,6 +4609,7 @@ export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
     return;
   }
   lastSavedBridgeCatalogJson = serialized;
+  cachedBridgeCatalogEntry = { raw: serialized, items: cleanItems };
   // Vollen Katalog immer zusätzlich in IndexedDB ablegen (umgeht 5-MB-Limit bei 2-TB-Mediatheken)
   void saveCatalogToIndexedDb(cleanItems);
   try {
@@ -4613,7 +4623,9 @@ export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
         }
         return it;
       });
-      window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, JSON.stringify(compact));
+      const compactJson = JSON.stringify(compact);
+      window.localStorage.setItem(LOCAL_BRIDGE_CATALOG_KEY, compactJson);
+      cachedBridgeCatalogEntry = { raw: compactJson, items: compact };
     } catch {
       // IndexedDB hält den Vollbestand bereit
     }

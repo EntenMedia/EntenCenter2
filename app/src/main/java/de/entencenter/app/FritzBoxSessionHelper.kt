@@ -24,6 +24,49 @@ import javax.net.ssl.X509TrustManager
  */
 object FritzBoxSessionHelper {
     private const val EMPTY_SID = "0000000000000000"
+    private val HEX_CHARS = "0123456789abcdef".toCharArray()
+    private val IPV6_V4_PREFIX_REGEX = Regex("^::ffff:", RegexOption.IGNORE_CASE)
+    private val USER_TAG_REGEX = Regex("<User([^>]*)>([^<]*)</User>", RegexOption.IGNORE_CASE)
+    private val LAST_ATTR_REGEX = Regex("""\blast\s*=\s*["']?1["']?""", RegexOption.IGNORE_CASE)
+    private val NAS_RIGHT_REGEX = Regex(
+        "<Name>\\s*NAS\\s*</Name>\\s*<Access>\\s*(\\d+)\\s*</Access>",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val xmlTagRegexCache = ConcurrentHashMap<String, Regex>()
+    private val xmlTagListRegexCache = ConcurrentHashMap<String, Regex>()
+    private val md5ThreadLocal = ThreadLocal.withInitial { MessageDigest.getInstance("MD5") }
+    private val permissiveHostnameVerifier = HostnameVerifier { _, _ -> true }
+    private val localTrustAllSocketFactory: javax.net.ssl.SSLSocketFactory by lazy {
+        val trustAllLocal = arrayOf(
+            object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+            }
+        )
+        SSLContext.getInstance("TLS").apply {
+            init(null, trustAllLocal, SecureRandom())
+        }.socketFactory
+    }
+    private val sidProbeExecutor = java.util.concurrent.ThreadPoolExecutor(
+        3,
+        6,
+        30L,
+        TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue(24),
+        { r -> Thread(r, "EntenFritzProbe").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    private fun bytesToHexLower(bytes: ByteArray): String {
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = HEX_CHARS[v ushr 4]
+            out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(out)
+    }
     private data class CachedSidMeta(
         val sid: String,
         val scheme: String,
@@ -51,7 +94,7 @@ object FritzBoxSessionHelper {
             .trim()
             .removePrefix("[")
             .removeSuffix("]")
-            .replace(Regex("^::ffff:", RegexOption.IGNORE_CASE), "")
+            .replace(IPV6_V4_PREFIX_REGEX, "")
             .lowercase()
         if (clean.isEmpty()) return false
 
@@ -130,7 +173,7 @@ object FritzBoxSessionHelper {
                 if (salt1.isNotEmpty() && salt2.isNotEmpty()) {
                     val hash1 = pbkdf2HmacSha256(password.toByteArray(Charsets.UTF_8), salt1, iter1)
                     val hash2 = pbkdf2HmacSha256(hash1, salt2, iter2)
-                    val hashHex = hash2.joinToString("") { "%02x".format(it) }
+                    val hashHex = bytesToHexLower(hash2)
                     return Triple("${parts[4]}\$$hashHex", hashHex, "pbkdf2_v2")
                 }
             }
@@ -142,8 +185,10 @@ object FritzBoxSessionHelper {
         }
         val combined = "$cleanChallenge-$sb"
         val utf16LeBytes = combined.toByteArray(Charsets.UTF_16LE)
-        val digest = MessageDigest.getInstance("MD5").digest(utf16LeBytes)
-        val md5Hex = digest.joinToString("") { "%02x".format(it) }
+        val md5 = md5ThreadLocal.get() ?: MessageDigest.getInstance("MD5")
+        md5.reset()
+        val digest = md5.digest(utf16LeBytes)
+        val md5Hex = bytesToHexLower(digest)
         return Triple("$cleanChallenge-$md5Hex", md5Hex, "md5_v1")
     }
 
@@ -153,12 +198,16 @@ object FritzBoxSessionHelper {
     }
 
     private fun extractXmlTag(xml: String, tag: String): String {
-        val regex = Regex("<$tag[^>]*>([^<]*)</$tag>", RegexOption.IGNORE_CASE)
+        val regex = xmlTagRegexCache.getOrPut(tag) {
+            Regex("<$tag[^>]*>([^<]*)</$tag>", RegexOption.IGNORE_CASE)
+        }
         return regex.find(xml)?.groupValues?.getOrNull(1)?.trim() ?: ""
     }
 
     private fun extractXmlTagList(xml: String, tag: String): List<String> {
-        val regex = Regex("<$tag[^>]*>([^<]+)</$tag>", RegexOption.IGNORE_CASE)
+        val regex = xmlTagListRegexCache.getOrPut(tag) {
+            Regex("<$tag[^>]*>([^<]+)</$tag>", RegexOption.IGNORE_CASE)
+        }
         return regex.findAll(xml)
             .mapNotNull { it.groupValues.getOrNull(1)?.trim()?.takeIf { v -> v.isNotEmpty() } }
             .toList()
@@ -169,14 +218,13 @@ object FritzBoxSessionHelper {
      * Gibt (Alle Benutzer mit last="1" priorisiert, lastUser) zurück.
      */
     fun extractFritzUsers(xml: String): Pair<List<String>, String?> {
-        val regex = Regex("<User([^>]*)>([^<]*)</User>", RegexOption.IGNORE_CASE)
         val users = mutableListOf<String>()
         var lastUser: String? = null
-        for (m in regex.findAll(xml)) {
+        for (m in USER_TAG_REGEX.findAll(xml)) {
             val attrs = m.groupValues.getOrNull(1) ?: ""
             val name = m.groupValues.getOrNull(2)?.trim() ?: ""
             if (name.isEmpty()) continue
-            val isLast = Regex("""\blast\s*=\s*["']?1["']?""", RegexOption.IGNORE_CASE).containsMatchIn(attrs)
+            val isLast = LAST_ATTR_REGEX.containsMatchIn(attrs)
             if (isLast) {
                 lastUser = name
                 if (!users.contains(name)) users.add(0, name)
@@ -190,13 +238,8 @@ object FritzBoxSessionHelper {
     /**
      * Liest `<Rights><Name>NAS</Name><Access>2</Access></Rights>` (1=lesen, 2=lesen+schreiben).
      */
-    fun extractNasRightAccess(xml: String): Int? {
-        val regex = Regex(
-            "<Name>\\s*NAS\\s*</Name>\\s*<Access>\\s*(\\d+)\\s*</Access>",
-            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
-        )
-        return regex.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
-    }
+    fun extractNasRightAccess(xml: String): Int? =
+        NAS_RIGHT_REGEX.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
 
     private fun maskSid(sid: String): String? {
         if (sid.length < 8 || sid == EMPTY_SID) return null
@@ -213,17 +256,8 @@ object FritzBoxSessionHelper {
         val host = conn.url?.host ?: ""
         if (allowLocalSelfSignedTls && isLocalLanHost(host)) {
             try {
-                val trustAllLocal = arrayOf(
-                    object : X509TrustManager {
-                        override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-                        override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-                    }
-                )
-                val sslCtx = SSLContext.getInstance("TLS")
-                sslCtx.init(null, trustAllLocal, SecureRandom())
-                conn.sslSocketFactory = sslCtx.socketFactory
-                conn.hostnameVerifier = HostnameVerifier { _, _ -> true }
+                conn.sslSocketFactory = localTrustAllSocketFactory
+                conn.hostnameVerifier = permissiveHostnameVerifier
             } catch (_: Exception) {
                 // Standard-Trust beibehalten
             }
@@ -390,20 +424,19 @@ object FritzBoxSessionHelper {
             .substringBefore(":")
             .ifBlank { return null }
 
-        val pool = Executors.newFixedThreadPool(3)
         var httpOutcome = SchemeProbeOutcome(false, "Timeout", null, null)
         var httpsOutcome = SchemeProbeOutcome(false, "Timeout", null, null)
         var tr064Info: JSONObject? = null
+        val fHttp = sidProbeExecutor.submit<SchemeProbeOutcome> {
+            probeLoginSidSingleScheme("http", cleanHost, allowLocalSelfSignedTls, configureTrust, 3400)
+        }
+        val fHttps = sidProbeExecutor.submit<SchemeProbeOutcome> {
+            probeLoginSidSingleScheme("https", cleanHost, allowLocalSelfSignedTls, configureTrust, 3400)
+        }
+        val fTr064 = sidProbeExecutor.submit<JSONObject?> {
+            probeTr064DeviceInfo(cleanHost, allowLocalSelfSignedTls, configureTrust)
+        }
         try {
-            val fHttp = pool.submit<SchemeProbeOutcome> {
-                probeLoginSidSingleScheme("http", cleanHost, allowLocalSelfSignedTls, configureTrust, 3400)
-            }
-            val fHttps = pool.submit<SchemeProbeOutcome> {
-                probeLoginSidSingleScheme("https", cleanHost, allowLocalSelfSignedTls, configureTrust, 3400)
-            }
-            val fTr064 = pool.submit<JSONObject?> {
-                probeTr064DeviceInfo(cleanHost, allowLocalSelfSignedTls, configureTrust)
-            }
             try {
                 httpOutcome = fHttp.get(4400, TimeUnit.MILLISECONDS)
             } catch (_: Exception) {
@@ -417,7 +450,9 @@ object FritzBoxSessionHelper {
             } catch (_: Exception) {
             }
         } finally {
-            pool.shutdownNow()
+            fHttp.cancel(true)
+            fHttps.cancel(true)
+            fTr064.cancel(true)
         }
 
         val httpOk = httpOutcome.ok

@@ -42,13 +42,26 @@ class NetworkToolsHelper(private val appContext: Context) {
         .put("result", JSONObject.NULL)
         .toString()
 
-    private val bgExecutor = Executors.newCachedThreadPool()
+    private val bgExecutor = java.util.concurrent.ThreadPoolExecutor(
+        0,
+        8,
+        30L,
+        TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue(64),
+        { runnable -> Thread(runnable, "EntenNetTools").apply { isDaemon = true } },
+        java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
+    )
 
-    private fun isoNowUtc(): String {
-        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
-        fmt.timeZone = TimeZone.getTimeZone("UTC")
-        return fmt.format(Date())
+    private val isoUtcFormat = ThreadLocal.withInitial {
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
     }
+
+    private fun isoNowUtc(): String =
+        (isoUtcFormat.get() ?: SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }).format(Date())
 
     private fun parseTarget(rawInput: String): Triple<String, String, Int> {
         val trimmed = rawInput.trim()

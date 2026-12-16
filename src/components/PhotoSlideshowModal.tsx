@@ -341,12 +341,30 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
       })
       .then((parsed) => {
         if (!cancelled) {
-          setExifCache((prev) => ({ ...prev, [activePhoto.id]: parsed }));
+          setExifCache((prev) => {
+            const next: Record<string, PhotoExifInfo | null> = { ...prev, [activePhoto.id]: parsed };
+            const keys = Object.keys(next);
+            if (keys.length > 60) {
+              for (const k of keys.slice(0, keys.length - 60)) {
+                delete next[k];
+              }
+            }
+            return next;
+          });
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setExifCache((prev) => ({ ...prev, [activePhoto.id]: null }));
+          setExifCache((prev) => {
+            const next: Record<string, PhotoExifInfo | null> = { ...prev, [activePhoto.id]: null };
+            const keys = Object.keys(next);
+            if (keys.length > 60) {
+              for (const k of keys.slice(0, keys.length - 60)) {
+                delete next[k];
+              }
+            }
+            return next;
+          });
         }
       })
       .finally(() => {
@@ -376,24 +394,39 @@ export const PhotoSlideshowModal: React.FC<PhotoSlideshowModalProps> = ({
     [activePhotoId]
   );
 
-  // Preload next & previous images to prevent transition flicker
+  // Preload next (and on non-TV devices previous) image cleanly without overloading low-RAM TV WebView heap
   useEffect(() => {
     if (!open || orderedImages.length <= 1) return;
-    const candidates = [
-      orderedImages[(currentIdx + 1) % orderedImages.length],
-      orderedImages[(currentIdx + 2) % orderedImages.length],
-      orderedImages[(currentIdx - 1 + orderedImages.length) % orderedImages.length],
-    ];
-    candidates.forEach((item) => {
-      if (!item) return;
+    const isTvOrSaver =
+      typeof document !== 'undefined' &&
+      (document.documentElement.dataset.isTv === 'true' ||
+        document.documentElement.dataset.batterySaver === 'true');
+    const candidates = isTvOrSaver
+      ? [orderedImages[(currentIdx + 1) % orderedImages.length]]
+      : [
+          orderedImages[(currentIdx + 1) % orderedImages.length],
+          orderedImages[(currentIdx - 1 + orderedImages.length) % orderedImages.length],
+        ];
+    const preloadedImages: HTMLImageElement[] = [];
+    for (const item of candidates) {
+      if (!item || item.id === activePhotoId) continue;
       const url = resolvePhotoUrl(item, Boolean(fallbackImageIds[item.id]));
       if (url && url !== MISSING_MEDIA_COVER_URL) {
         const img = new Image();
+        img.decoding = 'async';
         img.referrerPolicy = 'no-referrer';
         img.src = url;
+        preloadedImages.push(img);
       }
-    });
-  }, [open, orderedImages, currentIdx, fallbackImageIds]);
+    }
+    return () => {
+      for (const img of preloadedImages) {
+        if (!img.complete) {
+          img.src = '';
+        }
+      }
+    };
+  }, [open, orderedImages, currentIdx, activePhotoId, fallbackImageIds]);
 
   // Background Music Queue (supports random all, playlist:<id>, or single track)
   const bgQueueTracks = useMemo(() => {

@@ -59,8 +59,22 @@ class ChromecastBridgeHelper(private val appContext: Context) {
         .put("devices", JSONArray())
         .toString()
 
-    private val discoveryExecutor = Executors.newSingleThreadExecutor()
-    private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
+    private val discoveryExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "EntenCastDiscovery").apply { isDaemon = true }
+    }
+    private val heartbeatExecutor: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "EntenCastHeartbeat").apply { isDaemon = true }
+    }
+    private val castTrustAllSocketFactory: javax.net.ssl.SSLSocketFactory by lazy {
+        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+        SSLContext.getInstance("TLS").apply {
+            init(null, trustAll, SecureRandom())
+        }.socketFactory
+    }
 
     private val sessionLock = Any()
     private val requestCounter = AtomicInteger(1)
@@ -679,17 +693,9 @@ class ChromecastBridgeHelper(private val appContext: Context) {
     }
 
     private fun openCastConnectionLocked(host: String, port: Int, deviceName: String) {
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        })
-        val sslContext = SSLContext.getInstance("TLS")
-        sslContext.init(null, trustAll, SecureRandom())
-
         val rawSocket = Socket()
         rawSocket.connect(InetSocketAddress(InetAddress.getByName(host), port), 4500)
-        val sslSocket = sslContext.socketFactory.createSocket(rawSocket, host, port, true) as SSLSocket
+        val sslSocket = castTrustAllSocketFactory.createSocket(rawSocket, host, port, true) as SSLSocket
         sslSocket.soTimeout = 0
         sslSocket.startHandshake()
 
