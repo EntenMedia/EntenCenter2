@@ -1625,7 +1625,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
             largeDesign3Tv={largeDesign3Tv}
             isDesign4={isDesign4}
             prioritizeImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
-            eagerImage={isTv ? cardIdx < 6 : cardIdx < 4}
+            eagerImage={isAboveFoldMediaRow && (isTv ? cardIdx < 6 : cardIdx < 4)}
             mode={mode}
             nextUnwatched={nextUnwatched}
             isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -1887,7 +1887,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
                       isTv={isTv}
                       isCompactTv={isCompactTv}
                       prioritizeImage={isAboveFoldMediaRow && cardIdx < 4}
-                      eagerImage={isTv ? cardIdx < 6 : cardIdx < 4}
+                      eagerImage={isAboveFoldMediaRow && (isTv ? cardIdx < 6 : cardIdx < 4)}
                       onPlayItem={onPlayItem}
                       onOpenDetail={onOpenDetail}
                     />
@@ -3124,17 +3124,34 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
         };
       }
       let cancelled = false;
-      const rafId = window.requestAnimationFrame(() => {
+      let idleHandle: number | null = null;
+      let timerHandle: number | null = null;
+      const winWithIdle = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+      const mountOneSection = () => {
         if (cancelled) return;
         startTransition(() => {
-          if (effectiveMountedSectionCount < visibleHomeSections.length) {
-            setMountedHomeSectionCount(visibleHomeSections.length);
-          }
+          setMountedHomeSectionCount((prev) =>
+            Math.min(
+              visibleHomeSections.length,
+              Math.max(initialAboveFoldSectionCount, prev) + 1
+            )
+          );
         });
-      });
+      };
+      if (typeof winWithIdle.requestIdleCallback === 'function') {
+        idleHandle = winWithIdle.requestIdleCallback(mountOneSection, { timeout: 120 });
+      } else {
+        timerHandle = window.setTimeout(mountOneSection, 48);
+      }
       return () => {
         cancelled = true;
-        window.cancelAnimationFrame(rafId);
+        if (idleHandle !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
+          winWithIdle.cancelIdleCallback(idleHandle);
+        }
+        if (timerHandle !== null) window.clearTimeout(timerHandle);
       };
     }, [
       loading,
@@ -3157,13 +3174,13 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
               setMountedHomeSectionCount((prev) =>
                 Math.min(
                   visibleHomeSections.length,
-                  Math.max(initialAboveFoldSectionCount, prev) + 2
+                  Math.max(initialAboveFoldSectionCount, prev) + (isTv ? 2 : 1)
                 )
               );
             });
           }
         },
-        { rootMargin: isTv ? '480px 0px' : '900px 0px' }
+        { rootMargin: isTv ? '480px 0px' : '1400px 0px' }
       );
       observer.observe(sentinel);
       return () => observer.disconnect();
@@ -3451,7 +3468,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       persistedLibraryUiState.homeSectionsExpanded = expanded;
     }
   }, []);
-  const initialCategoryGridLimit = displayInfo.isTv ? 12 : 36;
+  const initialCategoryGridLimit = displayInfo.isTv ? 12 : 24;
   const [categoryGridLimit, setCategoryGridLimit] = useState<number>(initialCategoryGridLimit);
   const categoryGridTailRef = useRef<HTMLDivElement | null>(null);
   const handleRowLimitChange = useCallback((rowKey: MediaRowKey, nextLimit: number) => {
@@ -6542,7 +6559,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     }
     const sentinel = categoryGridTailRef.current;
     if (!sentinel || typeof IntersectionObserver === 'undefined') return;
-    const step = displayInfo.isTv ? 12 : 24;
+    const step = displayInfo.isTv ? 12 : 12;
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
@@ -6553,7 +6570,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
           });
         }
       },
-      { rootMargin: displayInfo.isTv ? '420px 0px' : '600px 0px' }
+      { rootMargin: displayInfo.isTv ? '420px 0px' : '1000px 0px' }
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
@@ -9900,7 +9917,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         window.requestAnimationFrame(() => {
                           startTransition(() => {
                             setCategoryGridLimit((prev) =>
-                              Math.min(design5FilteredCategoryItems.length, prev + 12)
+                              Math.min(design5FilteredCategoryItems.length, prev + 8)
                             );
                           });
                         });
@@ -11172,7 +11189,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       window.requestAnimationFrame(() => {
                         startTransition(() => {
                           setCategoryGridLimit((prev) =>
-                            Math.min(displayedCategoryItems.length, prev + 12)
+                            Math.min(displayedCategoryItems.length, prev + 8)
                           );
                         });
                       });
@@ -11193,7 +11210,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           ? 'play'
                           : 'auto',
                       false,
-                      cardIdx < (displayInfo.isTv ? 4 : 8)
+                      cardIdx < 4
                     )
                   )}
                 </div>
