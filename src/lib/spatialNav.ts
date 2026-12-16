@@ -79,7 +79,9 @@ export function shouldThrottleSpatialRepeat(
     return true;
   }
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 42 : 38);
+  // MainActivity already filters Android TV key repeats at 40 ms before WebView dispatch.
+  // Avoid a second, nearly identical JS throttle on TV; keep the stale-event guard above.
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 0 : 38);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     throttledEventDecisions.set(e, true);
     return true;
