@@ -33,9 +33,11 @@ export function isNewPlaybackSession(input: PlaybackSessionInput): boolean {
   if (elapsedMs <= input.gapMs) return false;
 
   const hasPreviousEpisode =
-    Number.isFinite(input.previousSeason) && Number.isFinite(input.previousEpisode);
+    typeof input.previousSeason === 'number' && Number.isFinite(input.previousSeason) &&
+    typeof input.previousEpisode === 'number' && Number.isFinite(input.previousEpisode);
   const hasCurrentEpisode =
-    Number.isFinite(input.currentSeason) && Number.isFinite(input.currentEpisode);
+    typeof input.currentSeason === 'number' && Number.isFinite(input.currentSeason) &&
+    typeof input.currentEpisode === 'number' && Number.isFinite(input.currentEpisode);
   if (
     hasPreviousEpisode &&
     hasCurrentEpisode &&
@@ -60,8 +62,9 @@ export function buildCompactLearningProfile(
   return watches
     .filter((watch) =>
       watch.username.trim().toLowerCase() === normalizedUsername &&
+      typeof watch.playSessionCount === 'number' &&
       Number.isSafeInteger(watch.playSessionCount) &&
-      (watch.playSessionCount ?? 0) > 0
+      watch.playSessionCount > 0
     )
     .map((watch) => ({
       mediaId: watch.mediaId,
