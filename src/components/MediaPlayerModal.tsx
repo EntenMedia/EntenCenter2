@@ -738,15 +738,15 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   minimizedRef.current = minimized;
   const repeatModeRef = useRef(repeatMode);
   repeatModeRef.current = repeatMode;
-  const initialStartMin =
+  const isInitiallyCompleted =
     item.totalDurationMinutes > 0 &&
-    item.watchedMinutes >= item.totalDurationMinutes * 0.95
-      ? 0
-      : item.watchedMinutes;
-  const resolvedInitialStartSec =
-    typeof initialResumeSec === 'number' &&
-    Number.isFinite(initialResumeSec) &&
-    initialResumeSec > 0
+    item.watchedMinutes >= item.totalDurationMinutes * 0.95;
+  const initialStartMin = isInitiallyCompleted ? 0 : item.watchedMinutes;
+  const resolvedInitialStartSec = isInitiallyCompleted
+    ? 0
+    : typeof initialResumeSec === 'number' &&
+        Number.isFinite(initialResumeSec) &&
+        initialResumeSec > 0
       ? Math.max(0, Math.round(initialResumeSec))
       : typeof item.watchedSeconds === 'number' && Number.isFinite(item.watchedSeconds)
         ? Math.max(0, Math.floor(item.watchedSeconds))
