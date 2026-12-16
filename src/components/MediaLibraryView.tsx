@@ -662,7 +662,11 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               }
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
-              onLoad={() => rememberLoadedPosterUrl(design4ThumbSrc)}
+              onLoad={(e) => {
+                if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                  rememberLoadedPosterUrl(design4ThumbSrc);
+                }
+              }}
               onError={(e) => {
                 if (
                   (item.kind === 'movie' || item.kind === 'series') &&
