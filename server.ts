@@ -9781,6 +9781,10 @@ app.get('/tv-remote', (_req: Request, res: Response) => {
 </html>`);
 });
 
+// Learning limits are enforced against the compact per-user playback profile stored in history.json.
+const LOCAL_LEARNING_MAX_BYTES_PER_USER = 10 * 1024 * 1024;
+const PLAYBACK_SESSION_GAP_MS = 30 * 60 * 1000;
+
 // Update watch state directly on NAS
 app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
@@ -10012,10 +10016,13 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
 
   const previousProgressAtMs = previousProgressAt ? Date.parse(previousProgressAt) : Number.NaN;
   const isNewPlaybackSession =
-    !Number.isFinite(previousProgressAtMs) || Date.parse(nowIso) - previousProgressAtMs > 30 * 60 * 1000;
+    !Number.isFinite(previousProgressAtMs) || Date.parse(nowIso) - previousProgressAtMs > PLAYBACK_SESSION_GAP_MS;
   if (isNewPlaybackSession) {
     const previousSessionCount = entry.playSessionCount;
-    entry.playSessionCount = Math.min(100000, Math.max(0, Math.floor(previousSessionCount ?? 0)) + 1);
+    entry.playSessionCount = Math.min(
+      100000,
+      Math.max(0, Math.floor(previousSessionCount ?? 0)) + 1
+    );
     const learningProfile = history.watches
       .filter((watch) =>
         watch.username.trim().toLowerCase() === userKey &&
@@ -10023,7 +10030,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
         watch.playSessionCount > 0
       )
       .map((watch) => ({ mediaId: watch.mediaId, playSessionCount: watch.playSessionCount }));
-    if (Buffer.byteLength(JSON.stringify(learningProfile), 'utf8') > 10 * 1024 * 1024) {
+    if (Buffer.byteLength(JSON.stringify(learningProfile), 'utf8') > LOCAL_LEARNING_MAX_BYTES_PER_USER) {
       if (previousSessionCount === undefined) delete entry.playSessionCount;
       else entry.playSessionCount = previousSessionCount;
     }
