@@ -28702,7 +28702,10 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const mapCatalogRecord = (item: NasLibraryRecord): ContentCatalogItemInput | null => {
     if (item.kind !== 'movie' && item.kind !== 'series') return null;
     const watchEntry = userWatchById.get(item.id);
-    const itemRatingRec = userRatingsMap.get(item.id);
+    const itemRatingRec =
+      userRatingsMap.get(item.id) ??
+      userRatingsByTitle.get(`${item.kind}:${item.title.trim().toLowerCase()}`) ??
+      userRatingsByTitle.get(item.title.trim().toLowerCase());
     const itemStarRating = itemRatingRec ? normalizeServerStarRating(itemRatingRec.rating) : null;
     const totalEp =
       item.totalEpisodes ??
@@ -29068,6 +29071,7 @@ ${candidatesForAi}`;
           (entry) => !scoredById.get(entry.mediaId)?.hasProfileContradiction
         );
         const abandonedTitleSet = new Set(localResult.abandonedTitles.map((t) => t.toLowerCase()));
+        const zeroStarTitleSet = new Set(localResult.zeroStarExcluded.map((t) => t.toLowerCase()));
         const aiItems: typeof recommendedOutputItems = [];
         const seenIds = new Set<string>();
 
@@ -29100,7 +29104,7 @@ ${candidatesForAi}`;
                 return false;
               }
               const watchedProfile = localResult.watchedProfilesByTitle.get(lowerRef);
-              if (!watchedProfile || abandonedTitleSet.has(lowerRef)) {
+              if (!watchedProfile || abandonedTitleSet.has(lowerRef) || zeroStarTitleSet.has(lowerRef)) {
                 strippedIncompatibleRef = true;
                 return false;
               }
@@ -29122,7 +29126,7 @@ ${candidatesForAi}`;
             const reasonLower = aiReasonRaw.toLowerCase();
             for (const [wTitleLower, wProfile] of localResult.watchedProfilesByTitle.entries()) {
               if (wTitleLower.length >= 4 && reasonLower.includes(wTitleLower)) {
-                if (!evaluatePairCompatibility(wProfile, candidateProfile).compatible || abandonedTitleSet.has(wTitleLower)) {
+                if (!evaluatePairCompatibility(wProfile, candidateProfile).compatible || abandonedTitleSet.has(wTitleLower) || zeroStarTitleSet.has(wTitleLower)) {
                   reasonMentionsIncompatibleTitle = true;
                   break;
                 }
