@@ -1,0 +1,50 @@
+name: Local Learning Checks
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'server.ts'
+      - 'src/lib/localLearning.ts'
+      - 'src/lib/localLearning.test.ts'
+      - 'src/lib/contentThemeAnalyzer.ts'
+      - 'src/lib/contentThemeAnalyzer.test.ts'
+      - 'src/App.tsx'
+      - 'src/components/MediaLibraryView.tsx'
+      - 'src/components/MediaPlayerModal.tsx'
+      - 'src/lib/spatialNav.ts'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/local-learning-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24.12.0'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Run local learning tests
+        run: npm test
+
+      - name: TypeScript check
+        run: npm run lint
+
+      - name: Production web build
+        run: npm run build
