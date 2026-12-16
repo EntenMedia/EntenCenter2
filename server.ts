@@ -28466,7 +28466,8 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
   const collectionsStore = readJsonFileReadonly<CollectionsStore>('collections.json', { users: {} });
   const behaviorStore = readJsonFileReadonly<BehaviorStore>('behavior.json', { users: {} });
   const prefsStore = readJsonFileReadonly<PreferencesStore>('preferences.json', { users: {} });
-  const userPrefs = sanitizePreferences(prefsStore.users[username]);
+  const prefsUserKey = resolveCaseInsensitiveUserKey(prefsStore.users, username) ?? username;
+  const userPrefs = sanitizePreferences(prefsStore.users[prefsUserKey]);
   const assistantToneStyle = normalizeDuckAssistantToneStyle(userPrefs.duckAssistantToneStyle);
   const assistantOpeningWord = normalizeDuckAssistantOpeningWord(userPrefs.duckAssistantOpeningWord);
   const userRatingsMap = getUserRatingsMap(username);
@@ -28909,7 +28910,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
             s.item.kind === 'series' ? 'Serie' : 'Film'
           } | Epoche/Welt: ${s.worldLabel} | Ton: ${s.toneLabel} | Status: ${status}${
             s.item.inWatchlist ? ' | Auf Merkliste' : ''
-          } | Genre: ${s.item.genre} | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
+          }${s.item.collectionMembershipCount ? ` | In ${s.item.collectionMembershipCount} gespeicherten Sammlung(en)` : ''} | Genre: ${s.item.genre} | Stimmungen: ${(s.item.moodTags ?? []).join(', ') || '-'}${
             s.candidateClusters.length > 0
               ? ` | Handlungsmotive: ${s.candidateClusters.join(', ')}`
               : ''
@@ -29076,7 +29077,7 @@ ${candidatesForAi}`;
             continue;
           }
           const scoredEntry = scoredById.get(mediaId);
-          if (!scoredEntry) continue;
+          if (!scoredEntry || scoredEntry.starRating === 0) continue;
           if (scoredEntry.hasProfileContradiction && hasNonContradictoryAlternatives) {
             continue;
           }
@@ -29099,7 +29100,11 @@ ${candidatesForAi}`;
                 return false;
               }
               const watchedProfile = localResult.watchedProfilesByTitle.get(lowerRef);
-              if (watchedProfile && candidateProfile) {
+              if (!watchedProfile || abandonedTitleSet.has(lowerRef)) {
+                strippedIncompatibleRef = true;
+                return false;
+              }
+              if (candidateProfile) {
                 const compat = evaluatePairCompatibility(watchedProfile, candidateProfile);
                 if (!compat.compatible) {
                   strippedIncompatibleRef = true;
