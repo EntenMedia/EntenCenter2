@@ -4098,6 +4098,7 @@ function buildLibraryClientPayload(
     subtitles: item.subtitles,
     totalDurationMinutes: item.totalDurationMinutes,
     watchedMinutes: watch?.watchedMinutes ?? 0,
+    watchedSeconds: watch?.watchedSeconds ?? 0,
     episodesWatchedCount: watch?.episodesWatched ?? 0,
     totalEpisodes: item.totalEpisodes,
     currentEpisode: resolvedSeriesCurrentEpisode,
@@ -19990,6 +19991,8 @@ function assembleServerUserCanonicalDatabase(
       year: cat?.year ?? w.year ?? new Date().getFullYear(),
       coverUrl: cat?.customCoverUrl || cat?.coverUrl || w.coverUrl,
       watchedMinutes: w.watchedMinutes ?? 0,
+      ...(w.watchedSeconds !== undefined ? { watchedSeconds: w.watchedSeconds } : {}),
+      ...(w.positionUpdatedAtMs !== undefined ? { positionUpdatedAtMs: w.positionUpdatedAtMs } : {}),
       episodesWatched: w.episodesWatched ?? 0,
       ...(w.currentSeason !== undefined ? { currentSeason: w.currentSeason } : {}),
       ...(w.currentEpisode !== undefined ? { currentEpisode: w.currentEpisode } : {}),
@@ -25781,6 +25784,8 @@ interface RemoteBridgeWatchRecordPayload {
   year: number;
   coverUrl?: string;
   watchedMinutes: number;
+  watchedSeconds?: number;
+  positionUpdatedAtMs?: number;
   episodesWatched: number;
   currentSeason?: number;
   currentEpisode?: number;
