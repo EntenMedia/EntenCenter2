@@ -1278,9 +1278,18 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
               src={thumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
+              loading={
+                prioritizeImage || eagerImage || recentlyLoadedPosterUrls.has(thumbSrc)
+                  ? 'eager'
+                  : 'lazy'
+              }
               fetchPriority={prioritizeImage ? 'high' : undefined}
               decoding="async"
+              onLoad={(e) => {
+                if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
+                  rememberLoadedPosterUrl(thumbSrc);
+                }
+              }}
               onError={(e) => {
                 if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                   e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -1616,7 +1625,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
             largeDesign3Tv={largeDesign3Tv}
             isDesign4={isDesign4}
             prioritizeImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
-            eagerImage={isTv ? cardIdx < 6 : isAboveFoldMediaRow && cardIdx < 6}
+            eagerImage={isTv ? cardIdx < 6 : cardIdx < 4}
             mode={mode}
             nextUnwatched={nextUnwatched}
             isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -3148,13 +3157,13 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
               setMountedHomeSectionCount((prev) =>
                 Math.min(
                   visibleHomeSections.length,
-                  Math.max(initialAboveFoldSectionCount, prev) + (isTv ? 2 : 4)
+                  Math.max(initialAboveFoldSectionCount, prev) + 2
                 )
               );
             });
           }
         },
-        { rootMargin: isTv ? '480px 0px' : '500px 0px' }
+        { rootMargin: isTv ? '480px 0px' : '900px 0px' }
       );
       observer.observe(sentinel);
       return () => observer.disconnect();
@@ -9962,8 +9971,13 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             src={coverUrl}
                             alt={item.title}
                             referrerPolicy="no-referrer"
-                            loading={idx < (displayInfo.isTv ? 6 : 12) ? 'eager' : 'lazy'}
+                            loading={
+                              idx < (displayInfo.isTv ? 6 : 12) || recentlyLoadedPosterUrls.has(coverUrl)
+                                ? 'eager'
+                                : 'lazy'
+                            }
                             decoding="async"
+                            onLoad={() => rememberLoadedPosterUrl(coverUrl)}
                             onError={(e) => {
                               e.currentTarget.style.display = 'none';
                             }}
