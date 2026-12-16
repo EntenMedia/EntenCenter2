@@ -905,6 +905,7 @@ export interface ContentWatchedItemInput {
   isInProgressSeries: boolean;
   totalEpisodes: number;
   watchedEpisodes: number;
+  playSessionCount?: number;
   lastWatchedAt?: string | null;
   watchedWithoutDate?: boolean;
   isAbandonedEarly?: boolean;
@@ -1195,7 +1196,8 @@ export function buildContentAwareRecommendations(
     const isBingeOrRewatch =
       Boolean(w.isBingeOrRewatch) ||
       (w.kind === 'series' && w.watchedEpisodes >= 5) ||
-      (w.isCompleted && (w.starRating ?? 0) >= 2);
+      (w.isCompleted && (w.starRating ?? 0) >= 2) ||
+      ((w.playSessionCount ?? 0) >= 2 && w.starRating !== 0);
     if (isBingeOrRewatch && w.starRating !== 0) {
       bingedTitles.push(w.title);
     }
