@@ -275,6 +275,7 @@ interface WatchHistoryEntry {
   mediaType: 'movie' | 'series' | 'image' | 'music' | 'video' | 'other';
   genre: string;
   watchedMinutes: number;
+  playSessionCount?: number;
   episodesWatched: number;
   currentSeason?: number;
   currentEpisode?: number;
@@ -9780,6 +9781,10 @@ app.get('/tv-remote', (_req: Request, res: Response) => {
 </html>`);
 });
 
+// Learning limits are enforced against the compact per-user playback profile stored in history.json.
+const LOCAL_LEARNING_MAX_BYTES_PER_USER = 10 * 1024 * 1024;
+const PLAYBACK_SESSION_GAP_MS = 30 * 60 * 1000;
+
 // Update watch state directly on NAS
 app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
@@ -9812,6 +9817,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   let entry = history.watches.find(
     (w) => w.username.trim().toLowerCase() === userKey && w.mediaId === mediaId
   );
+  const previousProgressAt = entry?.updatedAt;
 
   const mediaCoverUrl =
     sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
@@ -10008,12 +10014,34 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
     entry.updatedAt = nowIso;
   }
 
+  const previousProgressAtMs = previousProgressAt ? Date.parse(previousProgressAt) : Number.NaN;
+  const isNewPlaybackSession =
+    !Number.isFinite(previousProgressAtMs) || Date.parse(nowIso) - previousProgressAtMs > PLAYBACK_SESSION_GAP_MS;
+  if (isNewPlaybackSession) {
+    const previousSessionCount = entry.playSessionCount;
+    entry.playSessionCount = Math.min(
+      100000,
+      Math.max(0, Math.floor(previousSessionCount ?? 0)) + 1
+    );
+    const learningProfile = history.watches
+      .filter((watch) =>
+        watch.username.trim().toLowerCase() === userKey &&
+        typeof watch.playSessionCount === 'number' &&
+        watch.playSessionCount > 0
+      )
+      .map((watch) => ({ mediaId: watch.mediaId, playSessionCount: watch.playSessionCount }));
+    if (Buffer.byteLength(JSON.stringify(learningProfile), 'utf8') > LOCAL_LEARNING_MAX_BYTES_PER_USER) {
+      if (previousSessionCount === undefined) delete entry.playSessionCount;
+      else entry.playSessionCount = previousSessionCount;
+    }
+  }
+
   writeJsonAtomic('history.json', history);
   bumpNasSyncRevision('history', username);
   syncUserProfileDataSnapshot(username);
   assembleServerUserCanonicalDatabase(username, { bumpRevision: true });
   recordUserAction(username, {
-    type: 'progress',
+    type: isNewPlaybackSession ? 'play' : 'progress',
     mediaId: media.id,
     mediaKind: media.kind,
     title: media.title,
@@ -28652,6 +28680,7 @@ app.get('/api/nas/recommendations', requireNasAuth, async (req: AuthedRequest, r
       watchedWithoutDate: w.watchedWithoutDate,
       isAbandonedEarly,
       isBingeOrRewatch,
+      playSessionCount: w.playSessionCount ?? 0,
       completionRatio,
     });
   }
