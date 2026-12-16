@@ -9824,6 +9824,14 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   const previousWatchedMinutes = entry?.watchedMinutes;
   const previousSeason = entry?.currentSeason;
   const previousEpisode = entry?.currentEpisode;
+  const previousTargetEpisodeCompleted = Boolean(
+    entry?.episodeWatches?.[
+      formatEpisodeKey(
+        season ?? entry.currentSeason ?? media.defaultSeason ?? 1,
+        episode ?? entry.currentEpisode ?? media.defaultEpisode ?? 1
+      )
+    ]?.completed
+  );
 
   const mediaCoverUrl =
     sanitizeSafeCoverUrl(media.customCoverUrl) ?? sanitizeSafeCoverUrl(media.coverUrl);
@@ -10082,6 +10090,7 @@ app.post('/api/nas/watch-state', requireNasAuth, (req: AuthedRequest, res: Respo
   const calendarEpisode = episode ?? previousEpisode ?? media.defaultEpisode ?? 1;
   const completedSeriesEpisode = Boolean(
     media.kind === 'series' &&
+      !previousTargetEpisodeCompleted &&
       entry.episodeWatches?.[formatEpisodeKey(calendarSeason, calendarEpisode)]?.completed
   );
   const shouldSyncCalendar =
