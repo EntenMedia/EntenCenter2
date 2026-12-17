@@ -1353,18 +1353,14 @@ class MainActivity : ComponentActivity() {
                 val nowUptime = SystemClock.uptimeMillis()
                 val eventAgeMs = nowUptime - event.eventTime
                 if (event.repeatCount > 0) {
-                    if (eventAgeMs > 160L) {
+                    if (eventAgeMs > 140L) {
                         suppressedTvDpadUpMask = suppressedTvDpadUpMask or dpadBit
                         return true
                     }
-                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 48L) {
+                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 36L) {
                         suppressedTvDpadUpMask = suppressedTvDpadUpMask or dpadBit
                         return true
                     }
-                } else if (isDpadDirectional && eventAgeMs > 320L) {
-                    // Drop stale queued directional taps accumulated during heavy frames so focus never overshoots.
-                    suppressedTvDpadUpMask = suppressedTvDpadUpMask or dpadBit
-                    return true
                 }
                 suppressedTvDpadUpMask = suppressedTvDpadUpMask and dpadBit.inv()
                 lastTvDpadKeyCode = event.keyCode

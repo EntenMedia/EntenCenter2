@@ -32,11 +32,13 @@ const throttledEventDecisions = new WeakMap<KeyboardEvent, boolean>();
 
 let passRectCache: WeakMap<HTMLElement, DOMRect> | null = null;
 let passInteractableCache: WeakMap<HTMLElement, boolean> | null = null;
+let passRootDialogsCache: HTMLElement[] | null = null;
 let passClearScheduled = false;
 
 function clearSpatialPassCaches(): void {
   passRectCache = null;
   passInteractableCache = null;
+  passRootDialogsCache = null;
   passClearScheduled = false;
 }
 
@@ -54,7 +56,7 @@ function ensureSpatialPassCaches(): {
 }
 
 /**
- * Throttles held D-Pad / arrow key auto-repeat events while keeping TV response snappy
+ * Throttles held D-Pad / arrow key auto-repeat events while keeping TV single-tap response instant
  * and preventing multi-second event backlogs on Android TV / Google TV WebViews.
  */
 export function shouldThrottleSpatialRepeat(
@@ -67,23 +69,19 @@ export function shouldThrottleSpatialRepeat(
   }
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  const eventDelay = e.timeStamp > 0 && e.timeStamp <= now ? now - e.timeStamp : 0;
   if (!e.repeat) {
-    if (isTv && eventDelay > 320) {
-      throttledEventDecisions.set(e, true);
-      return true;
-    }
     lastRepeatDirection = e.key;
     lastRepeatTimestampMs = now;
     lastTvRemoteActivityMs = now;
     throttledEventDecisions.set(e, false);
     return false;
   }
-  if (eventDelay > (isTv ? 180 : 380)) {
+  const eventDelay = e.timeStamp > 0 && e.timeStamp <= now ? now - e.timeStamp : 0;
+  if (eventDelay > (isTv ? 140 : 380)) {
     throttledEventDecisions.set(e, true);
     return true;
   }
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 48 : 38);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 36 : 38);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     throttledEventDecisions.set(e, true);
     return true;
@@ -285,8 +283,16 @@ export function collectVisibleModalDialogsPruned(root?: HTMLElement | null): HTM
   if (typeof document === 'undefined') return [];
   const start = root ?? document.body;
   if (!start || !start.isConnected) return [];
+  const isDefaultBody = start === document.body;
+  if (isDefaultBody && passRootDialogsCache) {
+    return passRootDialogsCache;
+  }
+  ensureSpatialPassCaches();
   const raw = start.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]');
-  if (raw.length === 0) return [];
+  if (raw.length === 0) {
+    if (isDefaultBody) passRootDialogsCache = [];
+    return [];
+  }
   const dialogs: HTMLElement[] = [];
   for (let i = 0; i < raw.length; i++) {
     const el = raw[i];
@@ -306,6 +312,9 @@ export function collectVisibleModalDialogsPruned(root?: HTMLElement | null): HTM
       continue;
     }
     dialogs.push(el);
+  }
+  if (isDefaultBody) {
+    passRootDialogsCache = dialogs;
   }
   return dialogs;
 }
@@ -1392,6 +1401,7 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
       scrollTarget.closest<HTMLElement>('.overflow-y-auto, nav') ?? dialogEl ?? undefined;
     const cRect = container ? container.getBoundingClientRect() : null;
     const curScrollTop = container ? container.scrollTop : 0;
+    const canScrollY = container ? container.scrollHeight > container.clientHeight : false;
     try {
       target.focus({ preventScroll: true });
     } catch {
@@ -1408,7 +1418,7 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
       } else if (rect.bottom > cRect.bottom - pad) {
         deltaTop = rect.bottom - (cRect.bottom - pad);
       }
-      if (Math.abs(deltaTop) > 1 && container.scrollHeight > container.clientHeight) {
+      if (Math.abs(deltaTop) > 1 && canScrollY) {
         if (scrollBehavior === 'auto') {
           container.scrollTop = Math.max(0, curScrollTop + deltaTop);
         } else {
@@ -1432,31 +1442,32 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
   const hScroller = scrollTarget.closest<HTMLElement>('.overflow-x-auto');
   const homeSection = scrollTarget.closest<HTMLElement>('[data-dp-home-section="true"]');
 
-  // Fast TV path: measure ALL layout metrics BEFORE target.focus() and scroll writes
-  // so changing :focus / :focus-within styles never triggers a forced synchronous reflow.
+  // Fast TV path: perform ALL layout reads first, then batch scroll writes + target.focus()
+  // so neither horizontal/vertical scroll updates nor :focus styles trigger forced synchronous reflows.
   if (isTv) {
     const { overscanX, overscanY } = getCachedTvOverscanPx();
 
     let nextHScrollLeft: number | null = null;
+    let curHScrollLeft = 0;
     if (hScroller) {
       const hPad = Math.max(18, Math.round(overscanX * 0.75));
+      curHScrollLeft = hScroller.scrollLeft;
       if (scrollTarget.offsetParent === hScroller) {
         const left = scrollTarget.offsetLeft;
         const right = left + scrollTarget.offsetWidth;
-        const sl = hScroller.scrollLeft;
         const cw = hScroller.clientWidth;
-        if (left < sl + hPad) {
+        if (left < curHScrollLeft + hPad) {
           nextHScrollLeft = Math.max(0, left - hPad);
-        } else if (right > sl + cw - hPad) {
+        } else if (right > curHScrollLeft + cw - hPad) {
           nextHScrollLeft = right - cw + hPad;
         }
       } else {
         const tRect = scrollTarget.getBoundingClientRect();
         const pRect = hScroller.getBoundingClientRect();
         if (tRect.left < pRect.left + hPad) {
-          nextHScrollLeft = hScroller.scrollLeft + (tRect.left - (pRect.left + hPad));
+          nextHScrollLeft = curHScrollLeft + (tRect.left - (pRect.left + hPad));
         } else if (tRect.right > pRect.right - hPad) {
-          nextHScrollLeft = hScroller.scrollLeft + (tRect.right - (pRect.right - hPad));
+          nextHScrollLeft = curHScrollLeft + (tRect.right - (pRect.right - hPad));
         }
       }
     }
@@ -1464,13 +1475,15 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const inHeader = Boolean(scrollTarget.closest('header[data-app-header="true"]'));
     const inHomeControls = Boolean(scrollTarget.closest('[data-dp-home-controls="true"]'));
     const sameHomeSection = Boolean(homeSection && homeSection === lastTvCenteredSection);
-
-    if (hScroller && nextHScrollLeft !== null && nextHScrollLeft !== hScroller.scrollLeft) {
-      hScroller.scrollLeft = nextHScrollLeft;
-      clearSpatialPassCaches();
-    }
+    const needHScroll = Boolean(
+      hScroller && nextHScrollLeft !== null && nextHScrollLeft !== curHScrollLeft
+    );
 
     if (homeSection && sameHomeSection && lastTvCenteredSectionFitsSafeHeight && !inHeader && !inHomeControls) {
+      if (needHScroll && hScroller && nextHScrollLeft !== null) {
+        hScroller.scrollLeft = nextHScrollLeft;
+        clearSpatialPassCaches();
+      }
       try {
         target.focus({ preventScroll: true });
       } catch {
@@ -1479,11 +1492,12 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
       return;
     }
 
+    // Measure ALL vertical metrics BEFORE writing hScroller.scrollLeft or window.scrollTo
     const winScrollY = window.scrollY;
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
     const safeVerticalPad = Math.max(24, overscanY * 2 + 12);
     const safeHeight = Math.max(120, vh - safeVerticalPad);
-    const homeSecRect = homeSection ? homeSection.getBoundingClientRect() : null;
+    const homeSecRect = !inHeader && !inHomeControls && homeSection ? homeSection.getBoundingClientRect() : null;
     const homeSecHeight = homeSecRect ? homeSecRect.height : 0;
     const homeSecAbsTop = homeSecRect ? homeSecRect.top + winScrollY : 0;
     const targetRect =
@@ -1491,91 +1505,81 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         ? scrollTarget.getBoundingClientRect()
         : null;
 
+    let nextWinScrollY: number | null = null;
     if (inHeader || inHomeControls) {
-      try {
-        target.focus({ preventScroll: true });
-      } catch {
-        target.focus();
-      }
       if (winScrollY > 0) {
-        window.scrollTo(0, 0);
-        clearSpatialPassCaches();
+        nextWinScrollY = 0;
       }
       lastTvCenteredSection = null;
       lastTvCenteredSectionFitsSafeHeight = false;
-      return;
-    }
-
-    const scrollTargetIntoVerticalSafeZone = (rect: DOMRect) => {
-      const topSafe = Math.max(18, overscanY + 14);
-      const bottomSafe = vh - Math.max(18, overscanY + 14);
-      let deltaY = 0;
-      if (rect.top < topSafe) {
-        deltaY = rect.top - topSafe;
-      } else if (rect.bottom > bottomSafe) {
-        const pushDown = rect.bottom - bottomSafe;
-        const maxSafe = Math.max(0, rect.top - topSafe);
-        deltaY =
-          rect.height > bottomSafe - topSafe ? rect.top - topSafe : Math.min(pushDown, maxSafe);
-      }
-      if (Math.abs(deltaY) > 2) {
-        const nextY = Math.max(0, Math.round(winScrollY + deltaY));
-        window.scrollTo(0, nextY);
-        clearSpatialPassCaches();
-      }
-    };
-
-    if (homeSection) {
-      const fitsSafe = homeSecHeight <= safeHeight + 8;
-      if (sameHomeSection) {
-        if (!fitsSafe && targetRect) {
-          scrollTargetIntoVerticalSafeZone(targetRect);
+    } else {
+      const computeVerticalSafeScrollY = (rect: DOMRect): number | null => {
+        const topSafe = Math.max(18, overscanY + 14);
+        const bottomSafe = vh - Math.max(18, overscanY + 14);
+        let deltaY = 0;
+        if (rect.top < topSafe) {
+          deltaY = rect.top - topSafe;
+        } else if (rect.bottom > bottomSafe) {
+          const pushDown = rect.bottom - bottomSafe;
+          const maxSafe = Math.max(0, rect.top - topSafe);
+          deltaY =
+            rect.height > bottomSafe - topSafe ? rect.top - topSafe : Math.min(pushDown, maxSafe);
         }
-        try {
-          target.focus({ preventScroll: true });
-        } catch {
-          target.focus();
+        if (Math.abs(deltaY) > 2) {
+          return Math.max(0, Math.round(winScrollY + deltaY));
         }
+        return null;
+      };
+
+      if (homeSection) {
+        const fitsSafe = homeSecHeight <= safeHeight + 8;
+        if (sameHomeSection) {
+          if (!fitsSafe && targetRect) {
+            nextWinScrollY = computeVerticalSafeScrollY(targetRect);
+          }
+        } else if (
+          homeSecAbsTop <= safeHeight * 0.45 &&
+          homeSecAbsTop + homeSecHeight <= vh - overscanY - 6
+        ) {
+          if (winScrollY > 0) {
+            nextWinScrollY = 0;
+          }
+        } else if (fitsSafe) {
+          const targetScrollY = Math.max(
+            0,
+            Math.round(homeSecAbsTop + (homeSecHeight - vh) * 0.5)
+          );
+          if (Math.abs(targetScrollY - winScrollY) > 4) {
+            nextWinScrollY = targetScrollY;
+          }
+        } else if (targetRect) {
+          nextWinScrollY = computeVerticalSafeScrollY(targetRect);
+        }
+        lastTvCenteredSection = homeSection;
         lastTvCenteredSectionFitsSafeHeight = fitsSafe;
-        return;
-      }
-
-      if (homeSecAbsTop <= safeHeight * 0.45 && homeSecAbsTop + homeSecHeight <= vh - overscanY - 6) {
-        if (winScrollY > 0) {
-          window.scrollTo(0, 0);
-          clearSpatialPassCaches();
+      } else {
+        lastTvCenteredSection = null;
+        lastTvCenteredSectionFitsSafeHeight = false;
+        if (targetRect) {
+          nextWinScrollY = computeVerticalSafeScrollY(targetRect);
         }
-      } else if (fitsSafe) {
-        const targetScrollY = Math.max(
-          0,
-          Math.round(homeSecAbsTop + (homeSecHeight - vh) * 0.5)
-        );
-        if (Math.abs(targetScrollY - winScrollY) > 4) {
-          window.scrollTo(0, targetScrollY);
-          clearSpatialPassCaches();
-        }
-      } else if (targetRect) {
-        scrollTargetIntoVerticalSafeZone(targetRect);
       }
-      try {
-        target.focus({ preventScroll: true });
-      } catch {
-        target.focus();
-      }
-      lastTvCenteredSection = homeSection;
-      lastTvCenteredSectionFitsSafeHeight = fitsSafe;
-      return;
     }
 
+    // Batch all DOM writes cleanly together
+    if (needHScroll && hScroller && nextHScrollLeft !== null) {
+      hScroller.scrollLeft = nextHScrollLeft;
+    }
+    if (nextWinScrollY !== null && nextWinScrollY !== winScrollY) {
+      window.scrollTo(0, nextWinScrollY);
+    }
+    if (needHScroll || (nextWinScrollY !== null && nextWinScrollY !== winScrollY)) {
+      clearSpatialPassCaches();
+    }
     try {
       target.focus({ preventScroll: true });
     } catch {
       target.focus();
-    }
-    lastTvCenteredSection = null;
-    lastTvCenteredSectionFitsSafeHeight = false;
-    if (targetRect) {
-      scrollTargetIntoVerticalSafeZone(targetRect);
     }
     return;
   }

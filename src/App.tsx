@@ -656,7 +656,7 @@ function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
   tvSidebarFocusPreloadTimer = window.setTimeout(() => {
     tvSidebarFocusPreloadTimer = null;
     preloadSectionChunk(sectionId);
-  }, 160);
+  }, 420);
 }
 
 const ViewLoadingFallback: React.FC = () => (
@@ -4883,11 +4883,15 @@ export default function App() {
           bridgeEnrichInFlightRef.current = true;
           void (async () => {
             try {
+              const isTvEnrich = document.documentElement.dataset.isTv === 'true';
+              // Kurz warten, damit sichtbare Startseiten-Cover zuerst ohne Bandbreitenkonkurrenz laden
+              await new Promise((resolve) => window.setTimeout(resolve, isTvEnrich ? 2000 : 1200));
               let workingCatalog = sourceItems;
+              let pendingDecorated: NasMediaItem[] | null = null;
+              let lastBatchDirty = false;
               for (let batchIdx = 0; batchIdx < 12; batchIdx++) {
                 if (batterySaverPauseSyncRef.current) break;
                 if (document.documentElement.dataset.fullscreenPlayer === 'true') break;
-                const isTvEnrich = document.documentElement.dataset.isTv === 'true';
                 if (isTvEnrich) {
                   let waitedMs = 0;
                   while (isTvRemoteBusy(9000) && waitedMs < 24000) {
@@ -4909,14 +4913,22 @@ export default function App() {
                   }
                 }
                 const res = await enrichNasCatalogFromInternet(workingCatalog, 24);
+                const isDoneAfterBatch =
+                  res.enrichedCount === 0 || res.remainingCount === 0 || batchIdx === 11;
                 if (res.enrichedCount > 0) {
                   workingCatalog = groupAndNormalizeNasCatalog(res.items).items;
                   const cleanEnriched = stripEphemeralMediaUrlForCatalog(workingCatalog);
-                  saveLocalBridgeCatalog(cleanEnriched);
-                  const decorated = decorateBridgeItems(cleanEnriched);
-                  setLibraryItems(decorated);
-                  setNasCatalogCount(decorated.length);
-                  if (bridgeTargetForLoad && (res.remainingCount === 0 || batchIdx % 2 === 1)) {
+                  lastBatchDirty = true;
+                  pendingDecorated = decorateBridgeItems(cleanEnriched);
+                  // Batch 0 sofort sichtbar machen, danach nur noch alle 3 Batches oder beim Abschluss aktualisieren
+                  if (batchIdx === 0 || batchIdx % 3 === 2 || isDoneAfterBatch) {
+                    saveLocalBridgeCatalog(cleanEnriched);
+                    setLibraryItems(pendingDecorated);
+                    setNasCatalogCount(pendingDecorated.length);
+                    pendingDecorated = null;
+                    lastBatchDirty = false;
+                  }
+                  if (bridgeTargetForLoad && (isDoneAfterBatch || batchIdx % 3 === 2)) {
                     void writeFileToNasBridge({
                       ...bridgeTargetForLoad,
                       targetPath: `${backendRootPath.replace(/\/+$/, '')}/config/catalog.json`,
@@ -4925,10 +4937,15 @@ export default function App() {
                     }).catch(() => null);
                   }
                 }
-                if (res.enrichedCount === 0 || res.remainingCount === 0) {
+                if (isDoneAfterBatch) {
                   break;
                 }
                 await new Promise((resolve) => window.setTimeout(resolve, isTvEnrich ? 1100 : 250));
+              }
+              if (lastBatchDirty && pendingDecorated) {
+                saveLocalBridgeCatalog(stripEphemeralMediaUrlForCatalog(workingCatalog));
+                setLibraryItems(pendingDecorated);
+                setNasCatalogCount(pendingDecorated.length);
               }
             } catch {
               // Fehler still tolerieren
@@ -7404,12 +7421,17 @@ export default function App() {
         if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(6000)) {
           return;
         }
-        void fetchMissedBridgeRelayEvents();
+        const bridgeWsOpen = bridgeSyncWsRef.current?.readyState === WebSocket.OPEN;
+        if (!bridgeWsOpen) {
+          void fetchMissedBridgeRelayEvents();
+        }
+        const syncReconcileMinGapMs = bridgeWsOpen ? 180000 : 45000;
         void probeBridgeStatusOnce(true).then((online) => {
           if (
             online &&
             !disposedBridge &&
-            document.documentElement.dataset.fullscreenPlayer !== 'true'
+            document.documentElement.dataset.fullscreenPlayer !== 'true' &&
+            Date.now() - lastBridgeRemoteSyncAtRef.current >= syncReconcileMinGapMs
           ) {
             void syncBridgeCatalogAndHistoryFromRemote(false);
           }
@@ -8795,15 +8817,30 @@ export default function App() {
     if (isNativeAndroidShell() && !effectiveTarget) {
       return;
     }
-    const timerId = window.setInterval(() => {
-      if (document.visibilityState !== 'hidden' && !fallbackSyncBusy) {
-        if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
-        if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) return;
-        void handleSyncFallbackBufferToNas(true);
-      }
-    }, 10000);
+    let cancelled = false;
+    let attempt = 0;
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delayMs = Math.min(60000, 10000 * Math.pow(2, attempt));
+      attempt = Math.min(attempt + 1, 3);
+      timerId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (
+          document.visibilityState !== 'hidden' &&
+          !fallbackSyncBusy &&
+          document.documentElement.dataset.fullscreenPlayer !== 'true' &&
+          !(document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000))
+        ) {
+          void handleSyncFallbackBufferToNas(true);
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
     return () => {
-      window.clearInterval(timerId);
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
     };
   }, [
     batterySaverStatus.pauseBackgroundSync,
@@ -10454,6 +10491,7 @@ export default function App() {
   useEffect(() => {
     if (!token || isLocalFallbackToken(token)) return;
     const sendPresence = () => {
+      if (document.visibilityState === 'hidden') return;
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         wsRef.current.send(
           JSON.stringify({
@@ -10465,8 +10503,9 @@ export default function App() {
     };
     sendPresence();
     if (!activePlayerItem) return;
-    const presenceIntervalMs = displayInfo.isTv ? 30000 : 10000;
+    const presenceIntervalMs = displayInfo.isTv ? 45000 : 20000;
     const timer = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
       if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) return;
       sendPresence();
     }, presenceIntervalMs);

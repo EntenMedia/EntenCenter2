@@ -4579,14 +4579,35 @@ export async function hydrateLocalBridgeCatalogFromIndexedDb(): Promise<NasMedia
 }
 
 let lastSavedBridgeCatalogJson: string | null = null;
+let lastSavedBridgeCatalogRef: NasMediaItem[] | null = null;
+let hasHydratedBridgeCatalogCache = false;
+let bridgeCatalogStorageListenerBound = false;
 let cachedBridgeCatalogEntry: { raw: string; items: NasMediaItem[] } | null = null;
+
+function ensureBridgeCatalogStorageListener(): void {
+  if (bridgeCatalogStorageListenerBound || typeof window === 'undefined') return;
+  bridgeCatalogStorageListenerBound = true;
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === LOCAL_BRIDGE_CATALOG_KEY || ev.key === null) {
+      hasHydratedBridgeCatalogCache = false;
+      cachedBridgeCatalogEntry = null;
+      lastSavedBridgeCatalogJson = null;
+      lastSavedBridgeCatalogRef = null;
+    }
+  });
+}
 
 export function readLocalBridgeCatalog(): NasMediaItem[] {
   if (typeof window === 'undefined') return [];
+  ensureBridgeCatalogStorageListener();
+  if (hasHydratedBridgeCatalogCache && cachedBridgeCatalogEntry) {
+    return cachedBridgeCatalogEntry.items;
+  }
   try {
     const raw = window.localStorage.getItem(LOCAL_BRIDGE_CATALOG_KEY);
+    hasHydratedBridgeCatalogCache = true;
     if (!raw) {
-      cachedBridgeCatalogEntry = null;
+      cachedBridgeCatalogEntry = { raw: '', items: [] };
       return [];
     }
     if (cachedBridgeCatalogEntry && cachedBridgeCatalogEntry.raw === raw) {
@@ -4595,6 +4616,7 @@ export function readLocalBridgeCatalog(): NasMediaItem[] {
     const parsed = JSON.parse(raw) as NasMediaItem[];
     const clean = Array.isArray(parsed) ? stripEphemeralMediaUrlForCatalog(parsed) : [];
     cachedBridgeCatalogEntry = { raw, items: clean };
+    lastSavedBridgeCatalogJson = raw;
     return clean;
   } catch {
     return [];
@@ -4603,9 +4625,18 @@ export function readLocalBridgeCatalog(): NasMediaItem[] {
 
 export function saveLocalBridgeCatalog(items: NasMediaItem[]): void {
   if (typeof window === 'undefined') return;
+  ensureBridgeCatalogStorageListener();
+  if (hasHydratedBridgeCatalogCache && items === lastSavedBridgeCatalogRef) {
+    return;
+  }
   const cleanItems = stripEphemeralMediaUrlForCatalog(items);
   const serialized = JSON.stringify(cleanItems);
+  hasHydratedBridgeCatalogCache = true;
+  lastSavedBridgeCatalogRef = items;
   if (serialized === lastSavedBridgeCatalogJson) {
+    if (!cachedBridgeCatalogEntry) {
+      cachedBridgeCatalogEntry = { raw: serialized, items: cleanItems };
+    }
     return;
   }
   lastSavedBridgeCatalogJson = serialized;

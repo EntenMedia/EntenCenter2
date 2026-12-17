@@ -2620,13 +2620,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     if (nativeShell && !targetUrl) {
       return;
     }
-    const intervalId = window.setInterval(() => {
-      if (document.visibilityState !== 'hidden' && !wizardSyncing) {
-        void handleWizardTestAndTransfer(true);
-      }
-    }, 8000);
+    let cancelled = false;
+    let attempt = 0;
+    let timeoutId: number | null = null;
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const delayMs = Math.min(60000, 8000 * Math.pow(2, attempt));
+      attempt = Math.min(attempt + 1, 3);
+      timeoutId = window.setTimeout(() => {
+        if (cancelled) return;
+        if (document.visibilityState !== 'hidden' && !wizardSyncing) {
+          void handleWizardTestAndTransfer(true);
+        }
+        scheduleNext();
+      }, delayMs);
+    };
+    scheduleNext();
     return () => {
-      window.clearInterval(intervalId);
+      cancelled = true;
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
     };
   }, [
     batterySaver.pauseBackgroundSync,

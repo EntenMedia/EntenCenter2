@@ -390,6 +390,63 @@ function formatSleepCountdown(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
+const SleepTimerCountdownText = React.memo(function SleepTimerCountdownText({
+  mode,
+  endMs,
+  targetLabel,
+  variant,
+}: {
+  mode: SleepTimerMode;
+  endMs: number | null;
+  targetLabel: string | null;
+  variant: 'pill' | 'tile' | 'sheet';
+}) {
+  const computeRem = useCallback((): number => {
+    if (endMs) return Math.max(0, Math.ceil((endMs - Date.now()) / 1000));
+    if (mode !== 'off' && mode !== 'end_of_item' && mode !== 'clock') {
+      return Number(mode) * 60;
+    }
+    return 0;
+  }, [endMs, mode]);
+
+  const [remSec, setRemSec] = useState<number>(computeRem);
+
+  useEffect(() => {
+    setRemSec(computeRem());
+    if (!endMs || (variant !== 'sheet' && mode === 'clock' && Boolean(targetLabel))) {
+      return;
+    }
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      setRemSec(Math.max(0, Math.ceil((endMs - Date.now()) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [computeRem, endMs, mode, targetLabel, variant]);
+
+  if (variant === 'pill') {
+    if (mode === 'end_of_item') return <>Ende</>;
+    if (mode === 'clock' && targetLabel) return <>{targetLabel}</>;
+    return <>{formatSleepCountdown(remSec)}</>;
+  }
+  if (variant === 'tile') {
+    if (mode === 'off') return <>Aus</>;
+    if (mode === 'end_of_item') return <>Bis Ende</>;
+    if (mode === 'clock' && targetLabel) return <>Bis {targetLabel}</>;
+    return <>{formatSleepCountdown(remSec)}</>;
+  }
+  if (mode === 'off') return <>Sleep-Timer deaktiviert</>;
+  if (mode === 'end_of_item') return <>Stoppt automatisch nach Ende des aktuellen Titels</>;
+  if (mode === 'clock' && targetLabel) {
+    return <>Stoppt um {targetLabel} Uhr (noch {formatSleepCountdown(remSec)})</>;
+  }
+  return (
+    <>
+      Wiedergabe pausiert in {formatSleepCountdown(remSec)}
+      {targetLabel ? ` (um ${targetLabel} Uhr)` : ''}
+    </>
+  );
+});
+
 function formatClockHHMM(date: Date): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
@@ -896,7 +953,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const sleepTimerModeRef = useRef<SleepTimerMode>('off');
   sleepTimerModeRef.current = sleepTimerMode;
   const [sleepTimerEndMs, setSleepTimerEndMs] = useState<number | null>(null);
-  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
   const [sleepTargetTimeLabel, setSleepTargetTimeLabel] = useState<string | null>(null);
   const [sleepClockInput, setSleepClockInput] = useState<string>(() => getDefaultSleepClockString(30));
   const [sleepTurnOffLights, setSleepTurnOffLights] = useState<boolean>(false);
@@ -5070,13 +5126,11 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     setSleepTimerMode(mode);
     if (mode === 'off' || mode === 'end_of_item') {
       setSleepTimerEndMs(null);
-      setSleepRemainingSec(null);
       setSleepTargetTimeLabel(null);
     } else if (mode !== 'clock') {
       const mins = Number(mode);
       const endMs = Date.now() + mins * 60_000;
       setSleepTimerEndMs(endMs);
-      setSleepRemainingSec(mins * 60);
       setSleepTargetTimeLabel(formatClockHHMM(new Date(endMs)));
     }
   }, []);
@@ -5101,12 +5155,10 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       target.setDate(target.getDate() + 1);
     }
     const endMs = target.getTime();
-    const remSec = Math.max(1, Math.ceil((endMs - now.getTime()) / 1000));
     setSleepClockInput(formatted);
     setSleepTimerMode('clock');
     setSleepTargetTimeLabel(formatted);
     setSleepTimerEndMs(endMs);
-    setSleepRemainingSec(remSec);
   }, []);
 
   const cycleSleepTimerQuick = useCallback(() => {
@@ -5118,7 +5170,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   const executeSleepTimerExpiry = useCallback(() => {
     setSleepTimerMode('off');
     setSleepTimerEndMs(null);
-    setSleepRemainingSec(null);
     setSleepTargetTimeLabel(null);
     pauseAllInternalPlayback();
     if (sleepTurnOffLights) {
@@ -5127,20 +5178,28 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   }, [pauseAllInternalPlayback, sleepTurnOffLights, onTurnOffSmartHomeLights]);
 
   useEffect(() => {
-    if (!sleepTimerEndMs) {
-      setSleepRemainingSec(null);
-      return;
-    }
-    const tick = () => {
-      const remSec = Math.max(0, Math.ceil((sleepTimerEndMs - Date.now()) / 1000));
-      setSleepRemainingSec(remSec);
-      if (remSec <= 0) {
+    if (!sleepTimerEndMs) return;
+    let timeoutId: number | null = null;
+    const armOrExpire = () => {
+      const remainingMs = sleepTimerEndMs - Date.now();
+      if (remainingMs <= 0) {
         executeSleepTimerExpiry();
+        return;
+      }
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      timeoutId = window.setTimeout(armOrExpire, Math.min(remainingMs, 60_000));
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        armOrExpire();
       }
     };
-    tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
+    armOrExpire();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [sleepTimerEndMs, executeSleepTimerExpiry]);
 
   handleNaturalItemEndRef.current = async () => {
@@ -5355,11 +5414,16 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
   useEffect(() => {
     if (!onMiniPlayerStateChange) return;
     lastMiniExportSecRef.current = elapsedActiveSec;
+    const computedSleepRemainingSec = sleepTimerEndMs
+      ? Math.max(0, Math.ceil((sleepTimerEndMs - Date.now()) / 1000))
+      : sleepTimerMode !== 'off' && sleepTimerMode !== 'end_of_item' && sleepTimerMode !== 'clock'
+        ? Number(sleepTimerMode) * 60
+        : null;
     onMiniPlayerStateChange({
       isPlaying,
       currentSec: elapsedActiveSec,
       durationSec: totalActiveSec,
-      sleepRemainingSec,
+      sleepRemainingSec: computedSleepRemainingSec,
       sleepMode: sleepTimerMode,
       sleepTargetTimeLabel,
     });
@@ -5370,7 +5434,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     isPlaying,
     miniExportSecBucket,
     totalActiveSec,
-    sleepRemainingSec,
+    sleepTimerEndMs,
     sleepTimerMode,
     sleepTargetTimeLabel,
   ]);
@@ -5992,7 +6056,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     if (!replayGainEnabled || !targetEl || !isPlaying || isLocalStoppedForCast || nativeVideoActive) {
       return;
     }
-    const intervalMs = activeSheet === 'equalizer' ? 600 : 2000;
+    const intervalMs =
+      activeSheet === 'equalizer'
+        ? 1200
+        : deviceMode === 'tv'
+          ? 5000
+          : 3500;
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'hidden') return;
       syncSnapshot();
@@ -6002,6 +6071,7 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     };
   }, [
     activeSheet,
+    deviceMode,
     isUploadedAudio,
     isUploadedVideo,
     isPlaying,
@@ -6928,13 +6998,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                 <span>Sleep-Timer</span>
                 {sleepTimerMode !== 'off' && (
                   <span className="font-mono text-[10px] tabular-nums">
-                    {sleepTimerMode === 'end_of_item'
-                      ? 'Ende'
-                      : sleepTimerMode === 'clock' && sleepTargetTimeLabel
-                        ? sleepTargetTimeLabel
-                        : formatSleepCountdown(
-                            sleepRemainingSec ?? Number(sleepTimerMode) * 60
-                          )}
+                    <SleepTimerCountdownText
+                      mode={sleepTimerMode}
+                      endMs={sleepTimerEndMs}
+                      targetLabel={sleepTargetTimeLabel}
+                      variant="pill"
+                    />
                   </span>
                 )}
               </>
@@ -9017,15 +9086,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                       <div className="min-w-0">
                         <p className="text-xs font-semibold text-white truncate">Sleep-Timer</p>
                         <p className="text-[11px] text-slate-400 truncate tabular-nums">
-                          {sleepTimerMode === 'off'
-                            ? 'Aus'
-                            : sleepTimerMode === 'end_of_item'
-                              ? 'Bis Ende'
-                              : sleepTimerMode === 'clock' && sleepTargetTimeLabel
-                                ? `Bis ${sleepTargetTimeLabel}`
-                                : formatSleepCountdown(
-                                    sleepRemainingSec ?? Number(sleepTimerMode) * 60
-                                  )}
+                          <SleepTimerCountdownText
+                            mode={sleepTimerMode}
+                            endMs={sleepTimerEndMs}
+                            targetLabel={sleepTargetTimeLabel}
+                            variant="tile"
+                          />
                         </p>
                       </div>
                     </button>
@@ -9554,13 +9620,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
                     <div className="flex items-center gap-2 text-xs">
                       <Moon className="w-4 h-4 text-indigo-300 shrink-0" />
                       <span className="font-semibold text-white">
-                        {sleepTimerMode === 'off'
-                          ? 'Sleep-Timer deaktiviert'
-                          : sleepTimerMode === 'end_of_item'
-                            ? 'Stoppt automatisch nach Ende des aktuellen Titels'
-                            : sleepTimerMode === 'clock' && sleepTargetTimeLabel
-                              ? `Stoppt um ${sleepTargetTimeLabel} Uhr (noch ${formatSleepCountdown(sleepRemainingSec ?? 0)})`
-                              : `Wiedergabe pausiert in ${formatSleepCountdown(sleepRemainingSec ?? Number(sleepTimerMode) * 60)}${sleepTargetTimeLabel ? ` (um ${sleepTargetTimeLabel} Uhr)` : ''}`}
+                        <SleepTimerCountdownText
+                          mode={sleepTimerMode}
+                          endMs={sleepTimerEndMs}
+                          targetLabel={sleepTargetTimeLabel}
+                          variant="sheet"
+                        />
                       </span>
                     </div>
                   </div>

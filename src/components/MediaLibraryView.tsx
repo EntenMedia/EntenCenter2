@@ -1478,12 +1478,17 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
   }) => {
     const [rowLimit, setRowLimit] = useState<number>(() => initialLimit);
     const expandRafRef = useRef<number | null>(null);
+    const expandTimerRef = useRef<number | null>(null);
 
     useEffect(() => {
       return () => {
         if (expandRafRef.current !== null) {
           window.cancelAnimationFrame(expandRafRef.current);
           expandRafRef.current = null;
+        }
+        if (expandTimerRef.current !== null) {
+          window.clearTimeout(expandTimerRef.current);
+          expandTimerRef.current = null;
         }
       };
     }, []);
@@ -1522,14 +1527,29 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
           if (sib.tagName === 'ARTICLE') remaining++;
           sib = sib.nextElementSibling;
         }
-        if (remaining < 3 && expandRafRef.current === null) {
+        if (remaining < 3) {
           const nextLimit = visibleRowItems.length + 6;
-          expandRafRef.current = window.requestAnimationFrame(() => {
-            expandRafRef.current = null;
-            startTransition(() => {
-              expandLocalRowLimit(nextLimit);
-            });
-          });
+          if (expandTimerRef.current !== null) {
+            window.clearTimeout(expandTimerRef.current);
+            expandTimerRef.current = null;
+          }
+          if (remaining === 0) {
+            if (expandRafRef.current === null) {
+              expandRafRef.current = window.requestAnimationFrame(() => {
+                expandRafRef.current = null;
+                startTransition(() => {
+                  expandLocalRowLimit(nextLimit);
+                });
+              });
+            }
+          } else if (expandRafRef.current === null) {
+            expandTimerRef.current = window.setTimeout(() => {
+              expandTimerRef.current = null;
+              startTransition(() => {
+                expandLocalRowLimit(nextLimit);
+              });
+            }, 120);
+          }
         }
       },
       [isTv, visibleRowItems.length, row.rowItems.length, expandLocalRowLimit]
@@ -3825,6 +3845,21 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     stop: () => void;
     abort?: () => void;
   } | null>(null);
+  const tvGridExpandTimerRef = useRef<number | null>(null);
+  const tvGridExpandRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (tvGridExpandTimerRef.current !== null) {
+        window.clearTimeout(tvGridExpandTimerRef.current);
+        tvGridExpandTimerRef.current = null;
+      }
+      if (tvGridExpandRafRef.current !== null) {
+        window.cancelAnimationFrame(tvGridExpandRafRef.current);
+        tvGridExpandRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (homeResetSignal > 0 && homeResetSignal !== lastObservedHomeResetSignal) {
@@ -4617,6 +4652,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       return allDialogs[allDialogs.length - 1];
     };
 
+    let homeSectionExpandTimerRef: number | null = null;
+    let homeSectionExpandRafRef: number | null = null;
+
     const handleGlobalDpadKeyDown = (e: KeyboardEvent): boolean => {
       if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return false;
 
@@ -4703,9 +4741,23 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               if (remainingSections < 3) {
                 const neededMin =
                   mountedHomeSectionCountRef.current + (3 - remainingSections);
-                window.requestAnimationFrame(() => {
-                  ensureHomeSectionsMountedRef.current?.(neededMin);
-                });
+                if (homeSectionExpandTimerRef !== null) {
+                  window.clearTimeout(homeSectionExpandTimerRef);
+                  homeSectionExpandTimerRef = null;
+                }
+                if (remainingSections === 0) {
+                  if (homeSectionExpandRafRef === null) {
+                    homeSectionExpandRafRef = window.requestAnimationFrame(() => {
+                      homeSectionExpandRafRef = null;
+                      ensureHomeSectionsMountedRef.current?.(neededMin);
+                    });
+                  }
+                } else if (homeSectionExpandRafRef === null) {
+                  homeSectionExpandTimerRef = window.setTimeout(() => {
+                    homeSectionExpandTimerRef = null;
+                    ensureHomeSectionsMountedRef.current?.(neededMin);
+                  }, 120);
+                }
               }
             }
           }
@@ -4780,6 +4832,14 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
     };
     win.__entencenterHandleLibraryDpad = handleGlobalDpadKeyDown;
     return () => {
+      if (homeSectionExpandTimerRef !== null) {
+        window.clearTimeout(homeSectionExpandTimerRef);
+        homeSectionExpandTimerRef = null;
+      }
+      if (homeSectionExpandRafRef !== null) {
+        window.cancelAnimationFrame(homeSectionExpandRafRef);
+        homeSectionExpandRafRef = null;
+      }
       if (win.__entencenterHandleLibraryDpad === handleGlobalDpadKeyDown) {
         delete win.__entencenterHandleLibraryDpad;
       }
@@ -9830,13 +9890,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         sib = sib.nextElementSibling;
                       }
                       if (remaining < 8) {
-                        window.requestAnimationFrame(() => {
-                          startTransition(() => {
-                            setCategoryGridLimit((prev) =>
-                              Math.min(design5FilteredCategoryItems.length, prev + 12)
-                            );
-                          });
-                        });
+                        const maxLen = design5FilteredCategoryItems.length;
+                        if (tvGridExpandTimerRef.current !== null) {
+                          window.clearTimeout(tvGridExpandTimerRef.current);
+                          tvGridExpandTimerRef.current = null;
+                        }
+                        if (remaining <= 1) {
+                          if (tvGridExpandRafRef.current === null) {
+                            tvGridExpandRafRef.current = window.requestAnimationFrame(() => {
+                              tvGridExpandRafRef.current = null;
+                              startTransition(() => {
+                                setCategoryGridLimit((prev) => Math.min(maxLen, prev + 12));
+                              });
+                            });
+                          }
+                        } else if (tvGridExpandRafRef.current === null) {
+                          tvGridExpandTimerRef.current = window.setTimeout(() => {
+                            tvGridExpandTimerRef.current = null;
+                            startTransition(() => {
+                              setCategoryGridLimit((prev) => Math.min(maxLen, prev + 12));
+                            });
+                          }, 120);
+                        }
                       }
                     }}
                     className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4"
@@ -11097,13 +11172,28 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       sib = sib.nextElementSibling;
                     }
                     if (remaining < 8) {
-                      window.requestAnimationFrame(() => {
-                        startTransition(() => {
-                          setCategoryGridLimit((prev) =>
-                            Math.min(displayedCategoryItems.length, prev + 12)
-                          );
-                        });
-                      });
+                      const maxLen = displayedCategoryItems.length;
+                      if (tvGridExpandTimerRef.current !== null) {
+                        window.clearTimeout(tvGridExpandTimerRef.current);
+                        tvGridExpandTimerRef.current = null;
+                      }
+                      if (remaining <= 1) {
+                        if (tvGridExpandRafRef.current === null) {
+                          tvGridExpandRafRef.current = window.requestAnimationFrame(() => {
+                            tvGridExpandRafRef.current = null;
+                            startTransition(() => {
+                              setCategoryGridLimit((prev) => Math.min(maxLen, prev + 12));
+                            });
+                          });
+                        }
+                      } else if (tvGridExpandRafRef.current === null) {
+                        tvGridExpandTimerRef.current = window.setTimeout(() => {
+                          tvGridExpandTimerRef.current = null;
+                          startTransition(() => {
+                            setCategoryGridLimit((prev) => Math.min(maxLen, prev + 12));
+                          });
+                        }, 120);
+                      }
                     }
                   }}
                   className={`relative grid grid-cols-1 min-[420px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-4 ${
