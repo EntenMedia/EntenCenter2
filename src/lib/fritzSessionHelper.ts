@@ -127,7 +127,6 @@ import {
   getNasBaseUrl,
   isNativeAndroidShell,
   nasFetch,
-  normalizeNasBaseUrl,
   resolveNasUrl,
   sanitizeNasPortForProtocol,
   testUniversalNasConnection,

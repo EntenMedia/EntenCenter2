@@ -58,7 +58,6 @@ import type {
   GoogleTvDeviceRecord,
   HouseholdDevicePresence,
   Http400DiagnosticDetail,
-  MediaStarRating,
   NasBrowseTreeResult,
   NasConnectionProfile,
   NasConnectionScope,
@@ -4500,12 +4499,6 @@ function mergeAndSortCategoryGroups(
 
 function countCategoryGroupTitles(groups: NasAddedCategoryGroupRecord[]): number {
   return groups.reduce((sum, g) => sum + (g.items?.length ?? g.titles?.length ?? 0), 0);
-}
-
-function buildCategoryGroupsForItems(
-  items: NasLibraryRecord[]
-): NasAddedCategoryGroupRecord[] {
-  return mergeAndSortCategoryGroups([], items);
 }
 
 function consolidateUnreadDuckNasAlertsForUser(
@@ -9375,7 +9368,6 @@ app.get('/api/subtitles/search', requireNasAuth, async (req: AuthedRequest, res:
   const tmdbId = Number(req.query.tmdbId || 0);
   const season = Number(req.query.season || 0);
   const episode = Number(req.query.episode || 0);
-  const rawQuery = typeof req.query.query === 'string' ? req.query.query.trim().slice(0, 120) : '';
   const lang = typeof req.query.lang === 'string' ? req.query.lang.trim().toLowerCase().slice(0, 10) : 'de';
 
   const results: Array<{
@@ -12334,10 +12326,6 @@ function isNasMetadataIncompleteForTmdb(
     needsGermanVerification ||
     needsEpisodePlots
   );
-}
-
-function titlesShareSignificantToken(a: string, b: string, queryYear?: number, candYear?: number): boolean {
-  return scoreServerTitleCandidateMatch(a, b, undefined, queryYear, candYear) >= 35;
 }
 
 interface ServerEpisodeLookupMeta {
@@ -16790,8 +16778,6 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
 
   const totalMinutes = userWatches.reduce((sum, w) => sum + getWatchMinutes(w), 0);
   const weekHours = Number((totalMinutes / 60).toFixed(1));
-  const monthHours = Number((weekHours * 3.4 + 12.5).toFixed(1));
-  const yearHours = Number((monthHours * 9.2 + 44).toFixed(1));
 
   const genreMinutes = new Map<string, number>();
   for (const w of userWatches) {
@@ -18104,15 +18090,6 @@ interface NasSyncSettings {
   scanFolderSettings?: NasScanFolderSettings;
   seedCatalogPruned?: boolean;
   securityCertificate?: NasSecurityCertificateInfo | null;
-}
-
-function getDefaultNasScanFolderSettings(): NasScanFolderSettings {
-  return {
-    scanMode: 'all',
-    selectedFolders: [],
-    updatedAt: null,
-    updatedBy: null,
-  };
 }
 
 function normalizeNasScanFolderSettings(

@@ -4545,16 +4545,6 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
       ? null
       : Math.max(0, totalActiveSec - elapsedActiveSec) / Math.max(0.5, smartPlaybackRate);
 
-  const endTimePreview =
-    remainingRealSec !== null
-      ? (() => {
-          const endAt = new Date(Date.now() + remainingRealSec * 1000);
-          return `${String(endAt.getHours()).padStart(2, '0')}:${String(
-            endAt.getMinutes()
-          ).padStart(2, '0')}`;
-        })()
-      : null;
-
   const progressPct = Math.min(
     100,
     Math.round((elapsedActiveSec / Math.max(1, totalActiveSec)) * 100)

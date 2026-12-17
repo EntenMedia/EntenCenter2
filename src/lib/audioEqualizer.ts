@@ -1,4 +1,5 @@
 import { PlayerEqualizerPresetId, PlayerNightMode } from '../types/marcente';
+import { isLocalOrLanHost } from './nasClient';
 
 export interface NightModePresetDefinition {
   id: PlayerNightMode;
@@ -195,32 +196,6 @@ export type MediaAudioFilterSupport =
   | 'external_cors'
   | 'external_blocked';
 
-function isLocalOrLanHostName(hostname: string): boolean {
-  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!clean) return false;
-  if (
-    clean === 'localhost' ||
-    clean === '127.0.0.1' ||
-    clean === '::1' ||
-    clean === '0.0.0.0' ||
-    clean.endsWith('.local') ||
-    clean.endsWith('.fritz.box') ||
-    clean.endsWith('.lan') ||
-    clean.endsWith('.home')
-  ) {
-    return true;
-  }
-  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(clean) || /^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(clean)) {
-    return true;
-  }
-  const match172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(clean);
-  if (match172) {
-    const secondOctet = Number(match172[1]);
-    if (secondOctet >= 16 && secondOctet <= 31) return true;
-  }
-  return false;
-}
-
 export function classifyMediaAudioFilterSupport(
   url?: string,
   nasBaseUrl?: string
@@ -247,7 +222,7 @@ export function classifyMediaAudioFilterSupport(
       }
     }
     if (
-      isLocalOrLanHostName(parsed.hostname) ||
+      isLocalOrLanHost(parsed.hostname) ||
       parsed.pathname.startsWith('/api/nas/') ||
       parsed.pathname.startsWith('/uploads/')
     ) {

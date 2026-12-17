@@ -1085,17 +1085,6 @@ function formatGermanTitleList(titles: string[]): string {
   return `${unique.slice(0, -1).map((t) => `„${t}“`).join(', ')} und „${unique[unique.length - 1]}“`;
 }
 
-function computeActionAgeMultiplier(isoDate?: string): number {
-  if (!isoDate) return 0.9;
-  const ts = Date.parse(isoDate);
-  if (Number.isNaN(ts)) return 0.9;
-  const ageDays = Math.max(0, (Date.now() - ts) / (1000 * 60 * 60 * 24));
-  if (ageDays <= 7) return 1.4;
-  if (ageDays <= 21) return 1.15;
-  if (ageDays <= 60) return 0.85;
-  return 0.6;
-}
-
 interface ExtractedWatchedFeature {
   item: ContentWatchedItemInput;
   weight: number;

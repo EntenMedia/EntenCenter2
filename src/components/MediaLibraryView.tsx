@@ -108,7 +108,6 @@ import {
   isMediaItemEligibleForRating,
   normalizeDesign3CategoryColors,
   normalizeMediaStarRating,
-  resolveCalendarNotificationSettings,
 } from '../types/marcente';
 import { getMediaInfoCardLayout, useDeviceDisplay } from '../lib/deviceDisplay';
 import {

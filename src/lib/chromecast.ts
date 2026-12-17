@@ -5,7 +5,6 @@ import {
   getEffectiveNasOrigin,
   inferMimeTypeFromPath,
   isEphemeralLocalProxyUrl,
-  isNativeAndroidShell,
   resolveNasUrl,
   resolvePlayableNasMediaUrl,
   sanitizeNasPortForProtocol,

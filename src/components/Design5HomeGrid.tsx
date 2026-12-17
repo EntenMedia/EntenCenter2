@@ -35,7 +35,6 @@ import {
   Design5Config,
   Design5TileConfig,
   Design5TileId,
-  Design5TileSize,
   CalendarRelease,
   NasMediaItem,
   normalizeDesign5Config,

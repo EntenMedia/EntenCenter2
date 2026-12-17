@@ -21,7 +21,6 @@ import {
   EntenWrappedPeriod,
   EntenWrappedSummary,
   EntenWrappedTopItem,
-  MediaStarRating,
   NasMediaItem,
   WatchStatistics,
   normalizeMediaStarRating,

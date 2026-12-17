@@ -14,7 +14,21 @@
       "publishedChannelLabels": [],
       "publishedAt": null,
       "updatedAt": "2026-12-16T13:22:14.424Z"
+    },
+    "dev-0b6383cd-d935-48ea-9bbf-d61b3a7b32f6": {
+      "deviceId": "dev-0b6383cd-d935-48ea-9bbf-d61b3a7b32f6",
+      "deviceName": "Tablet-Browser",
+      "deviceKind": "tablet",
+      "isTv": false,
+      "lastSeenAt": "2026-12-17T11:37:06.277Z",
+      "firstSetupByUsername": null,
+      "priorityUsername": null,
+      "priorityAutoAssigned": false,
+      "publishedChannelKeys": [],
+      "publishedChannelLabels": [],
+      "publishedAt": null,
+      "updatedAt": "2026-12-17T11:37:06.277Z"
     }
   },
-  "updatedAt": "2026-12-16T13:22:14.424Z"
+  "updatedAt": "2026-12-17T11:37:06.277Z"
 }

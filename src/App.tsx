@@ -74,7 +74,6 @@ import {
 import {
   DEFAULT_ASSISTANT_AVATAR_URL,
   MARCENTE_ASSETS,
-  MISSING_MEDIA_COVER_URL,
   resolveAssistantAvatarSrc,
   resolveEffectiveMediaCoverUrl,
   resolveFallbackPosterForKind,
@@ -136,7 +135,6 @@ import {
   resolveCalendarNotificationSettings,
   SeriesCalendarResponse,
   SeriesLookupCandidate,
-  SleepTimerMode,
   SmartHomeRemoteState,
   SyncMode,
   ThemePresetId,
@@ -155,11 +153,9 @@ import {
   normalizePlayerTopRow2DisplayMode,
   normalizeDesign3CategoryColors,
   normalizeGoogleTvSelectedChannels,
-  DEFAULT_DESIGN4_COLORS,
   normalizeDesign4Colors,
   Design5Config,
   Design5TileId,
-  DEFAULT_DESIGN5_CONFIG,
   DEFAULT_DESIGN5_CUSTOM_PALETTE,
   normalizeDesign5Config,
 } from './types/marcente';
@@ -236,7 +232,6 @@ import {
   readAllLocalProvisionedBackends,
   readFileFromNasBridge,
   readLocalBridgeCatalog,
-  readLocalBridgeCollections,
   readLocalBridgeScanSettings,
   readLocalBridgeVolumeStats,
   readLocalBridgeWatchHistory,
@@ -254,7 +249,6 @@ import {
   runDeepNetworkDiagnostics,
   runLocalBridgeAskDuckSearch,
   saveLocalBridgeCatalog,
-  saveLocalBridgeCollections,
   sendPlaybackHandover,
   setNativePlayerImmersiveFullscreen,
   syncNativeAndroidWidgets,
@@ -275,7 +269,6 @@ import {
   stripEphemeralMediaUrlForCatalog,
   syncBridgeWatchHistoryFromItems,
   type NasFileBridgeTarget,
-  upsertLocalBridgeCatalogItems,
   wakeNasFromSleep,
   writeFileToNasBridge,
 } from './lib/nasClient';
@@ -303,7 +296,6 @@ import {
   hasExtendedSeriesCalendarCoverage,
   isPlaceholderCoverUrl,
   markBridgeNotificationsRead,
-  mergeBridgeFavoritesSnapshot,
   notifyBridgeNewNasItems,
   readBridgeAdminBroadcasts,
   readBridgeAdminErrorReports,
@@ -311,10 +303,8 @@ import {
   readBridgeNotifications,
   readCachedFilmstartsBridge,
   readCachedSeriesCalendarBridge,
-  readManualSeriesBridge,
   saveBridgeAdminBroadcasts,
   saveBridgeAdminErrorReports,
-  saveBridgeFavoritesUpdatedAt,
   searchSeriesOnlineBridge,
   setMetadataSearchAuthToken,
   simulateFilmReleaseBridge,
@@ -333,7 +323,6 @@ import {
   buildCanonicalDbFromLocalDeviceCaches,
   buildUserWatchlistStateFromCatalog,
   clearGlobalLegacyCachesForUserSwitch,
-  createEmptyUserCanonicalDatabase,
   hydrateLocalDeviceCachesFromUserDb,
   mergeUserCanonicalDatabases,
   normalizeUserCanonicalDatabase,
@@ -450,7 +439,7 @@ import {
   type LocalPreRestoreSnapshot,
   type ProfileBackupPayload,
   saveLocalPreRestoreSnapshot,
-} from './lib/googleDriveBackup';
+} from './lib/preRestoreSnapshot';
 
 const NasBackendProvisionDialog = lazy(() =>
   import('./components/NasBackendProvisionDialog').then((m) => ({
@@ -743,9 +732,6 @@ const SECTION_META: Record<SectionId, { title: string; subtitle: string }> = {
 
 const SESSION_STORAGE_KEY = 'entencenter_auth_session';
 const LEGACY_SESSION_STORAGE_KEY = 'marcente_auth_session';
-const PREFS_STORAGE_KEY = 'entencenter_user_preferences';
-const LEGACY_PREFS_STORAGE_KEY = 'marcente_user_preferences';
-const PREFS_UPDATED_AT_STORAGE_KEY = 'entencenter_user_preferences_updated_at';
 
 function normalizeUserPreferences(parsed?: Partial<UserPreferences> | null): UserPreferences {
   if (!parsed || typeof parsed !== 'object') {
@@ -2602,7 +2588,6 @@ export default function App() {
   const lastResumeSyncAtMsRef = useRef<number>(0);
   const lastDpadActivityMsRef = useRef(0);
   const lastBridgeCatalogRawRef = useRef<string | null>(null);
-  const lastBridgeHistoryRawRef = useRef<string | null>(null);
   const lastBridgeWalRawRef = useRef<string | null>(null);
   const lastBridgePrefsRawRef = useRef<string | null>(null);
   const lastBridgeFavoritesRawRef = useRef<string | null>(null);
@@ -5076,8 +5061,6 @@ export default function App() {
                 saveLocalBridgePathSettings(discovered.pathSettings);
               }
               let latestItems = initialBridgeItems;
-              const safeBridgeUser =
-                effectiveUsername.trim().toLowerCase().replace(/[^\w.-]/g, '_') || 'admin';
 
               // 1. Kanonische Pro-Benutzer-Datenbank (users/<user>/user-db.json) + WAL laden
               const hasRemoteCatalogFile =

@@ -78,7 +78,6 @@ import {
   CustomThemeSettings,
   DEFAULT_AUTO_THEME_CONFIG,
   DEFAULT_BATTERY_SAVER_CONFIG,
-  DEFAULT_CUSTOM_THEME_SETTINGS,
   DEFAULT_DESIGN1_CUSTOM_PALETTE,
   DEFAULT_DESIGN2_CUSTOM_PALETTE,
   DEFAULT_DESIGN3_CUSTOM_PALETTE,
@@ -182,17 +181,16 @@ import {
   formatPlayerSeekDurationLabel,
 } from './EntenPlayerSettingsPanel';
 import { SmartHomeSection } from './SmartHomeSection';
-import type {
-  BackupRestoreData,
-  DriveBackupFileInfo,
-  LocalPreRestoreSnapshot,
-  ParsedBackupSummary,
-  ProfileBackupPayload,
-} from '../lib/googleDriveBackup';
+import type { DriveBackupFileInfo, ParsedBackupSummary } from '../lib/googleDriveBackup';
+import {
+  type BackupRestoreData,
+  type LocalPreRestoreSnapshot,
+  type ProfileBackupPayload,
+  readLocalPreRestoreSnapshot,
+} from '../lib/preRestoreSnapshot';
 import { AppErrorBanner } from './AppErrorBanner';
 
 const EMPTY_MEDIA_ARRAY: NasMediaItem[] = [];
-const PRE_RESTORE_SNAPSHOT_KEY = 'entencenter_pre_restore_snapshot';
 
 type GoogleDriveBackupModule = typeof import('../lib/googleDriveBackup');
 let googleDriveBackupModulePromise: Promise<GoogleDriveBackupModule> | null = null;
@@ -216,32 +214,6 @@ function formatBackupFileSize(sizeStr?: string | number): string {
   if (kb < 1024) return `${kb.toFixed(1).replace('.', ',')} KB`;
   const mb = kb / 1024;
   return `${mb.toFixed(2).replace('.', ',')} MB`;
-}
-
-function readLocalPreRestoreSnapshotSync(username?: string): LocalPreRestoreSnapshot | null {
-  try {
-    const raw = window.localStorage.getItem(PRE_RESTORE_SNAPSHOT_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<LocalPreRestoreSnapshot>;
-    if (!parsed || typeof parsed !== 'object' || !parsed.preferences || !parsed.savedAt) {
-      return null;
-    }
-    if (username && parsed.username && parsed.username.toLowerCase() !== username.toLowerCase()) {
-      return null;
-    }
-    return {
-      savedAt: parsed.savedAt,
-      username: parsed.username || username || '',
-      preferences: parsed.preferences,
-      watchlistMediaIds: Array.isArray(parsed.watchlistMediaIds) ? parsed.watchlistMediaIds : [],
-      favoriteSeries: Array.isArray(parsed.favoriteSeries) ? parsed.favoriteSeries : [],
-      favoriteFilms: Array.isArray(parsed.favoriteFilms) ? parsed.favoriteFilms : [],
-      favoritePhotoIds: Array.isArray(parsed.favoritePhotoIds) ? parsed.favoritePhotoIds : [],
-      watchHistory: Array.isArray(parsed.watchHistory) ? parsed.watchHistory : [],
-    };
-  } catch {
-    return null;
-  }
 }
 
 function isDriveAuthExpiredError(err: unknown): boolean {
@@ -1928,7 +1900,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
 
   useEffect(() => {
     if (!openSections.driveBackup) return;
-    setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshotSync(user.username));
+    setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshot(user.username));
     if (googleAccessToken) {
       void refreshDriveFileStatus(googleAccessToken);
     } else {
@@ -2302,7 +2274,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
           setDriveRestoreProgress({ label: stepLabel, percent });
         },
       });
-      setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshotSync(user.username));
+      setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshot(user.username));
       setPendingRestoreConfirm(null);
       setDriveRestoreRetryTarget(null);
       setDriveRestoreProgress(null);
@@ -2324,7 +2296,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   };
 
   const handleRestoreLocalPreSnapshot = async () => {
-    const snap = readLocalPreRestoreSnapshotSync(user.username);
+    const snap = readLocalPreRestoreSnapshot(user.username);
     if (!snap || !onRestoreBackupPayload) return;
     setDriveRestoring(true);
     setDriveRestoreError(null);

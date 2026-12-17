@@ -1364,12 +1364,10 @@ function getCachedTvOverscanPx(): { overscanX: number; overscanY: number } {
 
 let lastTvCenteredSection: HTMLElement | null = null;
 let lastTvCenteredSectionFitsSafeHeight = false;
-let lastTvCenteredScrollY = -1;
 
 export function resetSpatialTvScrollCache(): void {
   lastTvCenteredSection = null;
   lastTvCenteredSectionFitsSafeHeight = false;
-  lastTvCenteredScrollY = -1;
 }
 
 export function focusSpatialElement(target: HTMLElement, instant = false): void {
@@ -1524,7 +1522,6 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
         const nextY = Math.max(0, Math.round(winScrollY + deltaY));
         window.scrollTo(0, nextY);
         clearSpatialPassCaches();
-        lastTvCenteredScrollY = nextY;
       }
     };
 
@@ -1548,7 +1545,6 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
           window.scrollTo(0, 0);
           clearSpatialPassCaches();
         }
-        lastTvCenteredScrollY = 0;
       } else if (fitsSafe) {
         const targetScrollY = Math.max(
           0,
@@ -1558,7 +1554,6 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
           window.scrollTo(0, targetScrollY);
           clearSpatialPassCaches();
         }
-        lastTvCenteredScrollY = targetScrollY;
       } else if (targetRect) {
         scrollTargetIntoVerticalSafeZone(targetRect);
       }
