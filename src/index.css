@@ -660,8 +660,24 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
 }
 
 html[data-is-tv='true'] [data-dp-tv-stage='true'] {
-  content-visibility: visible;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 540px;
   contain: layout style;
+}
+
+html[data-is-tv='true'] [data-dp-tv-stage='true']:focus-within {
+  content-visibility: visible;
+}
+
+[data-dp-accordion-root='true'] > section[data-dp-accordion-section='true'] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+  contain: layout style;
+}
+
+[data-dp-accordion-root='true'] > section[data-dp-accordion-section='true']:focus-within,
+[data-dp-accordion-root='true'] > section[data-dp-open='true'] {
+  content-visibility: visible;
 }
 
 [data-dp-inactive-view='true'] {

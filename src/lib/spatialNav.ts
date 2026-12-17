@@ -66,22 +66,24 @@ export function shouldThrottleSpatialRepeat(
     return cached;
   }
   const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
+  const eventDelay = e.timeStamp > 0 && e.timeStamp <= now ? now - e.timeStamp : 0;
   if (!e.repeat) {
+    if (isTv && eventDelay > 320) {
+      throttledEventDecisions.set(e, true);
+      return true;
+    }
     lastRepeatDirection = e.key;
     lastRepeatTimestampMs = now;
     lastTvRemoteActivityMs = now;
     throttledEventDecisions.set(e, false);
     return false;
   }
-  const eventDelay = e.timeStamp > 0 && e.timeStamp <= now ? now - e.timeStamp : 0;
-  if (eventDelay > 480) {
+  if (eventDelay > (isTv ? 180 : 380)) {
     throttledEventDecisions.set(e, true);
     return true;
   }
-  const isTv = typeof document !== 'undefined' && document.documentElement.dataset.isTv === 'true';
-  // MainActivity already filters Android TV key repeats at 40 ms before WebView dispatch.
-  // Avoid a second, nearly identical JS throttle on TV; keep the stale-event guard above.
-  const effectiveMinMs = minIntervalMs ?? (isTv ? 0 : 38);
+  const effectiveMinMs = minIntervalMs ?? (isTv ? 48 : 38);
   if (lastRepeatDirection === e.key && now - lastRepeatTimestampMs < effectiveMinMs) {
     throttledEventDecisions.set(e, true);
     return true;
@@ -111,7 +113,10 @@ function resolveElementRect(el: HTMLElement): DOMRect {
   return rect;
 }
 
-function isElementInteractableStrict(el: HTMLElement): boolean {
+function isElementInteractableStrict(
+  el: HTMLElement,
+  ancestorsVerified = false
+): boolean {
   const { interactables } = ensureSpatialPassCaches();
   const cached = interactables.get(el);
   if (cached !== undefined) return cached;
@@ -120,8 +125,10 @@ function isElementInteractableStrict(el: HTMLElement): boolean {
   if (
     el.isConnected &&
     !el.hidden &&
+    !el.classList.contains('hidden') &&
     el.getClientRects().length > 0 &&
-    !el.closest('[aria-hidden="true"], [inert], [data-dp-inactive-view="true"]')
+    (ancestorsVerified ||
+      !el.closest('[aria-hidden="true"], [inert], [data-dp-inactive-view="true"], .hidden'))
   ) {
     const checkVis = (el as HTMLElement & {
       checkVisibility?: (opts?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) => boolean;
@@ -214,6 +221,33 @@ function collectFocusableElementsPruned(
 }
 
 function collectVisibleSectionsPruned(scopeRoot: HTMLElement): HTMLElement[] {
+  const accordionRoot =
+    scopeRoot.dataset.dpAccordionRoot === 'true'
+      ? scopeRoot
+      : scopeRoot.querySelector<HTMLElement>('[data-dp-accordion-root="true"]');
+  if (
+    accordionRoot &&
+    !accordionRoot.hidden &&
+    !accordionRoot.classList.contains('hidden') &&
+    accordionRoot.dataset.dpInactiveView !== 'true'
+  ) {
+    const directSections: HTMLElement[] = [];
+    const children = accordionRoot.children;
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      if (
+        ch instanceof HTMLElement &&
+        ch.tagName === 'SECTION' &&
+        !ch.hidden &&
+        !ch.classList.contains('hidden') &&
+        ch.getAttribute('aria-hidden') !== 'true'
+      ) {
+        directSections.push(ch);
+      }
+    }
+    if (directSections.length > 0) return directSections;
+  }
+
   const sections: HTMLElement[] = [];
   const stack: HTMLElement[] = [];
   for (let i = scopeRoot.children.length - 1; i >= 0; i--) {
@@ -787,7 +821,7 @@ function scoreCandidatesFromRect(
 
   for (let i = 0; i < pool.length; i++) {
     const candidateEl = pool[i].el;
-    if (isElementInteractableStrict(candidateEl)) {
+    if (isElementInteractableStrict(candidateEl, true)) {
       return candidateEl;
     }
   }
@@ -1018,6 +1052,75 @@ export function findNextSpatialElement(
   if (scopeRoot.dataset.ententhekeRoot !== 'true') {
     const curSection = current.closest<HTMLElement>('section');
     if (curSection && scopeRoot.contains(curSection) && curSection !== scopeRoot) {
+      // Zero-reflow O(1) fast path for collapsed accordion sections & section headers (e.g. ProfileView)
+      const accordionRoot = curSection.closest<HTMLElement>('[data-dp-accordion-root="true"]');
+      if (
+        accordionRoot &&
+        scopeRoot.contains(accordionRoot) &&
+        (direction === 'up' || direction === 'down')
+      ) {
+        const isClosedAccordionSec =
+          curSection.dataset.dpAccordionSection === 'true' && curSection.dataset.dpOpen !== 'true';
+        const isAccordionHeader = current.dataset.dpSectionHeader === 'true';
+
+        if (isClosedAccordionSec || (isAccordionHeader && direction === 'up')) {
+          let siblingSec =
+            direction === 'down'
+              ? curSection.nextElementSibling
+              : curSection.previousElementSibling;
+          while (siblingSec) {
+            if (
+              siblingSec instanceof HTMLElement &&
+              siblingSec.tagName === 'SECTION' &&
+              !siblingSec.hidden &&
+              !siblingSec.classList.contains('hidden') &&
+              siblingSec.getAttribute('aria-hidden') !== 'true'
+            ) {
+              if (
+                direction === 'up' &&
+                siblingSec.dataset.dpAccordionSection === 'true' &&
+                siblingSec.dataset.dpOpen === 'true'
+              ) {
+                const openRaw = collectFocusableElementsPruned(siblingSec, false);
+                for (let j = openRaw.length - 1; j >= 0; j--) {
+                  if (isElementInteractableStrict(openRaw[j], true)) {
+                    return openRaw[j];
+                  }
+                }
+              }
+              const headerBtn = siblingSec.querySelector<HTMLElement>('[data-dp-section-header="true"]');
+              if (
+                headerBtn &&
+                !headerBtn.hidden &&
+                !headerBtn.hasAttribute('disabled') &&
+                headerBtn.getAttribute('aria-disabled') !== 'true'
+              ) {
+                return headerBtn;
+              }
+              const fallbackInSec = pickFastFocusTargetInContainer(siblingSec);
+              if (fallbackInSec) {
+                return fallbackInSec;
+              }
+            }
+            siblingSec =
+              direction === 'down'
+                ? siblingSec.nextElementSibling
+                : siblingSec.previousElementSibling;
+          }
+          if (direction === 'down') {
+            return null;
+          }
+        } else if (isAccordionHeader && direction === 'down' && curSection.dataset.dpOpen === 'true') {
+          const openRaw = collectFocusableElementsPruned(curSection, false, 16);
+          for (let j = 0; j < openRaw.length; j++) {
+            const candidate = openRaw[j];
+            if (candidate !== current && isElementInteractableStrict(candidate, true)) {
+              return candidate;
+            }
+          }
+        }
+      }
+
       const sameSectionMatch = scoreCandidatesFromRect(
         collectMeasuredCandidates(curSection),
         current,
@@ -1045,6 +1148,17 @@ export function findNextSpatialElement(
             const neighborSec = allSections[i];
             if (curSection.contains(neighborSec) || neighborSec.contains(curSection)) {
               continue;
+            }
+            if (
+              accordionRoot &&
+              neighborSec.parentElement === accordionRoot &&
+              neighborSec.dataset.dpAccordionSection === 'true' &&
+              neighborSec.dataset.dpOpen !== 'true'
+            ) {
+              const headerBtn = neighborSec.querySelector<HTMLElement>('[data-dp-section-header="true"]');
+              if (headerBtn && !headerBtn.hidden && !headerBtn.hasAttribute('disabled')) {
+                return headerBtn;
+              }
             }
             const nbRect = resolveElementRect(neighborSec);
             if (nbRect.width < 2 || nbRect.height < 2) continue;

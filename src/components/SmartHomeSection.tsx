@@ -84,7 +84,7 @@ const SOURCE_LABELS: Record<SmartHomeSource, string> = {
   app: 'EntenCenter App',
 };
 
-export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
+const SmartHomeSectionComponent: React.FC<SmartHomeSectionProps> = ({
   user,
   token,
   isOpen,
@@ -743,9 +743,14 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     payload: '{"directive":{"header":{"namespace":"Alexa.RemoteVideoPlayer","name":"SearchAndPlay","messageId":"ha-play","payloadVersion":"3"},"endpoint":{"endpointId":"entencenter-nas-player"},"payload":{"entities":[{"type":"Video","value":"${voiceMediaQuery || 'Nachtlinie Berlin'}"}]}}}'`;
 
   return (
-    <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+    <section
+      data-dp-accordion-section="true"
+      data-dp-open={isOpen ? 'true' : undefined}
+      className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+    >
       <button
         type="button"
+        data-dp-section-header="true"
         onClick={onToggleOpen}
         aria-expanded={isOpen}
         className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -1597,3 +1602,6 @@ export const SmartHomeSection: React.FC<SmartHomeSectionProps> = ({
     </section>
   );
 };
+
+export const SmartHomeSection = React.memo(SmartHomeSectionComponent);
+SmartHomeSection.displayName = 'SmartHomeSection';

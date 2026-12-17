@@ -1591,7 +1591,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
             largeDesign3Tv={largeDesign3Tv}
             isDesign4={isDesign4}
             prioritizeImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
-            eagerImage={isTv ? cardIdx < 6 : isAboveFoldMediaRow && cardIdx < 6}
+            eagerImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
             mode={mode}
             nextUnwatched={nextUnwatched}
             isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -1853,7 +1853,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
                       isTv={isTv}
                       isCompactTv={isCompactTv}
                       prioritizeImage={isAboveFoldMediaRow && cardIdx < 4}
-                      eagerImage={isTv ? cardIdx < 6 : isAboveFoldMediaRow && cardIdx < 4}
+                      eagerImage={isAboveFoldMediaRow && cardIdx < 4}
                       onPlayItem={onPlayItem}
                       onOpenDetail={onOpenDetail}
                     />
@@ -3053,41 +3053,9 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
         return;
       }
       if (isTv) {
-        let cancelled = false;
-        let idleHandle: number | null = null;
-        let timerHandle: number | null = null;
-        const winWithIdle = window as Window & {
-          requestIdleCallback?: (
-            cb: () => void,
-            opts?: { timeout?: number }
-          ) => number;
-          cancelIdleCallback?: (id: number) => void;
-        };
-        const stepMount = () => {
-          if (cancelled) return;
-          startTransition(() => {
-            setMountedHomeSectionCount((prev) =>
-              Math.min(
-                visibleHomeSections.length,
-                Math.max(initialAboveFoldSectionCount, prev) + 1
-              )
-            );
-          });
-        };
-        if (typeof winWithIdle.requestIdleCallback === 'function') {
-          idleHandle = winWithIdle.requestIdleCallback(stepMount, { timeout: 60 });
-        } else {
-          timerHandle = window.setTimeout(stepMount, 16);
-        }
-        return () => {
-          cancelled = true;
-          if (idleHandle !== null && typeof winWithIdle.cancelIdleCallback === 'function') {
-            winWithIdle.cancelIdleCallback(idleHandle);
-          }
-          if (timerHandle !== null) {
-            window.clearTimeout(timerHandle);
-          }
-        };
+        // Keep TV memory lean: rely on IntersectionObserver and D-Pad lookahead instead of
+        // eagerly mounting every offscreen row right after Home loads.
+        return;
       }
       let cancelled = false;
       const rafId = window.requestAnimationFrame(() => {
@@ -3129,7 +3097,7 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
             });
           }
         },
-        { rootMargin: isTv ? '480px 0px' : '500px 0px' }
+        { rootMargin: isTv ? '640px 0px' : '500px 0px' }
       );
       observer.observe(sentinel);
       return () => observer.disconnect();
@@ -3150,7 +3118,7 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
     );
 
     const firstVisibleHomeSectionKey = visibleHomeSections[0] ?? null;
-    const defaultRowLimit = isTv ? 10 : 14;
+    const defaultRowLimit = isTv ? 8 : 14;
 
     return (
       <div

@@ -3976,7 +3976,13 @@ export default function App() {
       const desktopSidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
       const headerEl = document.querySelector<HTMLElement>('header[data-app-header="true"]');
       const mainEl = document.querySelector<HTMLElement>('main[data-app-main="true"]');
-      const activeMainScope = resolveVisibleMainScope(mainEl);
+      let cachedMainScope: HTMLElement | null | undefined;
+      const getActiveMainScope = (): HTMLElement | null => {
+        if (cachedMainScope === undefined) {
+          cachedMainScope = resolveVisibleMainScope(mainEl);
+        }
+        return cachedMainScope;
+      };
 
       const inSidebar = Boolean(activeEl && desktopSidebar?.contains(activeEl));
       const inHeader = Boolean(activeEl && headerEl?.contains(activeEl));
@@ -3991,7 +3997,7 @@ export default function App() {
           ) {
             return;
           }
-          const target = findCrossRegionSpatialTarget(activeEl, activeMainScope, false);
+          const target = findCrossRegionSpatialTarget(activeEl, getActiveMainScope(), false);
           if (target) {
             e.preventDefault();
             focusSpatialElement(target, isTvMode || e.repeat);
@@ -4020,7 +4026,7 @@ export default function App() {
       // 5. Header navigation (works on all sections including EntenTheke)
       if (inHeader && headerEl) {
         if (direction === 'down') {
-          const target = findCrossRegionSpatialTarget(activeEl, activeMainScope, false);
+          const target = findCrossRegionSpatialTarget(activeEl, getActiveMainScope(), false);
           if (target) {
             e.preventDefault();
             focusSpatialElement(target, isTvMode || e.repeat);
@@ -4073,13 +4079,15 @@ export default function App() {
       if (
         shell.section === 'library' &&
         entenRoot &&
-        entenRoot.getClientRects().length > 0 &&
+        !entenRoot.hidden &&
+        entenRoot.dataset.dpInactiveView !== 'true' &&
         win.__entencenterHandleLibraryDpad?.(e)
       ) {
         return;
       }
 
       // 6. All other <main> views (Downloads, Calendar, FilmStarts, Statistics, Notifications, Assistant, Vision, Profile, Admin, Update)
+      const activeMainScope = getActiveMainScope();
       if (activeMainScope) {
         if (direction) {
           const curInMain = activeEl && activeMainScope.contains(activeEl) ? activeEl : null;
@@ -4894,22 +4902,23 @@ export default function App() {
               for (let batchIdx = 0; batchIdx < 12; batchIdx++) {
                 if (batterySaverPauseSyncRef.current) break;
                 if (document.documentElement.dataset.fullscreenPlayer === 'true') break;
-                if (document.documentElement.dataset.isTv === 'true') {
+                const isTvEnrich = document.documentElement.dataset.isTv === 'true';
+                if (isTvEnrich) {
                   let waitedMs = 0;
-                  while (isTvRemoteBusy(4000) && waitedMs < 20000) {
+                  while (isTvRemoteBusy(9000) && waitedMs < 24000) {
                     if (
                       batterySaverPauseSyncRef.current ||
                       document.documentElement.dataset.fullscreenPlayer === 'true'
                     ) {
                       break;
                     }
-                    await new Promise((resolve) => window.setTimeout(resolve, 600));
-                    waitedMs += 600;
+                    await new Promise((resolve) => window.setTimeout(resolve, 900));
+                    waitedMs += 900;
                   }
                   if (
                     batterySaverPauseSyncRef.current ||
                     document.documentElement.dataset.fullscreenPlayer === 'true' ||
-                    isTvRemoteBusy(4000)
+                    isTvRemoteBusy(9000)
                   ) {
                     break;
                   }
@@ -4926,7 +4935,7 @@ export default function App() {
                     void writeFileToNasBridge({
                       ...bridgeTargetForLoad,
                       targetPath: `${backendRootPath.replace(/\/+$/, '')}/config/catalog.json`,
-                      content: JSON.stringify(cleanEnriched, null, 2),
+                      content: JSON.stringify(cleanEnriched),
                       contentType: 'application/json; charset=utf-8',
                     }).catch(() => null);
                   }
@@ -4934,7 +4943,7 @@ export default function App() {
                 if (res.enrichedCount === 0 || res.remainingCount === 0) {
                   break;
                 }
-                await new Promise((resolve) => window.setTimeout(resolve, 250));
+                await new Promise((resolve) => window.setTimeout(resolve, isTvEnrich ? 1100 : 250));
               }
             } catch {
               // Fehler still tolerieren
@@ -6362,7 +6371,7 @@ export default function App() {
     [token, authHeaders, commitCanonicalBridgeUserDb]
   );
 
-  const handleRefreshStorage = async () => {
+  const handleRefreshStorageImpl = async () => {
     if (!token || storageLoading) return;
     setStorageLoading(true);
     try {
@@ -6417,6 +6426,9 @@ export default function App() {
       setStorageLoading(false);
     }
   };
+  const handleRefreshStorageRef = useRef(handleRefreshStorageImpl);
+  handleRefreshStorageRef.current = handleRefreshStorageImpl;
+  const handleRefreshStorage = useCallback(() => handleRefreshStorageRef.current(), []);
 
   useEffect(() => {
     if (lastSyncedSessionTokenRef.current !== token) {
@@ -7479,10 +7491,21 @@ export default function App() {
       };
       const scheduleBridgeCheck = () => {
         if (disposedBridge || bridgeTimer !== null || document.visibilityState === 'hidden') return;
-        const intervalMs = batterySaverReducePollingRef.current ? 90000 : 20000;
+        const isTvPoll = document.documentElement.dataset.isTv === 'true';
+        const intervalMs = batterySaverReducePollingRef.current
+          ? isTvPoll
+            ? 120000
+            : 90000
+          : isTvPoll
+            ? 45000
+            : 20000;
         bridgeTimer = window.setTimeout(() => {
           bridgeTimer = null;
           if (disposedBridge || document.visibilityState === 'hidden') return;
+          if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(5000)) {
+            scheduleBridgeCheck();
+            return;
+          }
           runCheck();
           scheduleBridgeCheck();
         }, intervalMs);
@@ -7548,7 +7571,14 @@ export default function App() {
       void pollNasStatusOnce(token);
       const scheduleNextPoll = () => {
         if (disposed || document.visibilityState === 'hidden') return;
-        const pollMs = batterySaverReducePollingRef.current ? 75000 : 10000;
+        const isTvPoll = document.documentElement.dataset.isTv === 'true';
+        const pollMs = batterySaverReducePollingRef.current
+          ? isTvPoll
+            ? 90000
+            : 75000
+          : isTvPoll
+            ? 25000
+            : 10000;
         pollingTimer = window.setTimeout(() => {
           pollingTimer = null;
           if (disposed || document.visibilityState === 'hidden') return;
@@ -7556,7 +7586,7 @@ export default function App() {
             scheduleNextPoll();
             return;
           }
-          if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(4000)) {
+          if (document.documentElement.dataset.isTv === 'true' && isTvRemoteBusy(5000)) {
             scheduleNextPoll();
             return;
           }
@@ -8001,7 +8031,7 @@ export default function App() {
     matchedProvisionedEntry?.backendPath,
   ]);
 
-  // Bei Ansichtswechsel (z. B. Startseite <-> Statistik / Verlauf <-> Profil) frischen Abgleich anstoßen
+  // Bei Ansichtswechsel (z. B. Startseite <-> Statistik / Verlauf <-> Profil) frischen Abgleich erst nach UI-Paint anstoßen
   useEffect(() => {
     if (!token) return;
     if (
@@ -8014,32 +8044,48 @@ export default function App() {
       return;
     }
     if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
-    const now = Date.now();
-    if (now - lastNavSyncTriggerMsRef.current < 2500) return;
-    lastNavSyncTriggerMsRef.current = now;
-    if (isLocalFallbackToken(token)) {
-      const roomKey = bridgeSyncRoomKeyRef.current;
-      if (roomKey) {
-        void fetch(
-          resolveNasUrl(
-            `/api/nas/bridge-sync/events?roomKey=${encodeURIComponent(roomKey)}&deviceId=${encodeURIComponent(myDeviceId)}&sinceTs=${encodeURIComponent(lastBridgeRelayEventTsRef.current)}`
-          ),
-          { cache: 'no-store' }
-        )
-          .then((res) => (res.ok ? res.json() : null))
-          .then((payload: { events?: BridgeSyncRelayClientEvent[] } | null) => {
-            if (Array.isArray(payload?.events)) {
-              for (const ev of payload.events) {
-                applyIncomingBridgeRelayEvent(ev);
-              }
-            }
-          })
-          .catch(() => null);
+    const isTvView = document.documentElement.dataset.isTv === 'true';
+    let cancelled = false;
+    let timerId: number | null = null;
+    const runNavSync = () => {
+      if (cancelled || document.visibilityState === 'hidden') return;
+      if (document.documentElement.dataset.fullscreenPlayer === 'true') return;
+      if (isTvView && isTvRemoteBusy(3000)) {
+        timerId = window.setTimeout(runNavSync, 1200);
+        return;
       }
-      void syncBridgeCatalogAndHistoryFromRemote(true);
-    } else {
-      void pollNasStatusOnce(token, true);
-    }
+      const now = Date.now();
+      if (now - lastNavSyncTriggerMsRef.current < 2500) return;
+      lastNavSyncTriggerMsRef.current = now;
+      if (isLocalFallbackToken(token)) {
+        const roomKey = bridgeSyncRoomKeyRef.current;
+        if (roomKey) {
+          void fetch(
+            resolveNasUrl(
+              `/api/nas/bridge-sync/events?roomKey=${encodeURIComponent(roomKey)}&deviceId=${encodeURIComponent(myDeviceId)}&sinceTs=${encodeURIComponent(lastBridgeRelayEventTsRef.current)}`
+            ),
+            { cache: 'no-store' }
+          )
+            .then((res) => (res.ok ? res.json() : null))
+            .then((payload: { events?: BridgeSyncRelayClientEvent[] } | null) => {
+              if (Array.isArray(payload?.events)) {
+                for (const ev of payload.events) {
+                  applyIncomingBridgeRelayEvent(ev);
+                }
+              }
+            })
+            .catch(() => null);
+        }
+        void syncBridgeCatalogAndHistoryFromRemote(true);
+      } else {
+        void pollNasStatusOnce(token, true);
+      }
+    };
+    timerId = window.setTimeout(runNavSync, isTvView ? 1100 : 600);
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
   }, [
     section,
     token,
@@ -9301,7 +9347,7 @@ export default function App() {
             }
           }
           const walArray = appendBridgeWatchWalEvents(remoteWalRaw, walEvent);
-          const walContent = JSON.stringify(walArray, null, 2);
+          const walContent = JSON.stringify(walArray);
           lastBridgeWalRawRef.current = walContent;
           await writeFileToNasBridge({
             ...bridgeTarget,
@@ -9313,7 +9359,7 @@ export default function App() {
 
           if (!isMidPlaybackKeepOpenTick) {
             const cleanCatalogForWrite = stripEphemeralMediaUrlForCatalog(nextLiveItems);
-            const catalogContent = JSON.stringify(cleanCatalogForWrite, null, 2);
+            const catalogContent = JSON.stringify(cleanCatalogForWrite);
             lastBridgeCatalogRawRef.current = catalogContent;
             await writeFileToNasBridge({
               ...bridgeTarget,
@@ -9858,8 +9904,8 @@ export default function App() {
               : lastBridgeWalRawRef.current;
           const walArray = appendBridgeWatchWalEvents(remoteWalRaw, walEvent);
           const cleanCatalogForWrite = stripEphemeralMediaUrlForCatalog(nextLiveItems);
-          const catalogContent = JSON.stringify(cleanCatalogForWrite, null, 2);
-          const walContent = JSON.stringify(walArray, null, 2);
+          const catalogContent = JSON.stringify(cleanCatalogForWrite);
+          const walContent = JSON.stringify(walArray);
           lastBridgeCatalogRawRef.current = catalogContent;
           lastBridgeWalRawRef.current = walContent;
 
@@ -12343,7 +12389,7 @@ export default function App() {
     }
   };
 
-  const handleUpdateSyncMode = async (nextMode: SyncMode) => {
+  const handleUpdateSyncModeImpl = async (nextMode: SyncMode) => {
     if (!token || userRoleRef.current !== 'admin') return;
     setSyncMode(nextMode);
     if (isLocalFallbackToken(token)) {
@@ -12376,8 +12422,14 @@ export default function App() {
       body: JSON.stringify({ syncMode: nextMode }),
     });
   };
+  const handleUpdateSyncModeRef = useRef(handleUpdateSyncModeImpl);
+  handleUpdateSyncModeRef.current = handleUpdateSyncModeImpl;
+  const handleUpdateSyncMode = useCallback(
+    (nextMode: SyncMode) => handleUpdateSyncModeRef.current(nextMode),
+    []
+  );
 
-  const handleRunNasScan = async () => {
+  const handleRunNasScanImpl = async () => {
     if (!token || scanningNas || userRoleRef.current !== 'admin') return;
     setScanningNas(true);
     try {
@@ -12736,7 +12788,7 @@ export default function App() {
             mediaBreakdown: scanRes.mediaBreakdown,
             measuredAt: new Date().toISOString(),
           });
-          const catalogWriteStr = JSON.stringify(cleanMerged, null, 2);
+          const catalogWriteStr = JSON.stringify(cleanMerged);
           lastBridgeCatalogRawRef.current = catalogWriteStr;
           await writeFileToNasBridge({
             ...scanTarget,
@@ -12829,14 +12881,15 @@ export default function App() {
                 let working = cleanMerged;
                 for (let b = 0; b < 10; b++) {
                   if (batterySaverPauseSyncRef.current) break;
-                  if (document.documentElement.dataset.isTv === 'true') {
+                  const isTvScanEnrich = document.documentElement.dataset.isTv === 'true';
+                  if (isTvScanEnrich) {
                     let waitedMs = 0;
-                    while (isTvRemoteBusy(4000) && waitedMs < 20000) {
+                    while (isTvRemoteBusy(9000) && waitedMs < 24000) {
                       if (batterySaverPauseSyncRef.current) break;
-                      await new Promise((r) => window.setTimeout(r, 600));
-                      waitedMs += 600;
+                      await new Promise((r) => window.setTimeout(r, 900));
+                      waitedMs += 900;
                     }
-                    if (batterySaverPauseSyncRef.current || isTvRemoteBusy(4000)) break;
+                    if (batterySaverPauseSyncRef.current || isTvRemoteBusy(9000)) break;
                   }
                   const nextBatch = await enrichNasCatalogFromInternet(working, 24);
                   if (nextBatch.enrichedCount > 0) {
@@ -12854,13 +12907,13 @@ export default function App() {
                       void writeFileToNasBridge({
                         ...scanTarget,
                         targetPath: `${backendRoot}/config/catalog.json`,
-                        content: JSON.stringify(working, null, 2),
+                        content: JSON.stringify(working),
                         contentType: 'application/json; charset=utf-8',
                       }).catch(() => null);
                     }
                   }
                   if (nextBatch.enrichedCount === 0 || nextBatch.remainingCount === 0) break;
-                  await new Promise((r) => window.setTimeout(r, 250));
+                  await new Promise((r) => window.setTimeout(r, isTvScanEnrich ? 1100 : 250));
                 }
               } finally {
                 bridgeEnrichInFlightRef.current = false;
@@ -12892,6 +12945,9 @@ export default function App() {
       setScanningNas(false);
     }
   };
+  const handleRunNasScanRef = useRef(handleRunNasScanImpl);
+  handleRunNasScanRef.current = handleRunNasScanImpl;
+  const handleRunNasScan = useCallback(() => handleRunNasScanRef.current(), []);
 
   const stripTokenParamForServer = useCallback((rawUrl?: string): string | undefined => {
     if (!rawUrl || !rawUrl.trim()) return undefined;
@@ -12938,7 +12994,7 @@ export default function App() {
               writeFileToNasBridge({
                 ...activeBridgeTarget,
                 targetPath: `${backendRoot}/config/catalog.json`,
-                content: JSON.stringify(cleanEnriched, null, 2),
+                content: JSON.stringify(cleanEnriched),
                 contentType: 'application/json; charset=utf-8',
               }),
               writeFileToNasBridge({
@@ -13142,7 +13198,7 @@ export default function App() {
                 writeFileToNasBridge({
                   ...activeBridgeTarget,
                   targetPath: `${backendRoot}/config/catalog.json`,
-                  content: JSON.stringify(cleanEnriched, null, 2),
+                  content: JSON.stringify(cleanEnriched),
                   contentType: 'application/json; charset=utf-8',
                 }),
                 writeFileToNasBridge({
@@ -13409,7 +13465,7 @@ export default function App() {
             writeFileToNasBridge({
               ...activeBridgeTarget,
               targetPath: `${backendRoot}/config/catalog.json`,
-              content: JSON.stringify(cleanCatalog, null, 2),
+              content: JSON.stringify(cleanCatalog),
               contentType: 'application/json; charset=utf-8',
             }),
             writeFileToNasBridge({
@@ -13499,7 +13555,7 @@ export default function App() {
             writeFileToNasBridge({
               ...activeBridgeTarget,
               targetPath: `${backendRoot}/config/catalog.json`,
-              content: JSON.stringify(cleanCatalog, null, 2),
+              content: JSON.stringify(cleanCatalog),
               contentType: 'application/json; charset=utf-8',
             }),
             writeFileToNasBridge({
@@ -13666,7 +13722,7 @@ export default function App() {
         const bridgeResolved = await resolveLiveBridgeTargetAndRoot(true);
         if (bridgeResolved.bridgeTarget) {
           const { bridgeTarget, backendRoot } = bridgeResolved;
-          const catalogStr = JSON.stringify(cleanCatalog, null, 2);
+          const catalogStr = JSON.stringify(cleanCatalog);
           lastBridgeCatalogRawRef.current = catalogStr;
           void writeFileToNasBridge({
             ...bridgeTarget,
@@ -14007,31 +14063,33 @@ export default function App() {
     let cancelled = false;
     const isTv = document.documentElement.dataset.isTv === 'true';
     const isAdminUser = user.role === 'admin';
-    const queue: Array<() => Promise<unknown>> = [
-      loadProfileView,
-      loadMediaPlayerModal,
-      loadSeriesCalendarView,
-      loadFilmStartsView,
-      loadStatisticsView,
-      loadDownloadsView,
-      loadNotificationsView,
-      ...(isAdminUser ? [loadAdminView] : []),
-    ];
+    const queue: Array<() => Promise<unknown>> = isTv
+      ? [loadProfileView, loadMediaPlayerModal]
+      : [
+          loadProfileView,
+          loadMediaPlayerModal,
+          loadSeriesCalendarView,
+          loadFilmStartsView,
+          loadStatisticsView,
+          loadDownloadsView,
+          loadNotificationsView,
+          ...(isAdminUser ? [loadAdminView] : []),
+        ];
     let idx = 0;
     let timerId: number | null = null;
     const pump = () => {
       if (cancelled || idx >= queue.length) return;
-      if (document.visibilityState === 'hidden' || isTvRemoteBusy(isTv ? 5000 : 2500)) {
-        timerId = window.setTimeout(pump, isTv ? 2400 : 1400);
+      if (document.visibilityState === 'hidden' || isTvRemoteBusy(isTv ? 7000 : 2500)) {
+        timerId = window.setTimeout(pump, isTv ? 3200 : 1400);
         return;
       }
       const loadFn = queue[idx++];
       void loadFn().catch(() => null);
       if (idx < queue.length) {
-        timerId = window.setTimeout(pump, isTv ? 900 : 450);
+        timerId = window.setTimeout(pump, isTv ? 1500 : 450);
       }
     };
-    timerId = window.setTimeout(pump, isTv ? 2600 : 1100);
+    timerId = window.setTimeout(pump, isTv ? 4500 : 1100);
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
@@ -14398,7 +14456,7 @@ export default function App() {
           await writeFileToNasBridge({
             ...activeBridgeTarget,
             targetPath: `${backendRoot}/config/catalog.json`,
-            content: JSON.stringify(cleanCatalog, null, 2),
+            content: JSON.stringify(cleanCatalog),
             contentType: 'application/json; charset=utf-8',
           }).catch(() => null);
         }
@@ -15323,7 +15381,7 @@ export default function App() {
           >
             <button
               type="button"
-              onClick={() => setSection('profile')}
+              onClick={() => navigateToSection('profile')}
               title={`${user.displayName} (@${user.username}) · Profil`}
               aria-label={`Profil von ${user.displayName} bearbeiten`}
               className={`${
@@ -16920,7 +16978,7 @@ export default function App() {
                   onPersistPreferences={handlePersistProfilePreferences}
                   onPreferencesUpdated={handleProfilePreferencesUpdated}
                   onRefreshRecommendations={refreshRecommendationsSilently}
-                  libraryItems={libraryItems}
+                  libraryItems={section === 'profile' ? libraryItems : EMPTY_MUSIC_TRACKS}
                   smartHomeState={smartHomeState}
                   onSmartHomeStateChange={handleProfileSmartHomeChange}
                   batterySaverStatus={batterySaverStatus}

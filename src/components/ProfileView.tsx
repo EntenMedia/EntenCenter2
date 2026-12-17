@@ -182,28 +182,71 @@ import {
   formatPlayerSeekDurationLabel,
 } from './EntenPlayerSettingsPanel';
 import { SmartHomeSection } from './SmartHomeSection';
-import {
+import type {
   BackupRestoreData,
-  buildProfileBackupPayload,
-  clearInMemoryDriveToken,
-  downloadProfileBackupFile,
   DriveBackupFileInfo,
-  findProfileBackupFile,
-  formatBackupFileSize,
-  getProfileBackupFileName,
-  GoogleDriveAuthExpiredError,
-  listProfileBackupFiles,
   LocalPreRestoreSnapshot,
-  parseAndValidateProfileBackup,
   ParsedBackupSummary,
   ProfileBackupPayload,
-  readLocalPreRestoreSnapshot,
-  signInWithGoogleForDrive,
-  signOutGoogleForDrive,
-  subscribeGoogleAuth,
-  uploadProfileBackupFile,
 } from '../lib/googleDriveBackup';
 import { AppErrorBanner } from './AppErrorBanner';
+
+const EMPTY_MEDIA_ARRAY: NasMediaItem[] = [];
+const PRE_RESTORE_SNAPSHOT_KEY = 'entencenter_pre_restore_snapshot';
+
+type GoogleDriveBackupModule = typeof import('../lib/googleDriveBackup');
+let googleDriveBackupModulePromise: Promise<GoogleDriveBackupModule> | null = null;
+function loadGoogleDriveBackupModule(): Promise<GoogleDriveBackupModule> {
+  if (!googleDriveBackupModulePromise) {
+    googleDriveBackupModulePromise = import('../lib/googleDriveBackup');
+  }
+  return googleDriveBackupModulePromise;
+}
+
+function getProfileBackupFileName(username: string): string {
+  const safeUsername = username.replace(/[^a-zA-Z0-9_-]/g, '_');
+  return `entencenter-profil-${safeUsername}.json`;
+}
+
+function formatBackupFileSize(sizeStr?: string | number): string {
+  const bytes = typeof sizeStr === 'number' ? sizeStr : Number(sizeStr ?? 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) return 'Unbekannte Größe';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1).replace('.', ',')} KB`;
+  const mb = kb / 1024;
+  return `${mb.toFixed(2).replace('.', ',')} MB`;
+}
+
+function readLocalPreRestoreSnapshotSync(username?: string): LocalPreRestoreSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(PRE_RESTORE_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LocalPreRestoreSnapshot>;
+    if (!parsed || typeof parsed !== 'object' || !parsed.preferences || !parsed.savedAt) {
+      return null;
+    }
+    if (username && parsed.username && parsed.username.toLowerCase() !== username.toLowerCase()) {
+      return null;
+    }
+    return {
+      savedAt: parsed.savedAt,
+      username: parsed.username || username || '',
+      preferences: parsed.preferences,
+      watchlistMediaIds: Array.isArray(parsed.watchlistMediaIds) ? parsed.watchlistMediaIds : [],
+      favoriteSeries: Array.isArray(parsed.favoriteSeries) ? parsed.favoriteSeries : [],
+      favoriteFilms: Array.isArray(parsed.favoriteFilms) ? parsed.favoriteFilms : [],
+      favoritePhotoIds: Array.isArray(parsed.favoritePhotoIds) ? parsed.favoritePhotoIds : [],
+      watchHistory: Array.isArray(parsed.watchHistory) ? parsed.watchHistory : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isDriveAuthExpiredError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'GoogleDriveAuthExpiredError';
+}
 
 async function resizeImageToAvatarDataUrl(file: File): Promise<string> {
   if (!file.type.startsWith('image/')) {
@@ -697,7 +740,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     summary: ParsedBackupSummary;
   } | null>(null);
   const [localPreRestoreSnapshot, setLocalPreRestoreSnapshot] =
-    useState<LocalPreRestoreSnapshot | null>(() => readLocalPreRestoreSnapshot(user.username));
+    useState<LocalPreRestoreSnapshot | null>(null);
 
   type NasSubSectionKey = 'storage' | 'scan' | 'auth' | 'security';
   const [nasSubOpen, setNasSubOpen] = useState<Record<NasSubSectionKey, boolean>>({
@@ -836,9 +879,13 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     nasSettings: false,
   });
 
-  const toggleSection = (key: ProfileSectionKey) => {
+  const toggleSection = useCallback((key: ProfileSectionKey) => {
     setOpenSections((prev) => ({ ...prev, [key]: !prev[key] }));
-  };
+  }, []);
+
+  const handleToggleSmartHomeSection = useCallback(() => {
+    toggleSection('smartHome');
+  }, [toggleSection]);
 
   const allExpanded = Object.values(openSections).every(Boolean);
   const toggleAllSections = () => {
@@ -1827,33 +1874,44 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   }, [user.username, user.displayName]);
 
   useEffect(() => {
-    return subscribeGoogleAuth((fbUser, inMemoryToken) => {
-      setGoogleUser(fbUser);
-      setGoogleAccessToken(inMemoryToken);
-      if (!inMemoryToken) {
-        setDriveExistingFile(null);
-      }
+    if (!openSections.driveBackup) return;
+    let cancelled = false;
+    let unsubscribe: (() => void) | null = null;
+    void loadGoogleDriveBackupModule().then((mod) => {
+      if (cancelled) return;
+      unsubscribe = mod.subscribeGoogleAuth((fbUser, inMemoryToken) => {
+        setGoogleUser(fbUser);
+        setGoogleAccessToken(inMemoryToken);
+        if (!inMemoryToken) {
+          setDriveExistingFile(null);
+        }
+      });
     });
-  }, []);
+    return () => {
+      cancelled = true;
+      unsubscribe?.();
+    };
+  }, [openSections.driveBackup]);
 
   const refreshDriveFileStatus = useCallback(
     async (accessToken: string) => {
       setDriveChecking(true);
       setDriveError(null);
       try {
+        const mod = await loadGoogleDriveBackupModule();
         const [found, allFiles] = await Promise.all([
-          findProfileBackupFile(accessToken, user.username),
-          listProfileBackupFiles(accessToken, user.username).catch(() => [] as DriveBackupFileInfo[]),
+          mod.findProfileBackupFile(accessToken, user.username),
+          mod.listProfileBackupFiles(accessToken, user.username).catch(() => [] as DriveBackupFileInfo[]),
         ]);
         setDriveExistingFile(found);
         const merged = allFiles.length > 0 ? allFiles : found ? [found] : [];
         setDriveBackupFiles(merged);
       } catch (err) {
-        if (err instanceof GoogleDriveAuthExpiredError) {
+        if (isDriveAuthExpiredError(err)) {
           setGoogleAccessToken(null);
           setDriveExistingFile(null);
           setDriveBackupFiles([]);
-          setDriveError(err.message);
+          setDriveError(err instanceof Error ? err.message : 'Google-Drive-Sitzung abgelaufen.');
         } else {
           setDriveError(
             err instanceof Error
@@ -1869,17 +1927,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   );
 
   useEffect(() => {
-    setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshot(user.username));
-  }, [user.username]);
-
-  useEffect(() => {
     if (!openSections.driveBackup) return;
+    setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshotSync(user.username));
     if (googleAccessToken) {
       void refreshDriveFileStatus(googleAccessToken);
     } else {
       setDriveBackupFiles([]);
     }
-  }, [googleAccessToken, openSections.driveBackup, refreshDriveFileStatus]);
+  }, [googleAccessToken, openSections.driveBackup, refreshDriveFileStatus, user.username]);
 
   const handleAvatarFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -2013,7 +2068,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     setDriveError(null);
     setDriveNotice(null);
     try {
-      const { user: fbUser, accessToken } = await signInWithGoogleForDrive();
+      const mod = await loadGoogleDriveBackupModule();
+      const { user: fbUser, accessToken } = await mod.signInWithGoogleForDrive();
       setGoogleUser(fbUser);
       setGoogleAccessToken(accessToken);
       setDriveNotice(
@@ -2038,7 +2094,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     setDriveError(null);
     setDriveNotice(null);
     try {
-      await signOutGoogleForDrive();
+      const mod = await loadGoogleDriveBackupModule();
+      await mod.signOutGoogleForDrive();
       setGoogleUser(null);
       setGoogleAccessToken(null);
       setDriveExistingFile(null);
@@ -2114,13 +2171,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     setDriveError(null);
     setDriveNotice(null);
 
+    const mod = await loadGoogleDriveBackupModule();
     try {
       const [nasSummary, restoreData, existingFile] = await Promise.all([
         collectNasSummaryForBackup(),
         onCollectBackupRestoreData ? Promise.resolve(onCollectBackupRestoreData()) : Promise.resolve(undefined),
-        findProfileBackupFile(googleAccessToken, user.username),
+        mod.findProfileBackupFile(googleAccessToken, user.username),
       ]);
-      const payload = buildProfileBackupPayload(user, preferences, nasSummary, restoreData);
+      const payload = mod.buildProfileBackupPayload(user, preferences, nasSummary, restoreData);
 
       if (existingFile) {
         setDriveExistingFile(existingFile);
@@ -2128,7 +2186,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
         return;
       }
 
-      const created = await uploadProfileBackupFile(googleAccessToken, payload);
+      const created = await mod.uploadProfileBackupFile(googleAccessToken, payload);
       setDriveExistingFile(created);
       setDriveLastSavedFile(created);
       setDriveNotice(
@@ -2136,8 +2194,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       );
       void refreshDriveFileStatus(googleAccessToken);
     } catch (err) {
-      if (err instanceof GoogleDriveAuthExpiredError) {
-        clearInMemoryDriveToken();
+      if (isDriveAuthExpiredError(err)) {
+        mod.clearInMemoryDriveToken();
         setGoogleAccessToken(null);
         setDriveExistingFile(null);
       }
@@ -2159,8 +2217,9 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     setDriveError(null);
     setDriveNotice(null);
 
+    const mod = await loadGoogleDriveBackupModule();
     try {
-      const updated = await uploadProfileBackupFile(
+      const updated = await mod.uploadProfileBackupFile(
         googleAccessToken,
         payload,
         existingFile.id
@@ -2174,8 +2233,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       void refreshDriveFileStatus(googleAccessToken);
     } catch (err) {
       setPendingOverwrite(null);
-      if (err instanceof GoogleDriveAuthExpiredError) {
-        clearInMemoryDriveToken();
+      if (isDriveAuthExpiredError(err)) {
+        mod.clearInMemoryDriveToken();
         setGoogleAccessToken(null);
         setDriveExistingFile(null);
       }
@@ -2190,8 +2249,9 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   };
 
   const handleInspectDriveBackupForRestore = async (file: DriveBackupFileInfo) => {
+    const mod = await loadGoogleDriveBackupModule();
     if (!googleAccessToken) {
-      setDriveRestoreError(new GoogleDriveAuthExpiredError());
+      setDriveRestoreError(new mod.GoogleDriveAuthExpiredError());
       return;
     }
     setDrivePreparingRestoreId(file.id);
@@ -2199,8 +2259,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
     setDriveRestoreNotice(null);
     setDriveRestoreRetryTarget({ kind: 'inspect', file });
     try {
-      const rawJson = await downloadProfileBackupFile(googleAccessToken, file.id);
-      const parsed = parseAndValidateProfileBackup(rawJson);
+      const rawJson = await mod.downloadProfileBackupFile(googleAccessToken, file.id);
+      const parsed = mod.parseAndValidateProfileBackup(rawJson);
       if (!parsed.ok) {
         setDriveRestoreError(new Error(parsed.error));
         return;
@@ -2212,8 +2272,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
         summary: parsed.summary,
       });
     } catch (err) {
-      if (err instanceof GoogleDriveAuthExpiredError) {
-        clearInMemoryDriveToken();
+      if (isDriveAuthExpiredError(err)) {
+        mod.clearInMemoryDriveToken();
         setGoogleAccessToken(null);
         setDriveExistingFile(null);
         setDriveBackupFiles([]);
@@ -2242,7 +2302,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
           setDriveRestoreProgress({ label: stepLabel, percent });
         },
       });
-      setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshot(user.username));
+      setLocalPreRestoreSnapshot(readLocalPreRestoreSnapshotSync(user.username));
       setPendingRestoreConfirm(null);
       setDriveRestoreRetryTarget(null);
       setDriveRestoreProgress(null);
@@ -2264,7 +2324,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
   };
 
   const handleRestoreLocalPreSnapshot = async () => {
-    const snap = readLocalPreRestoreSnapshot(user.username);
+    const snap = readLocalPreRestoreSnapshotSync(user.username);
     if (!snap || !onRestoreBackupPayload) return;
     setDriveRestoring(true);
     setDriveRestoreError(null);
@@ -3706,7 +3766,7 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
           : (THEME_OPTIONS.find((t) => t.id === preferences.theme)?.name ?? 'Cinema Gold');
 
   return (
-    <div className="max-w-5xl mx-auto space-y-5">
+    <div data-dp-accordion-root="true" className="max-w-5xl mx-auto space-y-5">
       {/* Kompakte Profil-Kopfzeile mit Profilbild-Steuerung & Alle auf-/zuklappen */}
       <section className="bg-[#121722] border border-slate-800/80 rounded-2xl p-5 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
@@ -3952,9 +4012,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt: Einstellungen */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.settings ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('settings')}
           aria-expanded={openSections.settings}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -4340,9 +4405,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 1: Benutzernamen & Passwort ändern */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.credentials ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('credentials')}
           aria-expanded={openSections.credentials}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -4563,9 +4633,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 2: Design & Farbthema */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.theme ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('theme')}
           aria-expanded={openSections.theme}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -4646,7 +4721,10 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              <div
+                data-dp-structural-grid="true"
+                className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"
+              >
                 {THEME_OPTIONS.filter(
                   (t) => t.id !== 'light' && t.id !== 'high-contrast'
                 ).map((themeOpt) => {
@@ -6961,9 +7039,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 3: Startbildschirm-Reihenfolge (alle Rubriken frei sortierbar & einzeln ausblendbar) */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.homeOrder ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('homeOrder')}
           aria-expanded={openSections.homeOrder}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -7265,9 +7348,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 3b: Startbildschirm-Reihenfolge separat für Android TV & Google TV */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.tvHomeOrder ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('tvHomeOrder')}
           aria-expanded={openSections.tvHomeOrder}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -7487,9 +7575,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt: Google TV Startbildschirm-Kanäle */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.googleTv ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('googleTv')}
           aria-expanded={openSections.googleTv}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 transition-colors"
@@ -7752,9 +7845,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt: Einstellung Enten Player */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.entenPlayer ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('entenPlayer')}
           aria-expanded={openSections.entenPlayer}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -7809,9 +7907,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 4: Audio- & MP3-Player-Einstellung */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.audio ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('audio')}
           aria-expanded={openSections.audio}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -7939,9 +8042,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 4b: Energiesparmodus (Battery-Saver) */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.batterySaver ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('batterySaver')}
           aria-expanded={openSections.batterySaver}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -8173,9 +8281,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Unterpunkt 5: Google Drive Profil-Backup */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.driveBackup ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('driveBackup')}
           aria-expanded={openSections.driveBackup}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -8529,9 +8642,14 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
       </section>
 
       {/* Einziger gebündelter NAS-Punkt: NAS-Einstellungen mit auf- & zuklappbaren Unterpunkten */}
-      <section className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden">
+      <section
+        data-dp-accordion-section="true"
+        data-dp-open={openSections.nasSettings ? 'true' : undefined}
+        className="bg-[#121722] border border-slate-800/80 rounded-2xl overflow-hidden"
+      >
         <button
           type="button"
+          data-dp-section-header="true"
           onClick={() => toggleSection('nasSettings')}
           aria-expanded={openSections.nasSettings}
           className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-slate-800/25 transition-colors"
@@ -9990,8 +10108,8 @@ const ProfileViewComponent: React.FC<ProfileViewProps> = ({
         user={user}
         token={token}
         isOpen={openSections.smartHome}
-        onToggleOpen={() => toggleSection('smartHome')}
-        libraryItems={libraryItems}
+        onToggleOpen={handleToggleSmartHomeSection}
+        libraryItems={openSections.smartHome ? libraryItems : EMPTY_MEDIA_ARRAY}
         liveRemoteState={smartHomeState}
         onRemoteStateChange={onSmartHomeStateChange}
       />

@@ -1342,20 +1342,40 @@ class MainActivity : ComponentActivity() {
             webView.visibility == View.VISIBLE &&
             (isDpadDirectional || event.keyCode == KeyEvent.KEYCODE_DPAD_CENTER)
         ) {
+            val dpadBit = when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP -> 1
+                KeyEvent.KEYCODE_DPAD_DOWN -> 2
+                KeyEvent.KEYCODE_DPAD_LEFT -> 4
+                KeyEvent.KEYCODE_DPAD_RIGHT -> 8
+                else -> 16
+            }
             if (event.action == KeyEvent.ACTION_DOWN) {
+                val nowUptime = SystemClock.uptimeMillis()
+                val eventAgeMs = nowUptime - event.eventTime
                 if (event.repeatCount > 0) {
-                    val nowUptime = SystemClock.uptimeMillis()
-                    if (nowUptime - event.eventTime > 220L) {
+                    if (eventAgeMs > 160L) {
+                        suppressedTvDpadUpMask = suppressedTvDpadUpMask or dpadBit
                         return true
                     }
-                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 40L) {
+                    if (event.keyCode == lastTvDpadKeyCode && (event.eventTime - lastTvDpadRepeatTimeMs) < 48L) {
+                        suppressedTvDpadUpMask = suppressedTvDpadUpMask or dpadBit
                         return true
                     }
+                } else if (isDpadDirectional && eventAgeMs > 320L) {
+                    // Drop stale queued directional taps accumulated during heavy frames so focus never overshoots.
+                    suppressedTvDpadUpMask = suppressedTvDpadUpMask or dpadBit
+                    return true
                 }
+                suppressedTvDpadUpMask = suppressedTvDpadUpMask and dpadBit.inv()
                 lastTvDpadKeyCode = event.keyCode
                 lastTvDpadRepeatTimeMs = event.eventTime
                 if (!webView.hasFocus()) {
                     webView.requestFocus()
+                }
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                if ((suppressedTvDpadUpMask and dpadBit) != 0) {
+                    suppressedTvDpadUpMask = suppressedTvDpadUpMask and dpadBit.inv()
+                    return true
                 }
             }
             return webView.dispatchKeyEvent(event)
@@ -1374,6 +1394,7 @@ class MainActivity : ComponentActivity() {
 
     private var lastTvDpadKeyCode: Int = 0
     private var lastTvDpadRepeatTimeMs: Long = 0L
+    private var suppressedTvDpadUpMask: Int = 0
 
     private fun dispatchAppLifecycleToWebView(phase: String) {
         if (!::webView.isInitialized || isDestroyed) return
