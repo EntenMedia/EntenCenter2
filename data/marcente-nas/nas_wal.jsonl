@@ -1,0 +1,6 @@
+{"ts":"2026-12-17T17:13:28.254Z","event":"CALENDAR_INTERNET_REFRESHED","username":"kevin","payload":{"at":"2026-12-17T17:13:28.254Z"}}
+{"ts":"2026-12-17T17:20:40.155Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true,"profileFolder":"/mnt/nas/.entencenter/profiles/kevin"}}
+{"ts":"2026-12-17T17:20:47.271Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true,"profileFolder":"/mnt/nas/.entencenter/profiles/kevin"}}
+{"ts":"2026-12-17T17:21:32.930Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true,"profileFolder":"/mnt/nas/.entencenter/profiles/kevin"}}
+{"ts":"2026-12-17T17:23:46.822Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true,"profileFolder":"/mnt/nas/.entencenter/profiles/kevin"}}
+{"ts":"2026-12-17T17:24:01.833Z","event":"USER_LOGIN","username":"kevin","payload":{"zeroLocalFootprint":true,"profileFolder":"/mnt/nas/.entencenter/profiles/kevin"}}

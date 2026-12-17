@@ -67,6 +67,7 @@ import {
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
+import { handleRetainedCoverLoad } from '../lib/coverImageCache';
 import { StarRatingControl } from './StarRatingControl';
 import {
   AskDuckCollectionType,
@@ -638,9 +639,10 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               src={design4ThumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
+              loading="eager"
               fetchPriority={prioritizeImage ? 'high' : undefined}
-              decoding="async"
+              decoding="sync"
+              onLoad={handleRetainedCoverLoad}
               onError={(e) => {
                 if (
                   (item.kind === 'movie' || item.kind === 'series') &&
@@ -1252,9 +1254,10 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
               src={thumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
+              loading="eager"
               fetchPriority={prioritizeImage ? 'high' : undefined}
-              decoding="async"
+              decoding="sync"
+              onLoad={handleRetainedCoverLoad}
               onError={(e) => {
                 if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                   e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -2213,7 +2216,8 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                     referrerPolicy="no-referrer"
                     loading="eager"
                     fetchPriority="high"
-                    decoding="async"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                         e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -2463,7 +2467,8 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       referrerPolicy="no-referrer"
                       loading="eager"
                       fetchPriority="high"
-                      decoding="async"
+                      decoding="sync"
+                      onLoad={handleRetainedCoverLoad}
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                           e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -2700,8 +2705,9 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
               alt={currentRecommendedEntry.item.title}
               referrerPolicy="no-referrer"
               loading="eager"
-              decoding="async"
+              decoding="sync"
               fetchPriority="high"
+              onLoad={handleRetainedCoverLoad}
               onError={(e) => {
                 if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                   e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -2770,7 +2776,9 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                   src={resolveEffectiveMediaCoverUrl(currentRecommendedEntry.item)}
                   alt={currentRecommendedEntry.item.title}
                   referrerPolicy="no-referrer"
-                  decoding="async"
+                  loading="eager"
+                  decoding="sync"
+                  onLoad={handleRetainedCoverLoad}
                   onError={(e) => {
                     if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                       e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -7219,8 +7227,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           src={resolveEffectiveMediaCoverUrl(mediaItem)}
                           alt={mediaItem.title}
                           referrerPolicy="no-referrer"
-                          loading="lazy"
-                          decoding="async"
+                          loading="eager"
+                          decoding="sync"
+                          onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (
                               (mediaItem.kind === 'movie' || mediaItem.kind === 'series') &&
@@ -7662,8 +7671,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
-                    loading="lazy"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}
@@ -7750,8 +7760,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
-                    loading="lazy"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}
@@ -7840,8 +7851,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
-                    loading="lazy"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
                     }}
@@ -8144,8 +8156,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           src={rel.coverUrl || MISSING_MEDIA_COVER_URL}
                           alt={rel.seriesTitle}
                           referrerPolicy="no-referrer"
-                          loading="lazy"
-                          decoding="async"
+                          loading="eager"
+                          decoding="sync"
+                          onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                               e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -8240,8 +8253,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           src={rel.coverUrl || MISSING_MEDIA_COVER_URL}
                           alt={rel.seriesTitle}
                           referrerPolicy="no-referrer"
-                          loading="lazy"
-                          decoding="async"
+                          loading="eager"
+                          decoding="sync"
+                          onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                               e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -8337,8 +8351,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           src={thumbUrl || MISSING_MEDIA_COVER_URL}
                           alt={film.title}
                           referrerPolicy="no-referrer"
-                          loading="lazy"
-                          decoding="async"
+                          loading="eager"
+                          decoding="sync"
+                          onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                               e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -9352,7 +9367,8 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             alt={design4HeroItem.title}
                             referrerPolicy="no-referrer"
                             loading="eager"
-                            decoding="async"
+                            decoding="sync"
+                            onLoad={handleRetainedCoverLoad}
                             className="w-full h-full object-cover"
                           />
                         </div>
@@ -9556,8 +9572,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                         src={resolveEffectiveMediaCoverUrl(tvSpotlightItem)}
                         alt={tvSpotlightItem.title}
                         referrerPolicy="no-referrer"
-                        decoding="async"
+                        loading="eager"
+                        decoding="sync"
                         fetchPriority="high"
+                        onLoad={handleRetainedCoverLoad}
                         onError={(e) => {
                           if (
                             (tvSpotlightItem.kind === 'movie' ||
@@ -9979,8 +9997,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             src={coverUrl}
                             alt={item.title}
                             referrerPolicy="no-referrer"
-                            loading={idx < (displayInfo.isTv ? 6 : 12) ? 'eager' : 'lazy'}
-                            decoding="async"
+                            loading="eager"
+                            decoding="sync"
+                            onLoad={handleRetainedCoverLoad}
                             onError={(e) => {
                               e.currentTarget.style.display = 'none';
                             }}
@@ -10458,7 +10477,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 src={mem.coverUrl}
                                 alt={mem.title}
                                 referrerPolicy="no-referrer"
-                                loading="lazy"
+                                loading="eager"
+                                decoding="sync"
+                                onLoad={handleRetainedCoverLoad}
                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                               />
                               <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/30 to-transparent" />
@@ -10563,7 +10584,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               src={resolveEffectiveMediaCoverUrl(favoritePhotos[0])}
                               alt="Beste Bilder (Favoriten)"
                               referrerPolicy="no-referrer"
-                              loading="lazy"
+                              loading="eager"
+                              decoding="sync"
+                              onLoad={handleRetainedCoverLoad}
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             />
                             <div className="absolute inset-0 bg-gradient-to-t from-black/85 via-black/25 to-transparent" />
@@ -10659,7 +10682,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 src={album.coverUrl}
                                 alt={album.name}
                                 referrerPolicy="no-referrer"
-                                loading="lazy"
+                                loading="eager"
+                                decoding="sync"
+                                onLoad={handleRetainedCoverLoad}
                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                               />
                               <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/15 to-transparent" />
@@ -11335,7 +11360,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     src={resolveEffectiveMediaCoverUrl(selectedMedia)}
                     alt={selectedMedia.title}
                     referrerPolicy="no-referrer"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (
                         (selectedMedia.kind === 'movie' || selectedMedia.kind === 'series') &&
@@ -11500,8 +11527,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     src={url}
                                     alt={`Cover-Option ${idx + 1}`}
                                     referrerPolicy="no-referrer"
-                                    loading="lazy"
-                                    decoding="async"
+                                    loading="eager"
+                                    decoding="sync"
+                                    onLoad={handleRetainedCoverLoad}
                                     className="w-full h-full object-contain bg-slate-950"
                                   />
                                   {isActive && (
@@ -11626,8 +11654,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     src={cand.coverUrl || MISSING_MEDIA_COVER_URL}
                                     alt={cand.title}
                                     referrerPolicy="no-referrer"
-                                    loading="lazy"
-                                    decoding="async"
+                                    loading="eager"
+                                    decoding="sync"
+                                    onLoad={handleRetainedCoverLoad}
                                     onError={(e) => {
                                       if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                                         e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -12657,8 +12686,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                   '0'
                                 )}E${String(ep.episode).padStart(2, '0')} ${ep.title}`}
                                 referrerPolicy="no-referrer"
-                                loading="lazy"
-                                decoding="async"
+                                loading="eager"
+                                decoding="sync"
+                                onLoad={handleRetainedCoverLoad}
                                 className="w-full h-full object-cover group-hover/still:scale-105 transition-transform duration-300"
                               />
                               <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/15 to-transparent flex items-center justify-center">

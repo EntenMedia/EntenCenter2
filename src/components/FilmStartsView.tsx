@@ -35,6 +35,7 @@ import {
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
 } from '../data/coverAssets';
+import { handleRetainedCoverLoad } from '../lib/coverImageCache';
 import {
   fetchFilmStartDetailsAndTrailers,
   getCalendarFilmMaxDateIso,
@@ -815,8 +816,9 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     src={poster}
                     alt={`Filmplakat von ${rel.title}`}
                     referrerPolicy="no-referrer"
-                    loading="lazy"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
                       const fallback = getFallbackCover(rel);
@@ -1036,7 +1038,9 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     src={selectedFilm.posterUrl || getFallbackCover(selectedFilm)}
                     alt={`Poster von ${selectedFilm.title}`}
                     referrerPolicy="no-referrer"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
                       const fallback = getFallbackCover(selectedFilm);

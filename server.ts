@@ -8355,6 +8355,9 @@ app.get('/api/nas/media/:id/stream', (req: Request, res: Response) => {
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Content-Length', String(fileSize));
   res.setHeader('Content-Type', mimeType);
+  if (mimeType.startsWith('image/') && !isDownload) {
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+  }
   if (req.method === 'HEAD') {
     res.end();
     return;
@@ -26962,7 +26965,10 @@ app.get('/api/nas/storage/stream', async (req: Request, res: Response) => {
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Length', String(contentLen));
       res.setHeader('Content-Type', mimeType);
-      res.setHeader('Cache-Control', 'private, max-age=60');
+      res.setHeader(
+        'Cache-Control',
+        mimeType.startsWith('image/') && !isDownload ? 'private, max-age=3600' : 'private, max-age=60'
+      );
       if (isDownload) {
         res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(downloadName)}"`);
       }

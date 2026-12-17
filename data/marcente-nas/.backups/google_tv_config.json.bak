@@ -6,29 +6,85 @@
       "deviceName": "Tablet-Browser",
       "deviceKind": "tablet",
       "isTv": false,
-      "lastSeenAt": "2026-12-16T13:22:14.424Z",
+      "lastSeenAt": "2026-12-17T17:23:32.932Z",
       "firstSetupByUsername": null,
       "priorityUsername": null,
       "priorityAutoAssigned": false,
       "publishedChannelKeys": [],
       "publishedChannelLabels": [],
       "publishedAt": null,
-      "updatedAt": "2026-12-16T13:22:14.424Z"
+      "updatedAt": "2026-12-17T17:23:32.932Z"
     },
     "dev-0b6383cd-d935-48ea-9bbf-d61b3a7b32f6": {
       "deviceId": "dev-0b6383cd-d935-48ea-9bbf-d61b3a7b32f6",
       "deviceName": "Tablet-Browser",
       "deviceKind": "tablet",
       "isTv": false,
-      "lastSeenAt": "2026-12-17T11:34:56.489Z",
+      "lastSeenAt": "2026-12-17T11:37:06.277Z",
       "firstSetupByUsername": null,
       "priorityUsername": null,
       "priorityAutoAssigned": false,
       "publishedChannelKeys": [],
       "publishedChannelLabels": [],
       "publishedAt": null,
-      "updatedAt": "2026-12-17T11:34:56.489Z"
+      "updatedAt": "2026-12-17T11:37:06.277Z"
+    },
+    "dev-42827a40-d15c-4ad5-be7f-61d9a73706ad": {
+      "deviceId": "dev-42827a40-d15c-4ad5-be7f-61d9a73706ad",
+      "deviceName": "Android TV",
+      "deviceKind": "tv",
+      "isTv": true,
+      "lastSeenAt": "2026-12-17T17:20:40.446Z",
+      "firstSetupByUsername": null,
+      "priorityUsername": null,
+      "priorityAutoAssigned": false,
+      "publishedChannelKeys": [],
+      "publishedChannelLabels": [],
+      "publishedAt": null,
+      "updatedAt": "2026-12-17T17:20:40.446Z"
+    },
+    "dev-5fdced41-8321-4fda-91aa-783c7ae7aa1a": {
+      "deviceId": "dev-5fdced41-8321-4fda-91aa-783c7ae7aa1a",
+      "deviceName": "Google TV",
+      "deviceKind": "tv",
+      "isTv": true,
+      "lastSeenAt": "2026-12-17T17:20:47.509Z",
+      "firstSetupByUsername": null,
+      "priorityUsername": null,
+      "priorityAutoAssigned": false,
+      "publishedChannelKeys": [],
+      "publishedChannelLabels": [],
+      "publishedAt": null,
+      "updatedAt": "2026-12-17T17:20:47.509Z"
+    },
+    "dev-63a31445-203f-4e60-8d9a-e4d2185bc273": {
+      "deviceId": "dev-63a31445-203f-4e60-8d9a-e4d2185bc273",
+      "deviceName": "Tablet-Browser",
+      "deviceKind": "tablet",
+      "isTv": false,
+      "lastSeenAt": "2026-12-17T17:21:33.169Z",
+      "firstSetupByUsername": null,
+      "priorityUsername": null,
+      "priorityAutoAssigned": false,
+      "publishedChannelKeys": [],
+      "publishedChannelLabels": [],
+      "publishedAt": null,
+      "updatedAt": "2026-12-17T17:21:33.169Z"
+    },
+    "dev-a1ee4cdb-1fbb-4af0-8271-64eee3c2184f": {
+      "deviceId": "dev-a1ee4cdb-1fbb-4af0-8271-64eee3c2184f",
+      "deviceName": "Tablet-Browser",
+      "deviceKind": "tablet",
+      "isTv": false,
+      "lastSeenAt": "2026-12-17T17:23:47.063Z",
+      "firstSetupByUsername": null,
+      "priorityUsername": null,
+      "priorityAutoAssigned": false,
+      "publishedChannelKeys": [],
+      "publishedChannelLabels": [],
+      "publishedAt": null,
+      "updatedAt": "2026-12-17T17:23:47.063Z"
     }
   },
-  "updatedAt": "2026-12-17T11:34:56.489Z"
+  "updatedAt": "2026-12-17T17:23:47.064Z"
 }

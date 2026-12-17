@@ -38,6 +38,7 @@ import {
 } from '../types/marcente';
 import { GERMAN_PROVIDER_GROUPS } from '../data/germanProviders';
 import { MISSING_MEDIA_COVER_URL } from '../data/coverAssets';
+import { handleRetainedCoverLoad } from '../lib/coverImageCache';
 import {
   SERIES_CALENDAR_FETCH_DAYS,
   getCalendarFilmMaxDateIso,
@@ -1028,8 +1029,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                       src={rel.coverUrl || MISSING_MEDIA_COVER_URL}
                       alt={rel.seriesTitle}
                       referrerPolicy="no-referrer"
-                      loading="lazy"
-                      decoding="async"
+                      loading="eager"
+                      decoding="sync"
+                      onLoad={handleRetainedCoverLoad}
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                           e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -1299,7 +1301,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                     src={selectedRelease.coverUrl || MISSING_MEDIA_COVER_URL}
                     alt={selectedRelease.seriesTitle}
                     referrerPolicy="no-referrer"
-                    decoding="async"
+                    loading="eager"
+                    decoding="sync"
+                    onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                         e.currentTarget.dataset.coverFallbackApplied = '1';
@@ -1634,8 +1638,9 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                       src={cand.coverUrl || MISSING_MEDIA_COVER_URL}
                       alt={cand.title}
                       referrerPolicy="no-referrer"
-                      loading="lazy"
-                      decoding="async"
+                      loading="eager"
+                      decoding="sync"
+                      onLoad={handleRetainedCoverLoad}
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
                           e.currentTarget.dataset.coverFallbackApplied = '1';
