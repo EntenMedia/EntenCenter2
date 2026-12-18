@@ -35,6 +35,50 @@ let passInteractableCache: WeakMap<HTMLElement, boolean> | null = null;
 let passRootDialogsCache: HTMLElement[] | null = null;
 let passClearScheduled = false;
 
+let cachedHeaderEl: HTMLElement | null = null;
+let cachedDesktopSidebarEl: HTMLElement | null = null;
+let cachedMainEl: HTMLElement | null = null;
+let cachedEntenRootEl: HTMLElement | null = null;
+
+function resolveCachedSelector(
+  slot: 'header' | 'sidebar' | 'main' | 'enten',
+  selector: string
+): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  let el =
+    slot === 'header'
+      ? cachedHeaderEl
+      : slot === 'sidebar'
+        ? cachedDesktopSidebarEl
+        : slot === 'main'
+          ? cachedMainEl
+          : cachedEntenRootEl;
+  if (!el || !el.isConnected) {
+    el = document.querySelector<HTMLElement>(selector);
+    if (slot === 'header') cachedHeaderEl = el;
+    else if (slot === 'sidebar') cachedDesktopSidebarEl = el;
+    else if (slot === 'main') cachedMainEl = el;
+    else cachedEntenRootEl = el;
+  }
+  return el;
+}
+
+export function getCachedAppHeader(): HTMLElement | null {
+  return resolveCachedSelector('header', 'header[data-app-header="true"]');
+}
+
+export function getCachedDesktopSidebar(): HTMLElement | null {
+  return resolveCachedSelector('sidebar', 'aside[data-app-sidebar="desktop"]');
+}
+
+export function getCachedAppMain(): HTMLElement | null {
+  return resolveCachedSelector('main', 'main[data-app-main="true"]');
+}
+
+export function getCachedEntenRoot(): HTMLElement | null {
+  return resolveCachedSelector('enten', '[data-ententheke-root="true"]');
+}
+
 function clearSpatialPassCaches(): void {
   passRectCache = null;
   passInteractableCache = null;
@@ -440,11 +484,13 @@ function intervalOverlap(aStart: number, aEnd: number, bStart: number, bEnd: num
 
 function findFastRowHorizontalNeighbor(
   current: HTMLElement,
-  direction: 'left' | 'right'
+  direction: 'left' | 'right',
+  knownArticle?: HTMLElement | null,
+  knownTrack?: HTMLElement | null
 ): HTMLElement | null {
   if (current.dataset.dpCardPrimary === 'true') {
-    const article = current.closest('article');
-    const track = article?.closest<HTMLElement>('[data-dp-row-track="true"]');
+    const article = knownArticle ?? current.closest('article');
+    const track = knownTrack ?? article?.closest<HTMLElement>('[data-dp-row-track="true"]');
     if (article && track) {
       let sibling =
         direction === 'right' ? article.nextElementSibling : article.previousElementSibling;
@@ -848,16 +894,25 @@ export function findNextSpatialElement(
   if (current && scopeRoot.contains(current)) {
     // 1. O(1) fast path along horizontal poster rows & row opener buttons
     if (direction === 'left' || direction === 'right') {
-      const isRowTrackCard =
-        current.dataset.dpCardPrimary === 'true' && Boolean(current.closest('[data-dp-row-track="true"]'));
+      const isCardPrimary = current.dataset.dpCardPrimary === 'true';
       const isRowOpener = current.dataset.dpRowOpener === 'true';
-      if (isRowTrackCard || isRowOpener) {
+      if (isCardPrimary) {
+        const article = current.closest('article');
+        const track = article?.closest<HTMLElement>('[data-dp-row-track="true"]');
+        if (article && track) {
+          const fastNeighbor = findFastRowHorizontalNeighbor(current, direction, article, track);
+          if (fastNeighbor) {
+            return fastNeighbor;
+          }
+          if (direction === 'right') return null;
+        }
+      } else if (isRowOpener) {
         const fastNeighbor = findFastRowHorizontalNeighbor(current, direction);
         if (fastNeighbor) {
           return fastNeighbor;
         }
         if (direction === 'right') return null;
-        if (direction === 'left' && isRowOpener) return null;
+        if (direction === 'left') return null;
       }
     }
 
@@ -1497,12 +1552,13 @@ export function focusSpatialElement(target: HTMLElement, instant = false): void 
     const vh = window.innerHeight || document.documentElement.clientHeight || 720;
     const safeVerticalPad = Math.max(24, overscanY * 2 + 12);
     const safeHeight = Math.max(120, vh - safeVerticalPad);
-    const homeSecRect = !inHeader && !inHomeControls && homeSection ? homeSection.getBoundingClientRect() : null;
+    const homeSecRect =
+      !inHeader && !inHomeControls && homeSection ? resolveElementRect(homeSection) : null;
     const homeSecHeight = homeSecRect ? homeSecRect.height : 0;
     const homeSecAbsTop = homeSecRect ? homeSecRect.top + winScrollY : 0;
     const targetRect =
       !inHeader && !inHomeControls && (!homeSection || homeSecHeight > safeHeight)
-        ? scrollTarget.getBoundingClientRect()
+        ? resolveElementRect(scrollTarget)
         : null;
 
     let nextWinScrollY: number | null = null;

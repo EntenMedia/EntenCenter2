@@ -792,6 +792,7 @@ html[data-is-tv='true'] .bg-\[\#0B0E14\] {
 
 html[data-is-tv='true'] [data-dp-row-track='true'] {
   contain: layout style;
+  overscroll-behavior: contain;
 }
 
 html[data-is-tv='true'] .mc-card-perf img,
@@ -832,20 +833,8 @@ html:not([data-is-tv='true']) [data-ententheke-root='true'] article.mc-card-perf
   outline-offset: 2px;
 }
 
-/* App-wide Android TV / Google TV focus visibility & 10-foot ergonomics */
-html[data-is-tv='true'] button,
-html[data-is-tv='true'] a[href],
-html[data-is-tv='true'] select,
-html[data-is-tv='true'] input,
-html[data-is-tv='true'] textarea,
-html[data-is-tv='true'] [role='button'],
-html[data-is-tv='true'] article.mc-card-perf,
-html[data-is-tv='true'] [data-dp-home-section='true'] {
-  scroll-margin-top: calc(var(--app-sticky-header-h, 0px) + var(--app-tv-overscan-y, 0px) + 0.75rem);
-  scroll-margin-bottom: calc(var(--app-tv-overscan-y, 0px) + var(--app-bottom-clearance, 0px) + 1rem);
-  scroll-margin-left: calc(var(--app-tv-overscan-x, 0px) + 1rem);
-  scroll-margin-right: calc(var(--app-tv-overscan-x, 0px) + 1rem);
-}
+/* App-wide Android TV / Google TV focus visibility & 10-foot ergonomics
+   (scrolling is handled explicitly via preventScroll + scrollLeft/scrollTo, so no per-node scroll-margin calc needed) */
 
 html[data-is-tv='true'] button:focus-visible,
 html[data-is-tv='true'] button:focus,
@@ -875,9 +864,7 @@ html[data-is-tv='true'] [data-dp-tv-gate-locked='true']:focus-visible {
 html[data-is-tv='true'] [data-dp-card-primary='true']:focus,
 html[data-is-tv='true'] [data-dp-card-primary='true']:focus-visible {
   outline: 3px solid #fbbf24 !important;
-  outline-offset: 3px !important;
-  border-radius: inherit;
-  background-color: #182030 !important;
+  outline-offset: 2px !important;
 }
 
 html[data-is-tv='true'] [data-tv-scope='login'] button:focus,

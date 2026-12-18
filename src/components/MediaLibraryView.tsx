@@ -120,6 +120,8 @@ import {
   findCrossRegionSpatialTarget,
   findNextSpatialElement,
   focusSpatialElement,
+  getCachedAppHeader,
+  getCachedDesktopSidebar,
   getSpatialFocusables,
   isTvRemoteBusy,
   isTvTextInputControl,
@@ -1556,12 +1558,19 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
               });
             }
           } else if (expandRafRef.current === null) {
-            expandTimerRef.current = window.setTimeout(() => {
-              expandTimerRef.current = null;
-              startTransition(() => {
-                expandLocalRowLimit(nextLimit);
-              });
-            }, 120);
+            const scheduleIdleExpand = () => {
+              expandTimerRef.current = window.setTimeout(() => {
+                expandTimerRef.current = null;
+                if (isTv && isTvRemoteBusy(280)) {
+                  scheduleIdleExpand();
+                  return;
+                }
+                startTransition(() => {
+                  expandLocalRowLimit(nextLimit);
+                });
+              }, 160);
+            };
+            scheduleIdleExpand();
           }
         }
       },
@@ -4742,10 +4751,9 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
 
       const root = libraryRootRef.current;
       if (!root || !root.isConnected) return false;
-      const curActiveForRoot =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       if (
-        !(curActiveForRoot && root.contains(curActiveForRoot)) &&
+        !(activeEl && root.contains(activeEl)) &&
         root.getClientRects().length === 0
       ) {
         return false;
@@ -4759,7 +4767,6 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       const scopeRoot = resolveActiveEntenScope(root);
       if (!scopeRoot) return false;
 
-      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const isOutsideRoot =
         activeEl !== null &&
         activeEl !== document.body &&
@@ -4835,10 +4842,17 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     });
                   }
                 } else if (homeSectionExpandRafRef === null) {
-                  homeSectionExpandTimerRef = window.setTimeout(() => {
-                    homeSectionExpandTimerRef = null;
-                    ensureHomeSectionsMountedRef.current?.(neededMin);
-                  }, 120);
+                  const scheduleHomeExpand = () => {
+                    homeSectionExpandTimerRef = window.setTimeout(() => {
+                      homeSectionExpandTimerRef = null;
+                      if (isTvMode && isTvRemoteBusy(280)) {
+                        scheduleHomeExpand();
+                        return;
+                      }
+                      ensureHomeSectionsMountedRef.current?.(neededMin);
+                    }, 160);
+                  };
+                  scheduleHomeExpand();
                 }
               }
             }
@@ -4848,7 +4862,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
         // Boundary transitions when in main browse view (not inside an open modal)
         if (scopeRoot === root && currentInsideScope) {
           if (direction === 'left') {
-            const sidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
+            const sidebar = getCachedDesktopSidebar();
             const sidebarTarget = findCrossRegionSpatialTarget(currentInsideScope, sidebar, true);
             if (sidebarTarget) {
               e.preventDefault();
@@ -4857,7 +4871,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
               return true;
             }
           } else if (direction === 'up') {
-            const header = document.querySelector<HTMLElement>('header[data-app-header="true"]');
+            const header = getCachedAppHeader();
             const headerTarget = findCrossRegionSpatialTarget(currentInsideScope, header, false);
             if (headerTarget) {
               e.preventDefault();

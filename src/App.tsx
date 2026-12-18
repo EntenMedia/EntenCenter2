@@ -366,6 +366,10 @@ import {
   findNextSpatialElement,
   findTopVisibleModalDialog,
   focusSpatialElement,
+  getCachedAppHeader,
+  getCachedAppMain,
+  getCachedDesktopSidebar,
+  getCachedEntenRoot,
   getMsSinceTvRemoteActivity,
   isTvRemoteBusy,
   isTvTextInputControl,
@@ -645,9 +649,9 @@ function preloadSectionChunk(sectionId: SectionId): void {
 }
 
 let tvSidebarFocusPreloadTimer: number | null = null;
-function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
+function scheduleTvSidebarPreload(isTv: boolean, run: () => void): void {
   if (!isTv || typeof window === 'undefined') {
-    preloadSectionChunk(sectionId);
+    run();
     return;
   }
   if (tvSidebarFocusPreloadTimer !== null) {
@@ -655,8 +659,16 @@ function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
   }
   tvSidebarFocusPreloadTimer = window.setTimeout(() => {
     tvSidebarFocusPreloadTimer = null;
-    preloadSectionChunk(sectionId);
+    if (isTvRemoteBusy(380)) {
+      scheduleTvSidebarPreload(true, run);
+      return;
+    }
+    run();
   }, 420);
+}
+
+function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
+  scheduleTvSidebarPreload(isTv, () => preloadSectionChunk(sectionId));
 }
 
 function preloadNavGroupChunks(groupId: string): void {
@@ -668,6 +680,10 @@ function preloadNavGroupChunks(groupId: string): void {
     preloadSectionChunk('calendar');
     preloadSectionChunk('filmstarts');
   }
+}
+
+function preloadNavGroupChunksOnFocus(groupId: string, isTv: boolean): void {
+  scheduleTvSidebarPreload(isTv, () => preloadNavGroupChunks(groupId));
 }
 
 const ViewLoadingFallback: React.FC = () => (
@@ -3885,10 +3901,7 @@ export default function App() {
         __entencenterHandleLibraryDpad?: (ev: KeyboardEvent) => boolean;
       };
 
-      const entenRoot =
-        shell.section === 'library'
-          ? document.querySelector<HTMLElement>('[data-ententheke-root="true"]')
-          : null;
+      const entenRoot = shell.section === 'library' ? getCachedEntenRoot() : null;
 
       if (
         !shell.mobileMenuOpen &&
@@ -3985,9 +3998,9 @@ export default function App() {
         return;
       }
 
-      const desktopSidebar = document.querySelector<HTMLElement>('aside[data-app-sidebar="desktop"]');
-      const headerEl = document.querySelector<HTMLElement>('header[data-app-header="true"]');
-      const mainEl = document.querySelector<HTMLElement>('main[data-app-main="true"]');
+      const desktopSidebar = getCachedDesktopSidebar();
+      const headerEl = getCachedAppHeader();
+      const mainEl = getCachedAppMain();
       let cachedMainScope: HTMLElement | null | undefined;
       const getActiveMainScope = (): HTMLElement | null => {
         if (cachedMainScope === undefined) {
@@ -14750,20 +14763,10 @@ export default function App() {
     const handleScrollTrack = () => {
       savedMainScrollYRef.current = window.scrollY || window.pageYOffset || 0;
     };
-    const handleFocusTrack = (evt: FocusEvent) => {
-      const target = evt.target;
-      if (!(target instanceof HTMLElement)) return;
-      const cardEl = target.closest<HTMLElement>('[data-mc-media-id]');
-      if (cardEl?.dataset.mcMediaId) {
-        savedMainFocusMediaIdRef.current = cardEl.dataset.mcMediaId;
-      }
-    };
     handleScrollTrack();
     window.addEventListener('scroll', handleScrollTrack, { passive: true });
-    document.addEventListener('focusin', handleFocusTrack, { passive: true });
     return () => {
       window.removeEventListener('scroll', handleScrollTrack);
-      document.removeEventListener('focusin', handleFocusTrack);
     };
   }, [suspendMainShellDuringFullscreen]);
 
@@ -15064,7 +15067,7 @@ export default function App() {
               onPointerEnter={() => preloadNavGroupChunks(item.id)}
               onPointerDown={() => preloadNavGroupChunks(item.id)}
               onTouchStart={() => preloadNavGroupChunks(item.id)}
-              onFocus={() => preloadNavGroupChunks(item.id)}
+              onFocus={() => preloadNavGroupChunksOnFocus(item.id, displayInfo.isTv)}
               onClick={toggleOpen}
               className={`relative w-full ${
                 iconOnly
