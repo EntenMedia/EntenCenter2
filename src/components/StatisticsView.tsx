@@ -1056,7 +1056,8 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
             }}
           >
             {seriesData.map((bar) => {
-              const heightPct = Math.max(8, Math.round((bar.hours / maxHours) * 100));
+              const heightPct =
+                bar.hours <= 0 ? 0 : Math.max(8, Math.round((bar.hours / maxHours) * 100));
               return (
                 <div
                   key={bar.label}

@@ -138,7 +138,7 @@ import {
 } from '../lib/nasClient';
 import { isLocalFallbackToken, readLocalOnboardingBuffer } from '../lib/localBufferStore';
 import { canAttemptMp4MseFallback, startMp4MsePlayback } from '../lib/mp4MseFallback';
-import { detectDisplayInsetsSnapshot, TV_PREVIEW_CHANGE_EVENT } from '../lib/deviceDisplay';
+import { detectDisplayInsetsSnapshot } from '../lib/deviceDisplay';
 import {
   SpatialDirection,
   activateTvTextInput,
@@ -1687,14 +1687,12 @@ export const MediaPlayerModal: React.FC<MediaPlayerModalProps> = ({
     window.addEventListener('resize', updateDevice);
     window.addEventListener('orientationchange', updateDevice);
     window.addEventListener('entencenter-native-insets', updateDevice);
-    window.addEventListener(TV_PREVIEW_CHANGE_EVENT, updateDevice);
     document.addEventListener('fullscreenchange', updateDevice);
     document.addEventListener('webkitfullscreenchange', updateDevice);
     return () => {
       window.removeEventListener('resize', updateDevice);
       window.removeEventListener('orientationchange', updateDevice);
       window.removeEventListener('entencenter-native-insets', updateDevice);
-      window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, updateDevice);
       document.removeEventListener('fullscreenchange', updateDevice);
       document.removeEventListener('webkitfullscreenchange', updateDevice);
     };

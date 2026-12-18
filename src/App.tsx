@@ -352,11 +352,11 @@ import {
   normalizeEqualizerBands,
   normalizeEqualizerPresetId,
 } from './lib/audioEqualizer';
+import { useDeviceDisplay } from './lib/deviceDisplay';
 import {
-  useDeviceDisplay,
-  // TEMP TV PREVIEW TOGGLE (für fertiges Release problemlos entfernbar)
-  useTvPreviewOverride,
-} from './lib/deviceDisplay';
+  computeWatchPeriodTrends,
+  pickLatestWatchTimestamp,
+} from './lib/watchTrendStats';
 import {
   SpatialDirection,
   activateTvTextInput,
@@ -656,7 +656,7 @@ function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
   tvSidebarFocusPreloadTimer = window.setTimeout(() => {
     tvSidebarFocusPreloadTimer = null;
     preloadSectionChunk(sectionId);
-  }, 120);
+  }, 420);
 }
 
 function preloadNavGroupChunks(groupId: string): void {
@@ -1129,16 +1129,6 @@ function buildBridgeStatistics(
       !activeTitleKeys.has(`${h.mediaType}:${h.title.trim().toLowerCase()}`)
   );
 
-  const activeTotalMinutes = watchedItems.reduce(
-    (sum, i) => sum + computeBridgeEffectiveWatchMinutes(i),
-    0
-  );
-  const deletedTotalMinutes = deletedWatchedRecords.reduce(
-    (sum, h) => sum + Math.max(1, h.watchedMinutes || 42),
-    0
-  );
-  const totalMinutes = activeTotalMinutes + deletedTotalMinutes;
-  const totalHours = Math.round((totalMinutes / 60) * 10) / 10;
   const completedTitles =
     watchedItems.filter((i) => {
       if (i.kind === 'series') {
@@ -1265,7 +1255,27 @@ function buildBridgeStatistics(
       })
       .map(([, epRec]) => epRec);
 
-    if (i.kind === 'series' && individualEntries.length > 0) {
+    const extSeasons = i.kind === 'series' ? (i.watchedExternalSeasons ?? []) : [];
+    const buildExternalSeasonRows = (
+      seasons: typeof extSeasons,
+      avgRuntimeMin: number
+    ): WatchStatistics['historyItems'] =>
+      seasons.map((s) => {
+        const epCount = Math.max(1, s.episodeCount);
+        const sWithoutDate = Boolean(s.watchedWithoutDate || !s.watchedAt);
+        return {
+          ...baseRow,
+          watchedMinutes: Math.max(1, epCount * avgRuntimeMin),
+          episodesWatched: epCount,
+          seasonNumber: s.season,
+          episodeTitle: `Staffel ${s.season} (${epCount} ${epCount === 1 ? 'Folge' : 'Folgen'})`,
+          isEpisodeEntry: false,
+          timestamp: sWithoutDate ? null : (s.watchedAt ?? null),
+          watchedWithoutDate: sWithoutDate,
+        };
+      });
+
+    if (i.kind === 'series' && (individualEntries.length > 0 || extSeasons.length > 0)) {
       const epRows: WatchStatistics['historyItems'] = individualEntries.map((epRec) => {
         const epKey = formatEpisodeWatchKey(epRec.season, epRec.episode);
         const epMeta = epStatusMap.get(epKey);
@@ -1284,17 +1294,24 @@ function buildBridgeStatistics(
           watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
         };
       });
+      const avgExtMin = Math.max(20, i.totalDurationMinutes && (i.episodes?.length ?? 0) === 0 ? i.totalDurationMinutes : 42);
+      const extRows = buildExternalSeasonRows(extSeasons, avgExtMin);
+      epRows.push(...extRows);
+
       const coveredKeys = new Set(
         individualEntries.map((epRec) => formatEpisodeWatchKey(epRec.season, epRec.episode))
       );
-      const remainingBulkEps =
-        nasWatchedEps.filter((ep) => !coveredKeys.has(formatEpisodeWatchKey(ep.season, ep.episode)))
-          .length + extEpTotal;
+      const remainingBulkEps = nasWatchedEps.filter(
+        (ep) => !coveredKeys.has(formatEpisodeWatchKey(ep.season, ep.episode))
+      ).length;
       if (remainingBulkEps > 0) {
-        const epSumMin = individualEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0);
+        const attributedMin =
+          individualEntries.reduce((s, r) => s + Math.max(1, r.watchedMinutes || 42), 0) +
+          extRows.reduce((s, r) => s + Math.max(1, r.watchedMinutes || 42), 0);
+        const residualMin = computeBridgeEffectiveWatchMinutes(i) - attributedMin;
         epRows.push({
           ...baseRow,
-          watchedMinutes: Math.max(1, computeBridgeEffectiveWatchMinutes(i) - epSumMin),
+          watchedMinutes: residualMin > 0 ? residualMin : Math.max(1, remainingBulkEps * 42),
           episodesWatched: remainingBulkEps,
           isEpisodeEntry: false,
           timestamp: isWithoutDate ? null : i.lastWatchedAt,
@@ -1390,17 +1407,19 @@ function buildBridgeStatistics(
     return (b.episodeNumber ?? 0) - (a.episodeNumber ?? 0);
   });
 
+  const periodTrends = computeWatchPeriodTrends(historyItems);
+
   return {
     totals: {
-      weekHours: totalHours,
-      monthHours: totalHours,
-      yearHours: totalHours,
+      weekHours: periodTrends.totals.weekHours,
+      monthHours: periodTrends.totals.monthHours,
+      yearHours: periodTrends.totals.yearHours,
       completedTitles,
       activeSeriesCount,
     },
-    weeklyTrend: [{ label: 'Aktuell', hours: totalHours, episodes: activeSeriesCount }],
-    monthlyTrend: [{ label: 'Aktuell', hours: totalHours }],
-    yearlyTrend: [{ label: String(new Date().getFullYear()), hours: totalHours }],
+    weeklyTrend: periodTrends.weeklyTrend,
+    monthlyTrend: periodTrends.monthlyTrend,
+    yearlyTrend: periodTrends.yearlyTrend,
     genreBreakdown,
     historyItems,
   };
@@ -2249,9 +2268,6 @@ export default function App() {
   const justAuthenticatedLoginRef = useRef<boolean>(false);
   const [nasLoginRedirectError, setNasLoginRedirectError] = useState<string | null>(null);
   const displayInfo = useDeviceDisplay();
-  // TEMP TV PREVIEW TOGGLE START (für fertiges Release problemlos entfernbar)
-  const [tvPreviewOverride, setTvPreviewOverride] = useTvPreviewOverride();
-  // TEMP TV PREVIEW TOGGLE END
 
   useEffect(() => {
     setMetadataSearchAuthToken(token);
@@ -9556,25 +9572,27 @@ export default function App() {
                 ? Math.max(1, Math.round((nasWatchedCount / nextEpisodes.length) * totalMin))
                 : 0;
             const nextMinutes = nasMinutes + extWatchedCount * 42;
-            let nextLastWatchedAt = watched
-              ? resolvedIso
-              : totalWatchedCount > 0
-                ? item.lastWatchedAt
-                : null;
-            if (!watched && totalWatchedCount > 0) {
-              const remainingDates = Object.values(nextEpisodeWatches)
-                .filter((ew) => ew && !ew.unwatched)
-                .map((ew) => ew.watchedAt)
-                .filter((ts): ts is string => Boolean(ts))
-                .sort((a, b) => Date.parse(b) - Date.parse(a));
-              if (remainingDates.length > 0) {
-                nextLastWatchedAt = remainingDates[0];
-              }
-            }
-            const nextWithoutDate = watched
-              ? isWithoutDate
-              : totalWatchedCount > 0
-                ? Boolean(item.watchedWithoutDate && !nextLastWatchedAt)
+            const latestEpTimestamp =
+              totalWatchedCount > 0
+                ? pickLatestWatchTimestamp([
+                    ...Object.values(nextEpisodeWatches)
+                      .filter((ew) => ew && !ew.unwatched)
+                      .map((ew) => ({
+                        watchedAt: ew.watchedAt,
+                        watchedWithoutDate: ew.watchedWithoutDate,
+                      })),
+                    ...(item.watchedExternalSeasons ?? []).map((s) => ({
+                      watchedAt: s.watchedAt,
+                      watchedWithoutDate: s.watchedWithoutDate,
+                    })),
+                  ])
+                : { lastWatchedAt: null, watchedWithoutDate: false };
+            const nextLastWatchedAt =
+              latestEpTimestamp.lastWatchedAt ??
+              (watched ? resolvedIso : totalWatchedCount > 0 ? item.lastWatchedAt : null);
+            const nextWithoutDate =
+              totalWatchedCount > 0
+                ? latestEpTimestamp.watchedWithoutDate && !nextLastWatchedAt
                 : false;
             return {
               ...item,
@@ -9707,15 +9725,27 @@ export default function App() {
             const avgExtRuntime = Math.max(20, options?.seasonRuntimeMinutes ?? 42);
             const nextMinutes =
               totalWatchedCount > 0 ? nasMinutes + extWatchedCount * avgExtRuntime : 0;
-            const nextLastWatchedAt = watched
-              ? resolvedIso
-              : totalWatchedCount > 0
-                ? item.lastWatchedAt
-                : null;
-            const nextWithoutDate = watched
-              ? isWithoutDate
-              : totalWatchedCount > 0
-                ? Boolean(item.watchedWithoutDate && !item.lastWatchedAt)
+            const latestSeasonTimestamp =
+              totalWatchedCount > 0
+                ? pickLatestWatchTimestamp([
+                    ...Object.values(nextEpisodeWatches)
+                      .filter((ew) => ew && !ew.unwatched)
+                      .map((ew) => ({
+                        watchedAt: ew.watchedAt,
+                        watchedWithoutDate: ew.watchedWithoutDate,
+                      })),
+                    ...nextExtSeasons.map((s) => ({
+                      watchedAt: s.watchedAt,
+                      watchedWithoutDate: s.watchedWithoutDate,
+                    })),
+                  ])
+                : { lastWatchedAt: null, watchedWithoutDate: false };
+            const nextLastWatchedAt =
+              latestSeasonTimestamp.lastWatchedAt ??
+              (watched ? resolvedIso : totalWatchedCount > 0 ? item.lastWatchedAt : null);
+            const nextWithoutDate =
+              totalWatchedCount > 0
+                ? latestSeasonTimestamp.watchedWithoutDate && !nextLastWatchedAt
                 : false;
 
             return {
@@ -15797,33 +15827,6 @@ export default function App() {
                 </span>
               </button>
             )}
-
-            {/* TEMP TV PREVIEW TOGGLE START (für fertiges Release problemlos entfernbar) */}
-            <button
-              type="button"
-              onClick={() =>
-                setTvPreviewOverride(tvPreviewOverride === 'tv' ? 'auto' : 'tv')
-              }
-              aria-pressed={tvPreviewOverride === 'tv'}
-              title={
-                tvPreviewOverride === 'tv'
-                  ? 'Android / Google TV Vorschau beenden'
-                  : 'Android / Google TV Ansicht testen'
-              }
-              className={`px-3 ${
-                displayInfo.isTv ? 'min-h-[44px] py-2 text-sm' : 'py-2 text-xs'
-              } rounded-lg border font-medium flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 ${
-                tvPreviewOverride === 'tv'
-                  ? 'bg-amber-400 border-amber-300 text-slate-950 font-semibold'
-                  : 'bg-[#121722] hover:bg-slate-800 border-slate-800 text-slate-200'
-              }`}
-            >
-              <Tv className={`w-4 h-4 shrink-0 ${tvPreviewOverride === 'tv' ? 'text-slate-950' : 'text-amber-400'}`} />
-              <span className="hidden sm:inline">
-                {tvPreviewOverride === 'tv' ? 'TV-Vorschau aktiv' : 'TV-Vorschau'}
-              </span>
-            </button>
-            {/* TEMP TV PREVIEW TOGGLE END */}
 
             <button
               type="button"

@@ -3850,7 +3850,7 @@ function buildDirectTmdbImageUrl(filePath?: string | null): string | undefined {
   if (!filePath || typeof filePath !== 'string') return undefined;
   const clean = filePath.trim();
   if (!clean) return undefined;
-  return `https://image.tmdb.org/t/p/w780${clean.startsWith('/') ? clean : `/${clean}`}`;
+  return `https://image.tmdb.org/t/p/w500${clean.startsWith('/') ? clean : `/${clean}`}`;
 }
 
 function pickDirectGermanTranslation(

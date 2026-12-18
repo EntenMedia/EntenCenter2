@@ -4,55 +4,6 @@ export type DeviceFormFactor = 'tv' | 'tablet' | 'phone' | 'desktop';
 export type DisplayOrientation = 'portrait' | 'landscape';
 export type TvScaleTier = 'compact' | 'standard' | 'large';
 
-// TEMP TV PREVIEW OVERRIDE START (für fertiges Release problemlos entfernbar)
-export type TvPreviewOverrideMode = 'auto' | 'tv';
-const TV_PREVIEW_STORAGE_KEY = 'entencenter.tempTvPreviewOverride';
-export const TV_PREVIEW_CHANGE_EVENT = 'entencenter-tv-preview-change';
-
-export function getTvPreviewOverride(): TvPreviewOverrideMode {
-  if (typeof window === 'undefined') return 'auto';
-  try {
-    return window.localStorage.getItem(TV_PREVIEW_STORAGE_KEY) === 'tv' ? 'tv' : 'auto';
-  } catch {
-    return 'auto';
-  }
-}
-
-export function setTvPreviewOverride(mode: TvPreviewOverrideMode): void {
-  if (typeof window === 'undefined') return;
-  try {
-    if (mode === 'tv') {
-      window.localStorage.setItem(TV_PREVIEW_STORAGE_KEY, 'tv');
-    } else {
-      window.localStorage.removeItem(TV_PREVIEW_STORAGE_KEY);
-    }
-  } catch {
-    // Speicherfehler ignorieren
-  }
-  applyDeviceDisplayCssVars();
-  window.dispatchEvent(new CustomEvent(TV_PREVIEW_CHANGE_EVENT, { detail: { mode } }));
-}
-
-export function useTvPreviewOverride(): [
-  TvPreviewOverrideMode,
-  (next: TvPreviewOverrideMode) => void,
-] {
-  const [mode, setMode] = useState<TvPreviewOverrideMode>(() => getTvPreviewOverride());
-
-  useEffect(() => {
-    const sync = () => setMode(getTvPreviewOverride());
-    window.addEventListener(TV_PREVIEW_CHANGE_EVENT, sync);
-    window.addEventListener('storage', sync);
-    return () => {
-      window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, sync);
-      window.removeEventListener('storage', sync);
-    };
-  }, []);
-
-  return [mode, setTvPreviewOverride];
-}
-// TEMP TV PREVIEW OVERRIDE END
-
 export interface DisplayInsetsSnapshot {
   deviceForm: DeviceFormFactor;
   orientation: DisplayOrientation;
@@ -189,14 +140,10 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
   const maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0;
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
 
-  const tvPreviewForced = getTvPreviewOverride() === 'tv';
-
   const isGoogleTv =
-    tvPreviewForced ||
     Boolean(nativePayload?.isGoogleTv) ||
     /google\s*tv|chromecast.*google\s*tv|sabrina|boreal|kirkwood/i.test(ua);
   const isAndroidTv =
-    tvPreviewForced ||
     Boolean(nativePayload?.isAndroidTv) ||
     isGoogleTv ||
     /android\s*tv|adt-|shield|bravia|mibox|mitv|aft[a-z0-9]|fire\s*tv|entencenterandroidtv/i.test(ua) ||
@@ -215,7 +162,6 @@ export function detectDisplayInsetsSnapshot(): DisplayInsetsSnapshot {
     vw >= 1920 && !coarsePointer && maxTouchPoints === 0 && Boolean(document.fullscreenElement);
 
   const isTv =
-    tvPreviewForced ||
     isNativeBridgeTv ||
     isGoogleTv ||
     isAndroidTv ||
@@ -480,7 +426,6 @@ export function initDeviceDisplayListener(
   window.addEventListener('resize', sync, { passive: true });
   window.addEventListener('orientationchange', sync, { passive: true });
   window.addEventListener('entencenter-native-insets', onNativeInsets);
-  window.addEventListener(TV_PREVIEW_CHANGE_EVENT, onNativeInsets);
 
   const mq = window.matchMedia?.('(pointer: coarse)');
   if (mq?.addEventListener) {
@@ -492,7 +437,6 @@ export function initDeviceDisplayListener(
     window.removeEventListener('resize', sync);
     window.removeEventListener('orientationchange', sync);
     window.removeEventListener('entencenter-native-insets', onNativeInsets);
-    window.removeEventListener(TV_PREVIEW_CHANGE_EVENT, onNativeInsets);
     if (mq?.removeEventListener) {
       mq.removeEventListener('change', sync);
     }

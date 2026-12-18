@@ -1030,7 +1030,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                       alt={rel.seriesTitle}
                       referrerPolicy="no-referrer"
                       loading="eager"
-                      decoding="sync"
+                      decoding="async"
                       onLoad={handleRetainedCoverLoad}
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -1302,7 +1302,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                     alt={selectedRelease.seriesTitle}
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -1639,7 +1639,7 @@ export const SeriesCalendarView: React.FC<SeriesCalendarViewProps> = ({
                       alt={cand.title}
                       referrerPolicy="no-referrer"
                       loading="eager"
-                      decoding="sync"
+                      decoding="async"
                       onLoad={handleRetainedCoverLoad}
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {

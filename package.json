@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/lib/localLearning.test.ts src/lib/contentThemeAnalyzer.test.ts"
+    "test": "tsx --test src/lib/localLearning.test.ts src/lib/contentThemeAnalyzer.test.ts src/lib/watchTrendStats.test.ts"
   },
   "dependencies": {
     "@fontsource/inter": "^5.3.2",

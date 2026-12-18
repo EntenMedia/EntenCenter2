@@ -19,6 +19,10 @@ import { discoverLocalNasDevices, startMdnsResponder } from './src/server/nasDis
 import { FritzBoxSessionClient, normalizeFritzHostAndScheme } from './src/server/fritzBoxSessionClient.ts';
 import { isLocalLanHostnameOrIp, requestWithLocalTlsPolicy } from './src/server/localTlsFetch.ts';
 import {
+  computeWatchPeriodTrends,
+  pickLatestWatchTimestamp,
+} from './src/lib/watchTrendStats.ts';
+import {
   browseSmbDirectories,
   cleanHostInput,
   deleteSmbFile,
@@ -10513,12 +10517,22 @@ app.post('/api/nas/watch-state/mark', requireNasAuth, (req: AuthedRequest, res: 
         .reduce((sum, ep) => sum + Math.max(1, ep.durationMinutes || 42), 0);
       const avgEpRuntime = Math.max(20, Number(seasonRuntimeMinutes) || media.totalDurationMinutes || 42);
       const totalMinutes = epMinutes + externalEpisodeTotal * avgEpRuntime;
-      const nextLastWatchedAt = watched
-        ? resolvedWatchedAt
-        : (existingEntry?.lastWatchedAt ?? null);
-      const nextWithoutDate = watched
-        ? isWithoutDate
-        : Boolean(existingEntry?.watchedWithoutDate && !existingEntry?.lastWatchedAt);
+      const latestSeasonTimestamp = pickLatestWatchTimestamp([
+        ...Object.values(nextEpisodeWatches)
+          .filter((ew) => Boolean(ew))
+          .map((ew) => ({
+            watchedAt: ew.watchedAt,
+            watchedWithoutDate: ew.watchedWithoutDate,
+          })),
+        ...nextExternalSeasons.map((s) => ({
+          watchedAt: s.watchedAt,
+          watchedWithoutDate: s.watchedWithoutDate,
+        })),
+      ]);
+      const nextLastWatchedAt =
+        latestSeasonTimestamp.lastWatchedAt ??
+        (watched ? resolvedWatchedAt : (existingEntry?.lastWatchedAt ?? null));
+      const nextWithoutDate = latestSeasonTimestamp.watchedWithoutDate && !nextLastWatchedAt;
 
       const nextEntry: WatchHistoryEntry = {
         username,
@@ -16958,7 +16972,7 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
   };
 
   const totalMinutes = userWatches.reduce((sum, w) => sum + getWatchMinutes(w), 0);
-  const weekHours = Number((totalMinutes / 60).toFixed(1));
+  void totalMinutes;
 
   const genreMinutes = new Map<string, number>();
   for (const w of userWatches) {
@@ -17020,11 +17034,27 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
         watchedWithoutDate: boolean;
       };
 
+      const extSeasons = w.mediaType === 'series' ? (w.watchedExternalSeasons ?? []) : [];
+      const extSeasonRows: StatsHistoryRow[] = extSeasons.map((s) => {
+        const epCount = Math.max(1, s.episodeCount);
+        const sWithoutDate = Boolean(s.watchedWithoutDate || !s.watchedAt);
+        return {
+          ...baseMeta,
+          watchedMinutes: Math.max(1, epCount * 42),
+          episodesWatched: epCount,
+          seasonNumber: s.season,
+          episodeTitle: `Staffel ${s.season} (${epCount} ${epCount === 1 ? 'Folge' : 'Folgen'})`,
+          isEpisodeEntry: false,
+          timestamp: sWithoutDate ? null : (s.watchedAt ?? null),
+          watchedWithoutDate: sWithoutDate,
+        };
+      });
+      const extEpisodeTotal = extSeasonRows.reduce((sum, r) => sum + r.episodesWatched, 0);
       const epEntries =
         w.mediaType === 'series' && w.episodeWatches
           ? Object.entries(w.episodeWatches)
           : [];
-      if (w.mediaType === 'series' && epEntries.length > 0) {
+      if (w.mediaType === 'series' && (epEntries.length > 0 || extSeasonRows.length > 0)) {
         const nasEpisodes = media ? buildNasEpisodesForSeries(media, w) ?? [] : [];
         const nasEpByKey = new Map(
           nasEpisodes.map((ep) => [formatEpisodeKey(ep.season, ep.episode), ep])
@@ -17035,7 +17065,7 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
             return !epMeta || epMeta.watched;
           })
           .map(([, epRec]) => epRec);
-        if (completedEpEntries.length > 0) {
+        if (completedEpEntries.length > 0 || extSeasonRows.length > 0) {
           const rows: StatsHistoryRow[] = completedEpEntries.map((epRec) => {
             const epMeta = nasEpByKey.get(formatEpisodeKey(epRec.season, epRec.episode));
             return {
@@ -17053,18 +17083,19 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
               watchedWithoutDate: Boolean(epRec.watchedWithoutDate || !epRec.watchedAt),
             };
           });
+          rows.push(...extSeasonRows);
           const remainingBulkEpisodes = Math.max(
             0,
-            (w.episodesWatched ?? 0) - completedEpEntries.length
+            (w.episodesWatched ?? 0) - completedEpEntries.length - extEpisodeTotal
           );
           if (remainingBulkEpisodes > 0) {
+            const attributedMin =
+              completedEpEntries.reduce((s, r) => s + Math.max(1, r.watchedMinutes || 42), 0) +
+              extSeasonRows.reduce((s, r) => s + Math.max(1, r.watchedMinutes || 42), 0);
+            const residualMin = w.watchedMinutes - attributedMin;
             rows.push({
               ...baseMeta,
-              watchedMinutes: Math.max(
-                1,
-                w.watchedMinutes -
-                  completedEpEntries.reduce((s, r) => s + (r.watchedMinutes || 42), 0)
-              ),
+              watchedMinutes: residualMin > 0 ? residualMin : Math.max(1, remainingBulkEpisodes * 42),
               episodesWatched: remainingBulkEpisodes,
               isEpisodeEntry: false,
               timestamp: w.lastWatchedAt ?? null,
@@ -17391,59 +17422,19 @@ app.get('/api/nas/statistics', requireNasAuth, (req: AuthedRequest, res: Respons
     year: buildWrappedForPeriod('year'),
   };
 
-  const realWeekHours = wrapped.week.totalHours;
-  const realMonthHours = wrapped.month.totalHours;
-  const realYearHours =
-    wrapped.year.totalHours > 0 ? wrapped.year.totalHours : Number((totalMinutes / 60).toFixed(1));
-
-  // Echte Trends berechnen (Fallback auf Gesamtzahlen nur wenn noch keine datierten Sessions vorliegen)
-  const weeklyTrend = wrapped.week.dayBars.map((b) => ({
-    label: b.label,
-    hours: Number((b.minutes / 60).toFixed(1)),
-    episodes: Math.max(0, Math.round(b.minutes / 42)),
-  }));
-  const monthlyTrend = [
-    ...[-3, -2, -1, 0].map((offset) => {
-      const d = new Date(nowDate.getFullYear(), nowDate.getMonth() + offset, 1);
-      const label = MONTH_SHORT_DE[d.getMonth()];
-      const mStart = d.getTime();
-      const mEnd = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
-      const mins = historyRows.reduce((sum, row) => {
-        if (row.watchedWithoutDate || !row.timestamp) return sum;
-        const ts = Date.parse(row.timestamp);
-        if (!Number.isNaN(ts) && ts >= mStart && ts < mEnd) {
-          return sum + Math.max(1, row.watchedMinutes || 1);
-        }
-        return sum;
-      }, 0);
-      return { label, hours: Number((mins / 60).toFixed(1)) };
-    }),
-  ];
-  const quarterTotals = [0, 0, 0, 0];
-  for (const row of historyRows) {
-    if (row.watchedWithoutDate || !row.timestamp) continue;
-    const d = new Date(row.timestamp);
-    if (!Number.isNaN(d.getTime()) && d.getFullYear() === nowDate.getFullYear()) {
-      const q = Math.min(3, Math.floor(d.getMonth() / 3));
-      quarterTotals[q] += Math.max(1, row.watchedMinutes || 1);
-    }
-  }
-  const yearlyTrend = quarterTotals.map((mins, idx) => ({
-    label: `Q${idx + 1}`,
-    hours: Number((mins / 60).toFixed(1)),
-  }));
+  const periodTrends = computeWatchPeriodTrends(historyRows, nowDate);
 
   res.json({
     totals: {
-      weekHours: realWeekHours > 0 ? realWeekHours : weekHours,
-      monthHours: realMonthHours > 0 ? realMonthHours : Number((totalMinutes / 60).toFixed(1)),
-      yearHours: realYearHours > 0 ? realYearHours : Number((totalMinutes / 60).toFixed(1)),
+      weekHours: periodTrends.totals.weekHours,
+      monthHours: periodTrends.totals.monthHours,
+      yearHours: periodTrends.totals.yearHours,
       completedTitles: userWatches.length,
       activeSeriesCount: userWatches.filter((w) => w.mediaType === 'series').length,
     },
-    weeklyTrend,
-    monthlyTrend,
-    yearlyTrend,
+    weeklyTrend: periodTrends.weeklyTrend,
+    monthlyTrend: periodTrends.monthlyTrend,
+    yearlyTrend: periodTrends.yearlyTrend,
     genreBreakdown,
     historyItems: historyRows,
     wrapped,

@@ -105,3 +105,25 @@ export function resolveAssistantAvatarSrc(raw?: string | null): string {
   }
   return DEFAULT_ASSISTANT_AVATAR_URL;
 }
+
+export type CoverSizeVariant = 'thumb' | 'card' | 'detail';
+
+/**
+ * Downsizes oversized TMDB poster/image URLs for Home/grid cards so browsers
+ * download fewer bytes and decode faster on TV/mobile GPUs. Never upsizes and
+ * leaves non-TMDB, NAS, local, and custom URLs untouched.
+ */
+export function resolveOptimalCoverUrl(
+  rawUrl: string,
+  variant: CoverSizeVariant = 'thumb'
+): string {
+  if (!rawUrl || variant === 'detail') return rawUrl;
+  const targetSize = variant === 'card' ? 'w500' : 'w342';
+  // Only downsize larger TMDB variants (w500 -> w342 for thumb; w780/w1280/original -> target).
+  const pattern =
+    variant === 'card'
+      ? /^(https:\/\/image\.tmdb\.org\/t\/p\/)(?:w780|w1280|original)(\/.+)$/i
+      : /^(https:\/\/image\.tmdb\.org\/t\/p\/)(?:w500|w780|w1280|original)(\/.+)$/i;
+  return rawUrl.replace(pattern, `$1${targetSize}$2`);
+}
+

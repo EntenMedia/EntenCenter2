@@ -817,7 +817,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     alt={`Filmplakat von ${rel.title}`}
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied === '2') return;
@@ -1039,7 +1039,7 @@ export const FilmStartsView: React.FC<FilmStartsViewProps> = ({
                     alt={`Poster von ${selectedFilm.title}`}
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied === '2') return;

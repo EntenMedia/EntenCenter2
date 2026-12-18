@@ -65,6 +65,7 @@ import {
   DEFAULT_ASSISTANT_AVATAR_URL,
   MISSING_MEDIA_COVER_URL,
   resolveEffectiveMediaCoverUrl,
+  resolveOptimalCoverUrl,
 } from '../data/coverAssets';
 import { AssistantAvatarImage } from './AssistantAvatarImage';
 import { handleRetainedCoverLoad } from '../lib/coverImageCache';
@@ -572,10 +573,14 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
       : episodeContinuePct > 0
         ? episodeContinuePct
         : Math.min(100, Math.round((item.watchedMinutes / effectiveDur) * 100));
-    const design4ThumbSrc =
+    const rawDesign4ThumbSrc =
       isDesign4 && mode === 'continue' && nextUnwatched?.screenshotUrl
         ? nextUnwatched.screenshotUrl
         : resolveEffectiveMediaCoverUrl(item);
+    const design4ThumbSrc = resolveOptimalCoverUrl(
+      rawDesign4ThumbSrc,
+      isDesign4 || (isTvLayout && largeDesign3Tv) ? 'card' : 'thumb'
+    );
     const episodeCount = item.episodes?.length ?? item.totalEpisodes ?? 0;
 
     const handleCardOpen = () => {
@@ -639,10 +644,10 @@ const MediaPosterCard = React.memo<MediaPosterCardProps>(
               src={design4ThumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading="eager"
+              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
               fetchPriority={prioritizeImage ? 'high' : undefined}
-              decoding="sync"
-              onLoad={handleRetainedCoverLoad}
+              decoding="async"
+              onLoad={item.kind === 'image' ? undefined : handleRetainedCoverLoad}
               onError={(e) => {
                 if (
                   (item.kind === 'movie' || item.kind === 'series') &&
@@ -1221,7 +1226,10 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
           : 0;
     const cleanNextSummary = getCleanEpisodeSummary(nextUnwatched?.summary);
     const movieContinueSummary = !nextUnwatched && item.kind === 'movie' ? item.synopsis : '';
-    const thumbSrc = nextUnwatched?.screenshotUrl || resolveEffectiveMediaCoverUrl(item);
+    const thumbSrc = resolveOptimalCoverUrl(
+      nextUnwatched?.screenshotUrl || resolveEffectiveMediaCoverUrl(item),
+      isD3TvRow || isTv ? 'card' : 'thumb'
+    );
 
     return (
       <article
@@ -1254,9 +1262,9 @@ const Design3ContinueCard = React.memo<Design3ContinueCardProps>(
               src={thumbSrc}
               alt={item.title}
               referrerPolicy="no-referrer"
-              loading="eager"
+              loading={prioritizeImage || eagerImage ? 'eager' : 'lazy'}
               fetchPriority={prioritizeImage ? 'high' : undefined}
-              decoding="sync"
+              decoding="async"
               onLoad={handleRetainedCoverLoad}
               onError={(e) => {
                 if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -1410,6 +1418,7 @@ interface HomeMediaRowSectionProps {
   isFirstSection: boolean;
   hasTopHomeControls: boolean;
   isAboveFoldMediaRow: boolean;
+  eagerWave2?: boolean;
   rowColorHex: string;
   audioPlayerMode: AudioPlayerMode;
   isAdminSelectionMode: boolean;
@@ -1459,6 +1468,7 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
     isFirstSection,
     hasTopHomeControls,
     isAboveFoldMediaRow,
+    eagerWave2 = false,
     rowColorHex,
     audioPlayerMode,
     isAdminSelectionMode,
@@ -1613,7 +1623,10 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
             largeDesign3Tv={largeDesign3Tv}
             isDesign4={isDesign4}
             prioritizeImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
-            eagerImage={isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)}
+            eagerImage={
+              (isAboveFoldMediaRow && cardIdx < (isTv ? 4 : 6)) ||
+              (eagerWave2 && cardIdx < (isTv ? 6 : 8))
+            }
             mode={mode}
             nextUnwatched={nextUnwatched}
             isRecentlyQueued={recentlyQueuedKey === queuedKey}
@@ -1875,7 +1888,10 @@ const HomeMediaRowSection = React.memo<HomeMediaRowSectionProps>(
                       isTv={isTv}
                       isCompactTv={isCompactTv}
                       prioritizeImage={isAboveFoldMediaRow && cardIdx < 4}
-                      eagerImage={isAboveFoldMediaRow && cardIdx < 4}
+                      eagerImage={
+                        (isAboveFoldMediaRow && cardIdx < 4) ||
+                        (eagerWave2 && cardIdx < (isTv ? 6 : 8))
+                      }
                       onPlayItem={onPlayItem}
                       onOpenDetail={onOpenDetail}
                     />
@@ -2216,7 +2232,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                     referrerPolicy="no-referrer"
                     loading="eager"
                     fetchPriority="high"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -2467,7 +2483,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                       referrerPolicy="no-referrer"
                       loading="eager"
                       fetchPriority="high"
-                      decoding="sync"
+                      decoding="async"
                       onLoad={handleRetainedCoverLoad}
                       onError={(e) => {
                         if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -2705,7 +2721,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
               alt={currentRecommendedEntry.item.title}
               referrerPolicy="no-referrer"
               loading="eager"
-              decoding="sync"
+              decoding="async"
               fetchPriority="high"
               onLoad={handleRetainedCoverLoad}
               onError={(e) => {
@@ -2777,7 +2793,7 @@ const RecommendationsSpotlightSection = React.memo<RecommendationsSpotlightSecti
                   alt={currentRecommendedEntry.item.title}
                   referrerPolicy="no-referrer"
                   loading="eager"
-                  decoding="sync"
+                  decoding="async"
                   onLoad={handleRetainedCoverLoad}
                   onError={(e) => {
                     if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -3030,14 +3046,11 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
     d3BottomQuickActionsNode,
   }) => {
     const [mountedHomeSectionCount, setMountedHomeSectionCount] = useState<number>(() =>
-      isTv
-        ? initialExpanded
-          ? Number.MAX_SAFE_INTEGER
-          : 5
-        : initialExpanded
-          ? Number.MAX_SAFE_INTEGER
-          : 4
+      initialExpanded
+        ? Number.MAX_SAFE_INTEGER
+        : Math.max(initialAboveFoldSectionCount, isTv ? 5 : 4)
     );
+    const [wave2Ready, setWave2Ready] = useState<boolean>(false);
     const homeTailSentinelRef = useRef<HTMLDivElement | null>(null);
     const effectiveMountedSectionCount = Math.max(
       initialAboveFoldSectionCount,
@@ -3072,6 +3085,46 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
       );
     }, [effectiveMountedSectionCount, visibleHomeSections.length, onExpandedChange]);
 
+    // Wave 2 eager cover warm-up for rows after Movie/Series (excluding raw NAS image files).
+    // Fires politely right after first paint so covers past "Serien" never stall until scroll.
+    useEffect(() => {
+      if (loading || visibleHomeSections.length === 0 || wave2Ready) {
+        return;
+      }
+      let cancelled = false;
+      let timerId: number | null = null;
+      let idleId: number | null = null;
+      const win = window as Window & {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      };
+
+      const trigger = () => {
+        if (cancelled) return;
+        if (isTv && isTvRemoteBusy(600)) {
+          timerId = window.setTimeout(trigger, 320);
+          return;
+        }
+        startTransition(() => {
+          setWave2Ready(true);
+        });
+      };
+
+      if (typeof win.requestIdleCallback === 'function') {
+        idleId = win.requestIdleCallback(trigger, { timeout: isTv ? 450 : 220 });
+      } else {
+        timerId = window.setTimeout(trigger, isTv ? 260 : 120);
+      }
+
+      return () => {
+        cancelled = true;
+        if (timerId !== null) window.clearTimeout(timerId);
+        if (idleId !== null && typeof win.cancelIdleCallback === 'function') {
+          win.cancelIdleCallback(idleId);
+        }
+      };
+    }, [loading, visibleHomeSections.length, wave2Ready, isTv]);
+
     useEffect(() => {
       if (loading || visibleHomeSections.length === 0) {
         return;
@@ -3080,9 +3133,29 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
         return;
       }
       if (isTv) {
-        // Keep TV memory lean: rely on IntersectionObserver and D-Pad lookahead instead of
-        // eagerly mounting every offscreen row right after Home loads.
-        return;
+        // On TV, politely mount remaining rows in small idle steps so D-Pad input stays
+        // instant while rows past "Serien" are already mounted and warmed before scrolling.
+        let cancelled = false;
+        let timerId: number | null = null;
+        const stepMount = () => {
+          if (cancelled) return;
+          if (document.visibilityState === 'hidden' || isTvRemoteBusy(700)) {
+            timerId = window.setTimeout(stepMount, 450);
+            return;
+          }
+          startTransition(() => {
+            setMountedHomeSectionCount((prev) => {
+              const base = Math.max(initialAboveFoldSectionCount, prev);
+              const next = Math.min(visibleHomeSections.length, base + 2);
+              return next > prev ? next : prev;
+            });
+          });
+        };
+        timerId = window.setTimeout(stepMount, 550);
+        return () => {
+          cancelled = true;
+          if (timerId !== null) window.clearTimeout(timerId);
+        };
       }
       let cancelled = false;
       const rafId = window.requestAnimationFrame(() => {
@@ -3118,13 +3191,13 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
               setMountedHomeSectionCount((prev) =>
                 Math.min(
                   visibleHomeSections.length,
-                  Math.max(initialAboveFoldSectionCount, prev) + (isTv ? 2 : 4)
+                  Math.max(initialAboveFoldSectionCount, prev) + (isTv ? 3 : 4)
                 )
               );
             });
           }
         },
-        { rootMargin: isTv ? '640px 0px' : '500px 0px' }
+        { rootMargin: isTv ? '1400px 0px' : '900px 0px' }
       );
       observer.observe(sentinel);
       return () => observer.disconnect();
@@ -3186,6 +3259,7 @@ const HomeSectionsFeed = React.memo<HomeSectionsFeedProps>(
               isFirstSection={isFirstSection}
               hasTopHomeControls={hasTopHomeControls}
               isAboveFoldMediaRow={isAboveFoldMediaRow}
+              eagerWave2={wave2Ready && row.key !== 'image'}
               rowColorHex={resolvedDesign3CategoryColors[row.key] ?? '#FBBF24'}
               audioPlayerMode={audioPlayerMode}
               isAdminSelectionMode={isAdminSelectionMode}
@@ -6501,9 +6575,10 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   visibleHomeSectionsCountRef.current = visibleHomeSections.length;
 
   const initialAboveFoldSectionCount = useMemo(() => {
-    if (displayInfo.isTv) return 5;
+    const baseCount = displayInfo.isTv ? 5 : 5;
     const firstFour = visibleHomeSections.slice(0, 4);
     const hasHiddenDesktopAskDuck =
+      !displayInfo.isTv &&
       isDesign3 &&
       firstFour.includes('ask_duck') &&
       !showDesign3AskDuckExpanded &&
@@ -6511,10 +6586,24 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       !askDuckLoading &&
       !askDuckError &&
       !askDuckActionFeedback;
-    return hasHiddenDesktopAskDuck ? 6 : 5;
+    let count = hasHiddenDesktopAskDuck ? 6 : baseCount;
+    // Dynamically include at least the first 2 media rows (e.g. Filme + Serien)
+    // so TV spotlights or header widgets never split or stall before Serien.
+    let mediaRowsSeen = 0;
+    for (let i = 0; i < visibleHomeSections.length && i < 8; i++) {
+      if (visibleHomeSections[i] in rowMap) {
+        mediaRowsSeen++;
+        if (mediaRowsSeen >= 2) {
+          count = Math.max(count, i + 1);
+          break;
+        }
+      }
+    }
+    return count;
   }, [
     displayInfo.isTv,
     visibleHomeSections,
+    rowMap,
     isDesign3,
     showDesign3AskDuckExpanded,
     askDuckResult,
@@ -6526,7 +6615,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   const aboveFoldMediaRowKeys = useMemo(() => {
     const rowSet = new Set<MediaRowKey>();
     const topSlice = visibleHomeSections.slice(0, initialAboveFoldSectionCount);
-    const maxRows = displayInfo.isTv ? 1 : 2;
+    const maxRows = 2;
     for (const key of topSlice) {
       if (key in rowMap) {
         rowSet.add(key as MediaRowKey);
@@ -6534,7 +6623,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
       }
     }
     return rowSet;
-  }, [visibleHomeSections, initialAboveFoldSectionCount, rowMap, displayInfo.isTv]);
+  }, [visibleHomeSections, initialAboveFoldSectionCount, rowMap]);
 
   const activeCategoryTotalCount = isDesign5
     ? design5FilteredCategoryItems.length
@@ -7235,7 +7324,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           alt={mediaItem.title}
                           referrerPolicy="no-referrer"
                           loading="eager"
-                          decoding="sync"
+                          decoding="async"
                           onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (
@@ -7679,7 +7768,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
@@ -7768,7 +7857,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
@@ -7859,7 +7948,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       e.currentTarget.style.display = 'none';
@@ -8164,7 +8253,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           alt={rel.seriesTitle}
                           referrerPolicy="no-referrer"
                           loading="eager"
-                          decoding="sync"
+                          decoding="async"
                           onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -8261,7 +8350,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           alt={rel.seriesTitle}
                           referrerPolicy="no-referrer"
                           loading="eager"
-                          decoding="sync"
+                          decoding="async"
                           onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -8359,7 +8448,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                           alt={film.title}
                           referrerPolicy="no-referrer"
                           loading="eager"
-                          decoding="sync"
+                          decoding="async"
                           onLoad={handleRetainedCoverLoad}
                           onError={(e) => {
                             if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -9374,7 +9463,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             alt={design4HeroItem.title}
                             referrerPolicy="no-referrer"
                             loading="eager"
-                            decoding="sync"
+                            decoding="async"
                             onLoad={handleRetainedCoverLoad}
                             className="w-full h-full object-cover"
                           />
@@ -9576,11 +9665,11 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                       }`}
                     >
                       <img
-                        src={resolveEffectiveMediaCoverUrl(tvSpotlightItem)}
+                        src={resolveOptimalCoverUrl(resolveEffectiveMediaCoverUrl(tvSpotlightItem), 'card')}
                         alt={tvSpotlightItem.title}
                         referrerPolicy="no-referrer"
                         loading="eager"
-                        decoding="sync"
+                        decoding="async"
                         fetchPriority="high"
                         onLoad={handleRetainedCoverLoad}
                         onError={(e) => {
@@ -10005,7 +10094,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                             alt={item.title}
                             referrerPolicy="no-referrer"
                             loading="eager"
-                            decoding="sync"
+                            decoding="async"
                             onLoad={handleRetainedCoverLoad}
                             onError={(e) => {
                               e.currentTarget.style.display = 'none';
@@ -10485,7 +10574,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 alt={mem.title}
                                 referrerPolicy="no-referrer"
                                 loading="eager"
-                                decoding="sync"
+                                decoding="async"
                                 onLoad={handleRetainedCoverLoad}
                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                               />
@@ -10592,7 +10681,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                               alt="Beste Bilder (Favoriten)"
                               referrerPolicy="no-referrer"
                               loading="eager"
-                              decoding="sync"
+                              decoding="async"
                               onLoad={handleRetainedCoverLoad}
                               className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                             />
@@ -10690,7 +10779,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 alt={album.name}
                                 referrerPolicy="no-referrer"
                                 loading="eager"
-                                decoding="sync"
+                                decoding="async"
                                 onLoad={handleRetainedCoverLoad}
                                 className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                               />
@@ -11368,7 +11457,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                     alt={selectedMedia.title}
                     referrerPolicy="no-referrer"
                     loading="eager"
-                    decoding="sync"
+                    decoding="async"
                     onLoad={handleRetainedCoverLoad}
                     onError={(e) => {
                       if (
@@ -11535,7 +11624,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     alt={`Cover-Option ${idx + 1}`}
                                     referrerPolicy="no-referrer"
                                     loading="eager"
-                                    decoding="sync"
+                                    decoding="async"
                                     onLoad={handleRetainedCoverLoad}
                                     className="w-full h-full object-contain bg-slate-950"
                                   />
@@ -11662,7 +11751,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                     alt={cand.title}
                                     referrerPolicy="no-referrer"
                                     loading="eager"
-                                    decoding="sync"
+                                    decoding="async"
                                     onLoad={handleRetainedCoverLoad}
                                     onError={(e) => {
                                       if (e.currentTarget.dataset.coverFallbackApplied !== '1') {
@@ -12694,7 +12783,7 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
                                 )}E${String(ep.episode).padStart(2, '0')} ${ep.title}`}
                                 referrerPolicy="no-referrer"
                                 loading="eager"
-                                decoding="sync"
+                                decoding="async"
                                 onLoad={handleRetainedCoverLoad}
                                 className="w-full h-full object-cover group-hover/still:scale-105 transition-transform duration-300"
                               />

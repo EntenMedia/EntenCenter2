@@ -650,12 +650,15 @@ html[data-custom-theme='design2'] .border-slate-700\/90 {
 }
 
 .mc-card-perf {
-  content-visibility: visible;
   contain: layout style;
 }
 
+[data-dp-grid='true'] .mc-card-perf {
+  content-visibility: auto;
+  contain-intrinsic-size: 210px 350px;
+}
+
 [data-dp-home-section='true'] {
-  content-visibility: visible;
   contain: layout style;
 }
 
@@ -688,8 +691,13 @@ html[data-is-tv='true'] .mc-card-perf {
 }
 
 html[data-is-tv='true'] [data-dp-grid='true'] .mc-card-perf {
-  content-visibility: visible;
+  content-visibility: auto;
+  contain-intrinsic-size: 180px 320px;
   contain: layout style;
+}
+
+html[data-design-variant='design4'][data-is-tv='true'] [data-dp-grid='true'] .mc-card-perf {
+  contain-intrinsic-size: 296px 260px;
 }
 
 html[data-is-tv='true'] .mc-d5-tile {
