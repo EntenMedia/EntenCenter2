@@ -105,18 +105,17 @@ import {
   resizeDesign5Tile,
   setDesign5TileHidden,
 } from '../lib/design5Grid';
-import {
-  CLOUD_VAULT_FILE_NAME,
-  clearInMemoryDriveToken,
-  downloadEncryptedCloudVaultFile,
-  DriveBackupFileInfo,
-  findEncryptedCloudVaultFile,
-  GoogleDriveAuthExpiredError,
-  signInWithGoogleForDrive,
-  signOutGoogleForDrive,
-  subscribeGoogleAuth,
-  uploadEncryptedCloudVaultFile,
-} from '../lib/googleDriveBackup';
+import type { DriveBackupFileInfo } from '../lib/googleDriveBackup';
+
+const CLOUD_VAULT_FILE_NAME = 'entencenter-userdata-vault.enc.json';
+type GoogleDriveBackupModule = typeof import('../lib/googleDriveBackup');
+let googleDriveBackupModulePromise: Promise<GoogleDriveBackupModule> | null = null;
+function loadGoogleDriveBackupModule(): Promise<GoogleDriveBackupModule> {
+  if (!googleDriveBackupModulePromise) {
+    googleDriveBackupModulePromise = import('../lib/googleDriveBackup');
+  }
+  return googleDriveBackupModulePromise;
+}
 import { FritzDiscoverySettings } from './FritzDiscoverySettings';
 import { AdminNetworkConfigSection } from './AdminNetworkConfigSection';
 import { AdminNasPathSettings } from './AdminNasPathSettings';
@@ -212,19 +211,19 @@ type CollapsibleAdminSectionKey =
 const DEFAULT_COLLAPSED_SECTIONS: Record<CollapsibleAdminSectionKey, boolean> = {
   notifications: false,
   errorReports: false,
-  assistant: false,
+  assistant: true,
   profiles: false,
-  googleTv: false,
-  design5: false,
-  network: false,
-  paths: false,
-  tmdb: false,
-  auth: false,
-  storage: false,
+  googleTv: true,
+  design5: true,
+  network: true,
+  paths: true,
+  tmdb: true,
+  auth: true,
+  storage: true,
   contentScanFolders: false,
-  contentUpload: false,
-  contentManual: false,
-  contentCatalog: false,
+  contentUpload: true,
+  contentManual: true,
+  contentCatalog: true,
 };
 
 interface StagedUploadFile {
@@ -514,24 +513,24 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const [broadcastHistory, setBroadcastHistory] = useState<
     AdminBroadcastNotificationSummary[]
   >([]);
-  const [loadingBroadcasts, setLoadingBroadcasts] = useState(true);
+  const [loadingBroadcasts, setLoadingBroadcasts] = useState(false);
 
   // Admin-Fehlermeldungen & Trend-Analyse
   const [errorReports, setErrorReports] = useState<AdminMediaErrorReport[]>([]);
-  const [loadingErrorReports, setLoadingErrorReports] = useState(true);
+  const [loadingErrorReports, setLoadingErrorReports] = useState(false);
   const [errorReportsError, setErrorReportsError] = useState<string | null>(null);
 
   // Google TV & Geräte (Vorrang-Nutzer & Rubriken-Sperre)
   const [googleTvOverview, setGoogleTvOverview] =
     useState<AdminGoogleTvOverviewResponse | null>(null);
-  const [loadingGoogleTv, setLoadingGoogleTv] = useState(true);
+  const [loadingGoogleTv, setLoadingGoogleTv] = useState(false);
   const [googleTvError, setGoogleTvError] = useState<string | null>(null);
   const [googleTvNotice, setGoogleTvNotice] = useState<string | null>(null);
   const [savingGoogleTvDeviceId, setSavingGoogleTvDeviceId] = useState<string | null>(null);
   const [savingBlockedRubrics, setSavingBlockedRubrics] = useState(false);
 
   // Design 5 ("Kachelraster"): Haushalts-Standardlayout & Kachel-Sperren
-  const [loadingDesign5Admin, setLoadingDesign5Admin] = useState(true);
+  const [loadingDesign5Admin, setLoadingDesign5Admin] = useState(false);
   const [savingDesign5Admin, setSavingDesign5Admin] = useState(false);
   const [design5AdminError, setDesign5AdminError] = useState<string | null>(null);
   const [design5AdminNotice, setDesign5AdminNotice] = useState<string | null>(null);
@@ -546,7 +545,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const [selectedDesign5User, setSelectedDesign5User] = useState<string>(user.username);
 
   const [profiles, setProfiles] = useState<AdminProfileEntry[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [adminBusyUser, setAdminBusyUser] = useState<string | null>(null);
   const [adminError, setAdminError] = useState<string | null>(null);
   const [adminNotice, setAdminNotice] = useState<string | null>(null);
@@ -606,7 +605,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     updatedAt: null,
     updatedBy: null,
   });
-  const [loadingScanFolders, setLoadingScanFolders] = useState(true);
+  const [loadingScanFolders, setLoadingScanFolders] = useState(false);
   const [savingScanFolders, setSavingScanFolders] = useState(false);
   const [scanFolderError, setScanFolderError] = useState<string | null>(null);
   const [scanFolderNotice, setScanFolderNotice] = useState<string | null>(null);
@@ -626,7 +625,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
 
   // Vorhandener NAS-Medienbestand (Admin-Verwaltung)
   const [adminCatalog, setAdminCatalog] = useState<AdminNasCatalogItem[]>([]);
-  const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [adminCatalogLoaded, setAdminCatalogLoaded] = useState(false);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [catalogSearch, setCatalogSearch] = useState('');
   const [catalogKindFilter, setCatalogKindFilter] = useState<'all' | MediaKind>('all');
   const [catalogBusyId, setCatalogBusyId] = useState<string | null>(null);
@@ -641,7 +641,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   const [draftAllowedProtocols, setDraftAllowedProtocols] = useState<NasProtocolId[]>([
     ...ALL_NAS_PROTOCOLS,
   ]);
-  const [loadingAuthMethods, setLoadingAuthMethods] = useState(true);
+  const [loadingAuthMethods, setLoadingAuthMethods] = useState(false);
   const [savingAuthMethods, setSavingAuthMethods] = useState(false);
   const [authMethodsError, setAuthMethodsError] = useState<string | null>(null);
   const [authMethodsNotice, setAuthMethodsNotice] = useState<string | null>(null);
@@ -649,7 +649,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
   // Nutzerdatenspeicherung (NAS vs. automatisch verschlüsselte Cloud + Cloud-Anmeldung)
   const [userStorageConfig, setUserStorageConfig] = useState<UserDataStorageConfig | null>(null);
   const [vaultPreview, setVaultPreview] = useState<UserDataVaultPreview | null>(null);
-  const [loadingUserStorage, setLoadingUserStorage] = useState(true);
+  const [loadingUserStorage, setLoadingUserStorage] = useState(false);
   const [savingUserStorage, setSavingUserStorage] = useState(false);
   const [storageModeDraft, setStorageModeDraft] = useState<UserDataStorageMode>('nas');
   const [cloudProviderDraft, setCloudProviderDraft] =
@@ -689,7 +689,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       isCustom: resolved !== DEFAULT_ASSISTANT_AVATAR_URL,
     };
   });
-  const [loadingAssistantAvatar, setLoadingAssistantAvatar] = useState(true);
+  const [loadingAssistantAvatar, setLoadingAssistantAvatar] = useState(false);
   const [savingAssistantAvatar, setSavingAssistantAvatar] = useState(false);
   const [assistantAvatarDragActive, setAssistantAvatarDragActive] = useState(false);
   const [assistantAvatarError, setAssistantAvatarError] = useState<string | null>(null);
@@ -825,37 +825,47 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
             path: `${bridgeTarget.backendRoot}/profiles`,
           }).catch(() => null);
           if (dirRes?.ok && Array.isArray(dirRes.entries)) {
-            const jsonEntries = dirRes.entries.filter((e) => e.type !== 'directory' && e.name.endsWith('.json'));
+            const jsonEntries = dirRes.entries
+              .filter((e) => e.type !== 'directory' && e.name.endsWith('.json'))
+              .slice(0, 20);
             const loadedList: AdminProfileEntry[] = [];
-            for (const entry of jsonEntries.slice(0, 20)) {
-              const pr = await readFileFromNasBridge({
-                protocol: bridgeTarget.protocol,
-                host: bridgeTarget.host,
-                port: bridgeTarget.port,
-                shareOrPath: bridgeTarget.shareOrPath,
-                username: bridgeTarget.username,
-                password: bridgeTarget.password,
-                fritzPassword: bridgeTarget.fritzPassword,
-                useTls: bridgeTarget.useTls,
-                targetPath: entry.path,
-              }).catch(() => null);
-              if (pr?.ok && pr.content) {
-                try {
-                  const p = JSON.parse(pr.content) as Partial<AdminProfileEntry>;
-                  if (p.username) {
-                    loadedList.push({
-                      id: p.id || `nas-${p.username}`,
-                      username: p.username,
-                      displayName: p.displayName || p.username,
-                      role: p.role === 'admin' ? 'admin' : 'family',
-                      fskLimit: (p.fskLimit ?? 18) as FskLevel,
-                      createdAt: p.createdAt,
-                      avatarColor: p.avatarColor || '#F59E0B',
-                      avatarUrl: p.avatarUrl ?? null,
-                    });
+            const batchSize = 5;
+            for (let i = 0; i < jsonEntries.length; i += batchSize) {
+              const batch = jsonEntries.slice(i, i + batchSize);
+              const results = await Promise.all(
+                batch.map((entry) =>
+                  readFileFromNasBridge({
+                    protocol: bridgeTarget.protocol,
+                    host: bridgeTarget.host,
+                    port: bridgeTarget.port,
+                    shareOrPath: bridgeTarget.shareOrPath,
+                    username: bridgeTarget.username,
+                    password: bridgeTarget.password,
+                    fritzPassword: bridgeTarget.fritzPassword,
+                    useTls: bridgeTarget.useTls,
+                    targetPath: entry.path,
+                  }).catch(() => null)
+                )
+              );
+              for (const pr of results) {
+                if (pr?.ok && pr.content) {
+                  try {
+                    const p = JSON.parse(pr.content) as Partial<AdminProfileEntry>;
+                    if (p.username) {
+                      loadedList.push({
+                        id: p.id || `nas-${p.username}`,
+                        username: p.username,
+                        displayName: p.displayName || p.username,
+                        role: p.role === 'admin' ? 'admin' : 'family',
+                        fskLimit: (p.fskLimit ?? 18) as FskLevel,
+                        createdAt: p.createdAt,
+                        avatarColor: p.avatarColor || '#F59E0B',
+                        avatarUrl: p.avatarUrl ?? null,
+                      });
+                    }
+                  } catch {
+                    // ignore malformed profile file
                   }
-                } catch {
-                  // ignore malformed profile file
                 }
               }
             }
@@ -1040,18 +1050,31 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     }
   }, [resolveBridgeTargetForAdmin, token, user.role, user.username]);
 
-  useEffect(() => {
-    const unsub = subscribeGoogleAuth((fbUser, accessToken) => {
-      setGoogleUser(fbUser);
-      setGoogleAccessToken(accessToken);
-    });
-    return () => unsub();
-  }, []);
+  const storageSectionActive =
+    activeTab === 'storage' || (activeTab === 'all' && !collapsedSections.storage);
 
   useEffect(() => {
-    if (!googleAccessToken) return;
+    if (!storageSectionActive) return;
+    let cancelled = false;
+    let unsub: (() => void) | null = null;
+    void loadGoogleDriveBackupModule().then((mod) => {
+      if (cancelled) return;
+      unsub = mod.subscribeGoogleAuth((fbUser, accessToken) => {
+        setGoogleUser(fbUser);
+        setGoogleAccessToken(accessToken);
+      });
+    });
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
+  }, [storageSectionActive]);
+
+  useEffect(() => {
+    if (!storageSectionActive || !googleAccessToken) return;
     let active = true;
-    void findEncryptedCloudVaultFile(googleAccessToken)
+    void loadGoogleDriveBackupModule()
+      .then((mod) => mod.findEncryptedCloudVaultFile(googleAccessToken))
       .then((fileInfo) => {
         if (active) setCloudDriveFile(fileInfo);
       })
@@ -1061,7 +1084,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     return () => {
       active = false;
     };
-  }, [googleAccessToken]);
+  }, [googleAccessToken, storageSectionActive]);
 
   const loadAdminCatalog = useCallback(async () => {
     if (user.role !== 'admin') {
@@ -1107,6 +1130,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
 
         const localItems = withResolvedUrls(readLocalBridgeCatalog());
         setAdminCatalog(localItems.map(mapNasMediaItemToAdminCatalogItem));
+        setAdminCatalogLoaded(true);
         setCatalogError(null);
 
         const backendRoot = (
@@ -1153,6 +1177,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       } catch {
         setCatalogError('NAS-Medienbestand konnte in der Storage-Bridge nicht geladen werden.');
       } finally {
+        setAdminCatalogLoaded(true);
         setLoadingCatalog(false);
       }
       return;
@@ -1165,6 +1190,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       if (res.ok) {
         const data = (await res.json()) as { items?: AdminNasCatalogItem[] };
         setAdminCatalog(data.items ?? []);
+        setAdminCatalogLoaded(true);
       }
     } catch {
       setCatalogError('NAS-Medienbestand konnte nicht geladen werden.');
@@ -1917,25 +1943,102 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     });
   };
 
-  const initialLoadRunKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    const loadKey = `${token}:${user.role}:${user.username}`;
-    if (initialLoadRunKeyRef.current === loadKey) return;
-    initialLoadRunKeyRef.current = loadKey;
-    void loadProfiles();
-    void loadAllowedAuthMethods();
-    void loadUserStorageSettings();
-    void loadAdminCatalog();
-    void loadScanFolderSettings();
-    void loadAssistantAvatar();
-    void loadAdminBroadcasts();
-    void loadAdminErrorReports();
-    void loadGoogleTvAdminOverview();
-    void loadDesign5AdminConfig();
+    if (activeTab === 'all') return;
+    setCollapsedSections((prev) => {
+      if (activeTab === 'content') {
+        if (!prev.contentScanFolders && !prev.contentUpload && !prev.contentManual && !prev.contentCatalog) {
+          return prev;
+        }
+        return {
+          ...prev,
+          contentScanFolders: false,
+          contentUpload: false,
+          contentManual: false,
+          contentCatalog: false,
+        };
+      }
+      const key = activeTab as CollapsibleAdminSectionKey;
+      if (!prev[key]) return prev;
+      return { ...prev, [key]: false };
+    });
+  }, [activeTab]);
+
+  const loadedAdminSectionsKeyRef = useRef<string>('');
+  const loadedAdminSectionsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (user.role !== 'admin') return;
+    const sessionKey = `${token}:${user.role}:${user.username}`;
+    if (loadedAdminSectionsKeyRef.current !== sessionKey) {
+      loadedAdminSectionsKeyRef.current = sessionKey;
+      loadedAdminSectionsRef.current = new Set();
+      setAdminCatalogLoaded(false);
+    }
+    const loaded = loadedAdminSectionsRef.current;
+    const triggerOnce = (key: string, fn: () => Promise<void>) => {
+      if (loaded.has(key)) return;
+      loaded.add(key);
+      void fn();
+    };
+
+    const needProfiles =
+      activeTab === 'profiles' ||
+      activeTab === 'googleTv' ||
+      activeTab === 'design5' ||
+      activeTab === 'notifications' ||
+      (activeTab === 'all' && !collapsedSections.profiles);
+    const needBroadcasts =
+      activeTab === 'notifications' ||
+      (activeTab === 'all' && !collapsedSections.notifications);
+    const needErrorReports =
+      activeTab === 'errorReports' ||
+      (activeTab === 'all' && !collapsedSections.errorReports);
+    const needAssistant =
+      activeTab === 'assistant' ||
+      (activeTab === 'all' && !collapsedSections.assistant);
+    const needScanFolders =
+      activeTab === 'content' ||
+      (activeTab === 'all' && !collapsedSections.contentScanFolders);
+    const needCatalog = !collapsedSections.contentCatalog;
+    const needGoogleTv =
+      activeTab === 'googleTv' ||
+      (activeTab === 'all' && !collapsedSections.googleTv);
+    const needDesign5 =
+      activeTab === 'design5' ||
+      (activeTab === 'all' && !collapsedSections.design5);
+    const needAuth =
+      activeTab === 'auth' ||
+      (activeTab === 'all' && !collapsedSections.auth);
+    const needStorage =
+      activeTab === 'storage' ||
+      (activeTab === 'all' && !collapsedSections.storage);
+
+    if (needProfiles) triggerOnce('profiles', loadProfiles);
+    if (needBroadcasts) triggerOnce('notifications', loadAdminBroadcasts);
+    if (needErrorReports) triggerOnce('errorReports', loadAdminErrorReports);
+    if (needAssistant) triggerOnce('assistant', loadAssistantAvatar);
+    if (needScanFolders) triggerOnce('scanFolders', loadScanFolderSettings);
+    if (needCatalog) triggerOnce('catalog', loadAdminCatalog);
+    if (needGoogleTv) triggerOnce('googleTv', loadGoogleTvAdminOverview);
+    if (needDesign5) triggerOnce('design5', loadDesign5AdminConfig);
+    if (needAuth) triggerOnce('auth', loadAllowedAuthMethods);
+    if (needStorage) triggerOnce('storage', loadUserStorageSettings);
   }, [
     token,
     user.role,
     user.username,
+    activeTab,
+    collapsedSections.notifications,
+    collapsedSections.errorReports,
+    collapsedSections.assistant,
+    collapsedSections.profiles,
+    collapsedSections.contentScanFolders,
+    collapsedSections.contentCatalog,
+    collapsedSections.googleTv,
+    collapsedSections.design5,
+    collapsedSections.auth,
+    collapsedSections.storage,
     loadProfiles,
     loadAllowedAuthMethods,
     loadUserStorageSettings,
@@ -2431,7 +2534,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     fbAccount: { email: string | null; displayName: string | null; photoURL: string | null },
     activateCloudMode: boolean
   ) => {
-    const uploaded = await uploadEncryptedCloudVaultFile(accessToken, envelope, existingFileId);
+    const driveMod = await loadGoogleDriveBackupModule();
+    const uploaded = await driveMod.uploadEncryptedCloudVaultFile(accessToken, envelope, existingFileId);
     setCloudDriveFile(uploaded);
 
     const ackRes = await fetch('/api/nas/admin/user-storage/cloud-sync-ack', {
@@ -2468,11 +2572,12 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     setUserStorageError(null);
     setUserStorageNotice(null);
     try {
-      const { user: fbUser, accessToken } = await signInWithGoogleForDrive();
+      const driveMod = await loadGoogleDriveBackupModule();
+      const { user: fbUser, accessToken } = await driveMod.signInWithGoogleForDrive();
       setGoogleUser(fbUser);
       setGoogleAccessToken(accessToken);
 
-      const existing = await findEncryptedCloudVaultFile(accessToken);
+      const existing = await driveMod.findEncryptedCloudVaultFile(accessToken);
       setCloudDriveFile(existing);
 
       const saveRes = await fetch('/api/nas/admin/user-storage', {
@@ -2554,7 +2659,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     setUserStorageError(null);
     setUserStorageNotice(null);
     try {
-      await signOutGoogleForDrive();
+      const driveMod = await loadGoogleDriveBackupModule();
+      await driveMod.signOutGoogleForDrive();
       setGoogleUser(null);
       setGoogleAccessToken(null);
       setCloudDriveFile(null);
@@ -2589,7 +2695,9 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     setCloudSyncBusy(true);
     setUserStorageError(null);
     setUserStorageNotice(null);
+    let driveMod: GoogleDriveBackupModule | null = null;
     try {
+      driveMod = await loadGoogleDriveBackupModule();
       const envRes = await fetch('/api/nas/admin/user-storage/cloud-envelope', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` },
@@ -2607,7 +2715,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       }
       if (envData.vaultPreview) setVaultPreview(envData.vaultPreview);
 
-      const existing = await findEncryptedCloudVaultFile(googleAccessToken);
+      const existing = await driveMod.findEncryptedCloudVaultFile(googleAccessToken);
       setCloudDriveFile(existing);
 
       if (existing) {
@@ -2634,8 +2742,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
         `Nutzerdaten automatisch mit AES-256-GCM verschlüsselt und als „${uploaded.name}“ auf Google Drive gespeichert.`
       );
     } catch (err) {
-      if (err instanceof GoogleDriveAuthExpiredError) {
-        clearInMemoryDriveToken();
+      if (driveMod && err instanceof driveMod.GoogleDriveAuthExpiredError) {
+        driveMod.clearInMemoryDriveToken();
         setGoogleAccessToken(null);
       }
       setUserStorageError(
@@ -2654,7 +2762,9 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     setCloudSyncBusy(true);
     setUserStorageError(null);
     setUserStorageNotice(null);
+    let driveMod: GoogleDriveBackupModule | null = null;
     try {
+      driveMod = await loadGoogleDriveBackupModule();
       const uploaded = await uploadEnvelopeAndAcknowledge(
         googleAccessToken,
         pendingDriveOverwrite.envelope,
@@ -2671,8 +2781,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
         `Verschlüsselter Cloud-Tresor „${uploaded.name}“ (AES-256-GCM) auf Google Drive erfolgreich aktualisiert.`
       );
     } catch (err) {
-      if (err instanceof GoogleDriveAuthExpiredError) {
-        clearInMemoryDriveToken();
+      if (driveMod && err instanceof driveMod.GoogleDriveAuthExpiredError) {
+        driveMod.clearInMemoryDriveToken();
         setGoogleAccessToken(null);
       }
       setUserStorageError(
@@ -2694,8 +2804,10 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
     setCloudVerifyBusy(true);
     setUserStorageError(null);
     setUserStorageNotice(null);
+    let driveMod: GoogleDriveBackupModule | null = null;
     try {
-      const downloaded = await downloadEncryptedCloudVaultFile(googleAccessToken, fileId);
+      driveMod = await loadGoogleDriveBackupModule();
+      const downloaded = await driveMod.downloadEncryptedCloudVaultFile(googleAccessToken, fileId);
       const verifyRes = await fetch('/api/nas/admin/user-storage/verify-envelope', {
         method: 'POST',
         headers: {
@@ -2721,8 +2833,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
         `Integrität bestätigt: Cloud-Datei ist mit ${verifyData.algorithm} verschlüsselt und fehlerfrei entschlüsselbar (${verifyData.summary?.usersCount ?? 0} Profile · SHA-256 ${verifyData.payloadSha256?.slice(0, 12)}…).`
       );
     } catch (err) {
-      if (err instanceof GoogleDriveAuthExpiredError) {
-        clearInMemoryDriveToken();
+      if (driveMod && err instanceof driveMod.GoogleDriveAuthExpiredError) {
+        driveMod.clearInMemoryDriveToken();
         setGoogleAccessToken(null);
       }
       setUserStorageError(
@@ -2870,7 +2982,8 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
       }
 
       if (data.envelope && googleAccessToken) {
-        const existing = await findEncryptedCloudVaultFile(googleAccessToken);
+        const driveMod = await loadGoogleDriveBackupModule();
+        const existing = await driveMod.findEncryptedCloudVaultFile(googleAccessToken);
         setCloudDriveFile(existing);
         if (existing) {
           setPendingDriveOverwrite({
@@ -3800,10 +3913,12 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
         >
           <p className="text-xs text-slate-400">NAS-Inhalte &amp; Uploads</p>
           <p className="font-display text-2xl font-bold text-emerald-300 mt-1 tabular-nums">
-            {adminCatalog.length}
+            {adminCatalogLoaded ? adminCatalog.length : '–'}
           </p>
           <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-            Davon {uploadedCatalogCount} direkt hochgeladene Datei(en)
+            {adminCatalogLoaded
+              ? `Davon ${uploadedCatalogCount} direkt hochgeladene Datei(en)`
+              : 'Katalog wird beim Öffnen geladen'}
           </p>
         </button>
       </section>
@@ -3858,9 +3973,19 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
                 { id: 'notifications', label: `Benachrichtigungen (${broadcastHistory.length})` },
                 { id: 'errorReports', label: `Fehlermeldungen (${openErrorReportsCount})` },
                 { id: 'assistant', label: 'Enten-Assistent' },
-                { id: 'content', label: `NAS-Inhalte & Datei-Upload (${adminCatalog.length})` },
+                {
+                  id: 'content',
+                  label: adminCatalogLoaded
+                    ? `NAS-Inhalte & Datei-Upload (${adminCatalog.length})`
+                    : 'NAS-Inhalte & Datei-Upload',
+                },
                 { id: 'profiles', label: `Profile & FSK (${profiles.length})` },
-                { id: 'googleTv', label: `Google TV & Geräte (${googleTvOverview?.devices?.length ?? 0})` },
+                {
+                  id: 'googleTv',
+                  label: googleTvOverview
+                    ? `Google TV & Geräte (${googleTvOverview.devices?.length ?? 0})`
+                    : 'Google TV & Geräte',
+                },
                 { id: 'design5', label: 'Design 5 — Kachelraster' },
                 { id: 'network', label: 'Netzwerk-Konfiguration' },
                 { id: 'paths', label: 'Pfad-Einstellungen' },
@@ -5749,7 +5874,7 @@ export const AdminView: React.FC<AdminViewProps> = React.memo(({
           </div>
 
           <div className="pt-2 border-t border-slate-800/80">
-            <FritzDiscoverySettings token={token} />
+            <FritzDiscoverySettings token={token} collapsed={collapsedSections.auth} />
           </div>
         </div>
         )}

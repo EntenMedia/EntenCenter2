@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -80,7 +80,7 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = React.m
       setInternalCollapsed((prev) => !prev);
     }
   };
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<AdminNasPathSettingsType | null>(null);
   const [draft, setDraft] = useState<AdminNasPathSettingsType>(DEFAULT_PATH_SETTINGS);
@@ -206,9 +206,14 @@ export const AdminNasPathSettings: React.FC<AdminNasPathSettingsProps> = React.m
     }
   }, [resolveBridgeForPaths, token]);
 
+  const loadedForTokenRef = useRef<string | null>(null);
   useEffect(() => {
+    if (isCollapsed) return;
+    const loadKey = token || '__anon__';
+    if (loadedForTokenRef.current === loadKey) return;
+    loadedForTokenRef.current = loadKey;
     void loadPathSettings();
-  }, [loadPathSettings]);
+  }, [isCollapsed, loadPathSettings, token]);
 
   const handleSave = async (override?: AdminNasPathSettingsType) => {
     const payload = override ?? draft;

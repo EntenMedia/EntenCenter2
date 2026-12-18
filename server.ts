@@ -1673,6 +1673,121 @@ interface NotificationsStore {
   dismissedIds?: Record<string, string[]>;
 }
 
+let nasScanSyncInFlight = false;
+
+function normalizeAlertTitleKeyServer(title: string): string {
+  return title
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function getDismissedKeyOwner(store: NotificationsStore, username: string): string {
+  if (!store.dismissedIds) store.dismissedIds = {};
+  const existingKey = resolveCaseInsensitiveUserKey(store.dismissedIds, username);
+  if (existingKey) return existingKey;
+  store.dismissedIds[username] = [];
+  return username;
+}
+
+function getDismissedSetForUser(store: NotificationsStore, username: string): Set<string> {
+  if (!store.dismissedIds) return new Set();
+  const key = resolveCaseInsensitiveUserKey(store.dismissedIds, username);
+  return new Set(key ? store.dismissedIds[key] ?? [] : []);
+}
+
+function buildServerCalendarDismissKeys(
+  username: string,
+  seriesTitle: string,
+  season: number,
+  episode: number,
+  releaseDate?: string,
+  releaseId?: string
+): string[] {
+  const keys = [`${username}_${seriesTitle}_S${season}E${episode}`];
+  const titleKey = normalizeAlertTitleKeyServer(seriesTitle);
+  if (titleKey) {
+    keys.push(`CAL::${titleKey}::S${Number(season)}E${Number(episode)}`);
+    const datePart = (releaseDate || '').slice(0, 10);
+    if (datePart) keys.push(`CAL_DATE::${titleKey}::${datePart}`);
+  }
+  if (releaseId) keys.push(`CAL_REL::${releaseId}`);
+  return keys;
+}
+
+function buildServerFilmDismissKeys(
+  username: string,
+  filmTitle: string,
+  releaseDate?: string,
+  releaseId?: string
+): string[] {
+  const keys: string[] = [];
+  if (releaseId) {
+    keys.push(`${username}_FILM_${releaseId}`);
+    keys.push(`FILM_REL::${releaseId}`);
+  }
+  const titleKey = normalizeAlertTitleKeyServer(filmTitle);
+  if (titleKey) {
+    keys.push(`FILM::${titleKey}`);
+    const datePart = (releaseDate || '').slice(0, 10);
+    if (datePart) keys.push(`FILM_DATE::${titleKey}::${datePart}`);
+  }
+  return keys;
+}
+
+function extractDismissKeysFromServerAlert(alert: NotificationRecord): string[] {
+  const keys: string[] = [alert.id];
+  if (alert.triggerType === 'duck_nas_added') {
+    // Neue-NAS-Inhalte dürfen künftige Scans niemals dauerhaft blockieren.
+    return keys;
+  }
+  const titleKey = normalizeAlertTitleKeyServer(alert.seriesTitle || '');
+  const datePart = (alert.releaseDate || '').slice(0, 10);
+  if (alert.triggerType === 'film_favorite_start') {
+    if (alert.releaseId) keys.push(`FILM_REL::${alert.releaseId}`);
+    if (titleKey) {
+      keys.push(`FILM::${titleKey}`);
+      if (datePart) keys.push(`FILM_DATE::${titleKey}::${datePart}`);
+    }
+    return keys;
+  }
+  if (alert.triggerType === 'auto_favorite' || alert.triggerType === 'manual_favorite') {
+    if (alert.releaseId) keys.push(`CAL_REL::${alert.releaseId}`);
+    if (titleKey) {
+      const seMatch =
+        /Staffel\s+(\d+)\s*,\s*Folge\s+(\d+)/i.exec(alert.info || '') ||
+        /\bS(\d+)E(\d+)\b/i.exec(alert.info || '');
+      if (seMatch) {
+        keys.push(`CAL::${titleKey}::S${Number(seMatch[1])}E${Number(seMatch[2])}`);
+      }
+      if (datePart) keys.push(`CAL_DATE::${titleKey}::${datePart}`);
+    }
+    return keys;
+  }
+  return keys;
+}
+
+function recordDismissedAlertsForUser(
+  store: NotificationsStore,
+  username: string,
+  alertsToDismiss: NotificationRecord[],
+  fallbackIds: string[] = []
+): void {
+  const ownerKey = getDismissedKeyOwner(store, username);
+  const dismissed = new Set(store.dismissedIds![ownerKey] ?? []);
+  for (const alert of alertsToDismiss) {
+    for (const key of extractDismissKeysFromServerAlert(alert)) {
+      if (key) dismissed.add(key);
+    }
+  }
+  for (const id of fallbackIds) {
+    if (id) dismissed.add(id);
+  }
+  store.dismissedIds![ownerKey] = Array.from(dismissed).slice(-2500);
+}
+
 function hashPassword(password: string, salt?: string): { salt: string; hash: string } {
   const actualSalt = salt || crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, actualSalt, 32).toString('hex');
@@ -4218,7 +4333,9 @@ function matchSeriesWithNasCatalog(
 }
 
 function syncCalendarAndAlerts(username: string, fetchWarning: string | null = null) {
-  detectAndNotifyNewCatalogItems();
+  if (!nasScanSyncInFlight) {
+    detectAndNotifyNewCatalogItems();
+  }
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
   const history = readJsonFile<{ watches: WatchHistoryEntry[] }>('history.json', { watches: [] });
   const favs = readJsonFile<FavoritesStore>('favorites.json', { users: {} });
@@ -4232,7 +4349,7 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
     alerts: [],
     dismissedIds: {},
   });
-  const dismissedSet = new Set(notificationsStore.dismissedIds?.[username] ?? []);
+  const dismissedSet = getDismissedSetForUser(notificationsStore, username);
 
   let favsChanged = false;
   const favUserKey = resolveCaseInsensitiveUserKey(favs.users, username) ?? username;
@@ -4318,8 +4435,27 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
 
     if (shouldNotifyByRule && isAvailableNow) {
       const alertId = `${username}_${rel.title}_S${rel.season}E${rel.episode}`;
-      const alreadyExists = notificationsStore.alerts.some((a) => a.id === alertId);
-      if (!alreadyExists && !dismissedSet.has(alertId)) {
+      const calKeys = buildServerCalendarDismissKeys(
+        username,
+        rel.title,
+        rel.season,
+        rel.episode,
+        rel.releaseDate,
+        rel.id
+      );
+      const userLower = username.trim().toLowerCase();
+      const calSemanticKey = calKeys.find((k) => k.startsWith('CAL::'));
+      const alreadyExists = notificationsStore.alerts.some((a) => {
+        if (a.username.trim().toLowerCase() !== userLower) return false;
+        if (a.id === alertId) return true;
+        if (a.releaseId && rel.id && a.releaseId === rel.id) return true;
+        if (calSemanticKey && extractDismissKeysFromServerAlert(a).includes(calSemanticKey)) {
+          return true;
+        }
+        return false;
+      });
+      const isDismissed = calKeys.some((k) => dismissedSet.has(k));
+      if (!alreadyExists && !isDismissed) {
         const newAlert: NotificationRecord = {
           id: alertId,
           username,
@@ -7190,12 +7326,24 @@ app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Resp
   if (!adminUser) return;
 
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
+  const uploadLookupCtx = createUploadLookupContext();
+  const checkNasPathExists = (nasPath: string): boolean => {
+    const cached = uploadLookupCtx.nasPathExistsCache.get(nasPath);
+    if (cached !== undefined) return cached;
+    const exists = fs.existsSync(nasPath);
+    uploadLookupCtx.nasPathExistsCache.set(nasPath, exists);
+    return exists;
+  };
   const items = catalog.map((item) => {
-    const uploadPath = resolveSafeUploadPath(item.uploadedFileName);
-    const hasUploadedFile = Boolean(uploadPath && fs.existsSync(uploadPath));
-    const coverPath = resolveSafeUploadPath(item.customCoverFileName);
+    const cleanUploadedName = item.uploadedFileName ? path.basename(item.uploadedFileName) : null;
+    const hasUploadedFile = Boolean(
+      cleanUploadedName && uploadLookupCtx.customUploadFiles.has(cleanUploadedName)
+    );
+    const cleanCoverName = item.customCoverFileName ? path.basename(item.customCoverFileName) : null;
     const customCoverUrl =
-      coverPath && fs.existsSync(coverPath) && item.customCoverFileName
+      cleanCoverName &&
+      uploadLookupCtx.customUploadFiles.has(cleanCoverName) &&
+      item.customCoverFileName
         ? `/api/nas/uploads/${encodeURIComponent(item.customCoverFileName)}`
         : hasUploadedFile && item.kind === 'image' && item.uploadedFileName
           ? `/api/nas/uploads/${encodeURIComponent(item.uploadedFileName)}`
@@ -7204,8 +7352,9 @@ app.get('/api/nas/admin/library', requireNasAuth, (req: AuthedRequest, res: Resp
       !hasUploadedFile &&
         item.nasPath &&
         (item.id.startsWith('nas-scan-') ||
+          item.id.startsWith('nas-series-') ||
           item.nasPath.startsWith('smb://') ||
-          fs.existsSync(item.nasPath))
+          checkNasPathExists(item.nasPath))
     );
     return {
       id: item.id,
@@ -11072,12 +11221,24 @@ app.post('/api/nas/calendar/release-now', requireNasAuth, (req: AuthedRequest, r
     alerts: [],
     dismissedIds: {},
   });
-  const reactivateId = `${username}_${target.title}_S${target.season}E${target.episode}`;
-  if (notifStore.dismissedIds?.[username]?.includes(reactivateId)) {
-    notifStore.dismissedIds[username] = notifStore.dismissedIds[username].filter(
-      (id) => id !== reactivateId
-    );
-    writeJsonAtomic('notifications.json', notifStore);
+  const reactivateKeys = new Set(
+    buildServerCalendarDismissKeys(
+      username,
+      target.title,
+      target.season,
+      target.episode,
+      target.releaseDate,
+      target.id
+    )
+  );
+  const dismissedOwnerKey = resolveCaseInsensitiveUserKey(notifStore.dismissedIds, username);
+  if (dismissedOwnerKey && notifStore.dismissedIds?.[dismissedOwnerKey]) {
+    const prevList = notifStore.dismissedIds[dismissedOwnerKey];
+    const nextList = prevList.filter((id) => !reactivateKeys.has(id));
+    if (nextList.length !== prevList.length) {
+      notifStore.dismissedIds[dismissedOwnerKey] = nextList;
+      writeJsonAtomic('notifications.json', notifStore, { allowShrink: true });
+    }
   }
 
   appendWal('CALENDAR_RELEASE_ACTIVATED', username, { releaseId, title: target.title });
@@ -15570,7 +15731,7 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
     alerts: [],
     dismissedIds: {},
   });
-  const dismissedSet = new Set(notificationsStore.dismissedIds?.[username] ?? []);
+  const dismissedSet = getDismissedSetForUser(notificationsStore, username);
 
   const todayStr = getTodayLocalIsoDate();
   let notificationsChanged = false;
@@ -15605,8 +15766,20 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
 
     if (shouldNotifyFilm && isReleasedNow) {
       const alertId = `${username}_FILM_${rel.id}`;
-      const alreadyExists = notificationsStore.alerts.some((a) => a.id === alertId);
-      if (!alreadyExists && !dismissedSet.has(alertId)) {
+      const filmKeys = buildServerFilmDismissKeys(username, rel.title, rel.releaseDate, rel.id);
+      const userLower = username.trim().toLowerCase();
+      const filmSemanticKey = filmKeys.find((k) => k.startsWith('FILM::'));
+      const alreadyExists = notificationsStore.alerts.some((a) => {
+        if (a.username.trim().toLowerCase() !== userLower) return false;
+        if (a.id === alertId) return true;
+        if (a.releaseId && rel.id && a.releaseId === rel.id) return true;
+        if (filmSemanticKey && extractDismissKeysFromServerAlert(a).includes(filmSemanticKey)) {
+          return true;
+        }
+        return false;
+      });
+      const isDismissed = filmKeys.some((k) => dismissedSet.has(k));
+      if (!alreadyExists && !isDismissed) {
         const newAlert: NotificationRecord = {
           id: alertId,
           username,
@@ -15905,12 +16078,17 @@ app.post(
       alerts: [],
       dismissedIds: {},
     });
-    const reactivateId = `${username}_FILM_${target.id}`;
-    if (notifStore.dismissedIds?.[username]?.includes(reactivateId)) {
-      notifStore.dismissedIds[username] = notifStore.dismissedIds[username].filter(
-        (id) => id !== reactivateId
-      );
-      writeJsonAtomic('notifications.json', notifStore);
+    const reactivateKeys = new Set(
+      buildServerFilmDismissKeys(username, target.title, target.releaseDate, target.id)
+    );
+    const dismissedOwnerKey = resolveCaseInsensitiveUserKey(notifStore.dismissedIds, username);
+    if (dismissedOwnerKey && notifStore.dismissedIds?.[dismissedOwnerKey]) {
+      const prevList = notifStore.dismissedIds[dismissedOwnerKey];
+      const nextList = prevList.filter((id) => !reactivateKeys.has(id));
+      if (nextList.length !== prevList.length) {
+        notifStore.dismissedIds[dismissedOwnerKey] = nextList;
+        writeJsonAtomic('notifications.json', notifStore, { allowShrink: true });
+      }
     }
 
     appendWal('FILMSTART_RELEASE_ACTIVATED', username, { filmId, title: target.title });
@@ -15929,12 +16107,14 @@ app.get('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: Resp
   if (consolidateUnreadDuckNasAlertsForUser(store, username)) {
     writeJsonAtomic('notifications.json', store, { allowShrink: true });
   }
-  res.json({ alerts: store.alerts.filter((a) => a.username === username) });
+  const userLower = username.trim().toLowerCase();
+  res.json({ alerts: store.alerts.filter((a) => a.username.trim().toLowerCase() === userLower) });
 });
 
 // Notifications: Mark read / mark all read
 app.post('/api/nas/notifications/read', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
+  const userLower = username.trim().toLowerCase();
   const { notificationId } = req.body as { notificationId?: string };
   const store = readJsonFile<NotificationsStore>('notifications.json', {
     alerts: [],
@@ -15942,17 +16122,21 @@ app.post('/api/nas/notifications/read', requireNasAuth, (req: AuthedRequest, res
   });
 
   for (const alert of store.alerts) {
-    if (alert.username === username && (!notificationId || alert.id === notificationId)) {
+    if (
+      alert.username.trim().toLowerCase() === userLower &&
+      (!notificationId || alert.id === notificationId)
+    ) {
       alert.read = true;
     }
   }
   writeJsonAtomic('notifications.json', store);
-  res.json({ alerts: store.alerts.filter((a) => a.username === username) });
+  res.json({ alerts: store.alerts.filter((a) => a.username.trim().toLowerCase() === userLower) });
 });
 
 // Notifications: Delete single notification for current user
 app.delete('/api/nas/notifications/:id', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
+  const userLower = username.trim().toLowerCase();
   const notificationId = decodeURIComponent(String(req.params.id ?? '')).trim();
   if (!notificationId) {
     res.status(400).json({ error: 'Benachrichtigungs-ID fehlt.' });
@@ -15963,24 +16147,25 @@ app.delete('/api/nas/notifications/:id', requireNasAuth, (req: AuthedRequest, re
     alerts: [],
     dismissedIds: {},
   });
-  const beforeCount = store.alerts.length;
-  store.alerts = store.alerts.filter(
-    (alert) => !(alert.username === username && alert.id === notificationId)
-  );
+  const deletedAlerts: NotificationRecord[] = [];
+  store.alerts = store.alerts.filter((alert) => {
+    if (alert.username.trim().toLowerCase() === userLower && alert.id === notificationId) {
+      deletedAlerts.push(alert);
+      return false;
+    }
+    return true;
+  });
 
-  if (store.alerts.length === beforeCount) {
+  if (deletedAlerts.length === 0) {
     res.status(404).json({ error: 'Benachrichtigung nicht gefunden.' });
     return;
   }
 
-  if (!store.dismissedIds) store.dismissedIds = {};
-  const dismissed = new Set(store.dismissedIds[username] ?? []);
-  dismissed.add(notificationId);
-  store.dismissedIds[username] = Array.from(dismissed);
+  recordDismissedAlertsForUser(store, username, deletedAlerts, [notificationId]);
 
   writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
   appendWal('NOTIFICATION_DELETED', username, { notificationId });
-  res.json({ alerts: store.alerts.filter((a) => a.username === username) });
+  res.json({ alerts: store.alerts.filter((a) => a.username.trim().toLowerCase() === userLower) });
 });
 
 // Notifications: Batch delete selected notifications for current user
@@ -15989,6 +16174,7 @@ app.post(
   requireNasAuth,
   (req: AuthedRequest, res: Response) => {
     const username = req.nasUsername!;
+    const userLower = username.trim().toLowerCase();
     const { notificationIds } = req.body as { notificationIds?: unknown };
     const idSet = new Set(
       Array.isArray(notificationIds)
@@ -16008,9 +16194,11 @@ app.post(
       dismissedIds: {},
     });
 
+    const deletedAlerts: NotificationRecord[] = [];
     const deletedIds: string[] = [];
     store.alerts = store.alerts.filter((alert) => {
-      if (alert.username === username && idSet.has(alert.id)) {
+      if (alert.username.trim().toLowerCase() === userLower && idSet.has(alert.id)) {
+        deletedAlerts.push(alert);
         deletedIds.push(alert.id);
         return false;
       }
@@ -16018,12 +16206,7 @@ app.post(
     });
 
     if (deletedIds.length > 0) {
-      if (!store.dismissedIds) store.dismissedIds = {};
-      const dismissed = new Set(store.dismissedIds[username] ?? []);
-      for (const id of deletedIds) {
-        dismissed.add(id);
-      }
-      store.dismissedIds[username] = Array.from(dismissed);
+      recordDismissedAlertsForUser(store, username, deletedAlerts, deletedIds);
       writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
       appendWal('NOTIFICATIONS_BATCH_DELETED', username, {
         deletedIds,
@@ -16032,7 +16215,7 @@ app.post(
     }
 
     res.json({
-      alerts: store.alerts.filter((a) => a.username === username),
+      alerts: store.alerts.filter((a) => a.username.trim().toLowerCase() === userLower),
       deletedCount: deletedIds.length,
     });
   }
@@ -16041,23 +16224,18 @@ app.post(
 // Notifications: Delete ALL notifications for current user
 app.delete('/api/nas/notifications', requireNasAuth, (req: AuthedRequest, res: Response) => {
   const username = req.nasUsername!;
+  const userLower = username.trim().toLowerCase();
   const store = readJsonFile<NotificationsStore>('notifications.json', {
     alerts: [],
     dismissedIds: {},
   });
 
-  const userAlertIds = store.alerts
-    .filter((alert) => alert.username === username)
-    .map((alert) => alert.id);
+  const userAlerts = store.alerts.filter((alert) => alert.username.trim().toLowerCase() === userLower);
+  const userAlertIds = userAlerts.map((alert) => alert.id);
 
-  store.alerts = store.alerts.filter((alert) => alert.username !== username);
+  store.alerts = store.alerts.filter((alert) => alert.username.trim().toLowerCase() !== userLower);
 
-  if (!store.dismissedIds) store.dismissedIds = {};
-  const dismissed = new Set(store.dismissedIds[username] ?? []);
-  for (const id of userAlertIds) {
-    dismissed.add(id);
-  }
-  store.dismissedIds[username] = Array.from(dismissed);
+  recordDismissedAlertsForUser(store, username, userAlerts, userAlertIds);
 
   writeJsonAtomic('notifications.json', store, { allowEmptyOverwrite: true, allowShrink: true });
   appendWal('ALL_NOTIFICATIONS_DELETED', username, { deletedCount: userAlertIds.length });
@@ -22112,6 +22290,8 @@ app.post('/api/nas/sync/mode', requireNasAuth, (req: AuthedRequest, res: Respons
 app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Response) => {
   const adminUser = requireNasAdmin(req, res);
   if (!adminUser) return;
+  nasScanSyncInFlight = true;
+  try {
   const username = adminUser.username;
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
     syncMode: 'manual',
@@ -22550,7 +22730,12 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
         syncMode: 'manual',
         lastScanTimestamp: null,
       });
-      settingsForKnown.knownCatalogIds = nextCatalog.map((item) => item.id);
+      if (Array.isArray(settingsForKnown.knownCatalogIds)) {
+        const survivingIdSet = new Set(nextCatalog.map((item) => item.id));
+        settingsForKnown.knownCatalogIds = settingsForKnown.knownCatalogIds.filter((id) =>
+          survivingIdSet.has(id)
+        );
+      }
       if (canPruneAny && (isStrictSelectedScan || removedRecords.length > 0)) {
         settingsForKnown.seedCatalogPruned = true;
       }
@@ -22635,6 +22820,9 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
         ? `NAS gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}): ${newlyAdded.length} neue Inhalte erkannt${secondaryEnrichedCount > 0 ? `, ${secondaryEnrichedCount} mit deutschen TMDB-Infos ergänzt` : ''} und alle Benutzer benachrichtigt.${removedMsgPart}`
         : `NAS-Ordner gescannt (${scanConfig.scanMode === 'selected' ? `${scanConfig.selectedFolders.length} ausgewählte Ordner` : 'alle Ordner'}).${secondaryEnrichedCount > 0 ? ` ${secondaryEnrichedCount} Einträge mit deutschen Metadaten ergänzt.` : ' Keine neuen Inhalte hinzugekommen.'}${removedMsgPart}`,
   });
+  } finally {
+    nasScanSyncInFlight = false;
+  }
 });
 
 // Admin Only: Unterstützte NAS-Anmeldewege konfigurieren
@@ -29922,8 +30110,11 @@ async function githubApiRequest(url: string, token: string | null): Promise<glob
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  return fetch(url, { headers });
+  return fetch(url, { headers, signal: AbortSignal.timeout(6500) });
 }
+
+const APK_LATEST_CACHE_TTL_MS = 120_000;
+const apkLatestResponseCache = new Map<string, { cachedAt: number; payload: unknown }>();
 
 app.get('/api/nas/system/update/status', requireNasAuth, (_req: AuthedRequest, res: Response) => {
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
@@ -30542,7 +30733,14 @@ app.get(
       typeof req.query.branch === 'string' && req.query.branch.trim()
         ? req.query.branch.trim()
         : null;
+    const forceRefresh = req.query.refresh === '1';
     const token = resolveGithubToken(current);
+    const cacheKey = `${targetRepo}::${branchFilter ?? ''}::${token ? 'auth' : 'anon'}`;
+    const cached = !forceRefresh ? apkLatestResponseCache.get(cacheKey) : undefined;
+    if (cached && Date.now() - cached.cachedAt < APK_LATEST_CACHE_TTL_MS) {
+      res.json(cached.payload);
+      return;
+    }
 
     try {
       const runsRes = await githubApiRequest(
@@ -30686,14 +30884,16 @@ app.get(
         };
       });
 
-      res.json({
+      const responsePayload = {
         repository: targetRepo,
         checkedAt: new Date().toISOString(),
         hasGithubToken: Boolean(token),
         actionsHtmlUrl: `https://github.com/${targetRepo}/actions`,
         latest: candidates[0] ?? null,
         recentArtifacts: candidates,
-      });
+      };
+      apkLatestResponseCache.set(cacheKey, { cachedAt: Date.now(), payload: responsePayload });
+      res.json(responsePayload);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'GitHub Actions API Verbindungsfehler.';
       res.status(502).json({ error: `GitHub Actions Abfrage fehlgeschlagen: ${msg}` });

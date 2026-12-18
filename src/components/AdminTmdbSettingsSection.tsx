@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -66,7 +66,7 @@ export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> =
     }
   };
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [status, setStatus] = useState<AdminTmdbConfigStatus>(EMPTY_STATUS);
@@ -180,9 +180,14 @@ export const AdminTmdbSettingsSection: React.FC<AdminTmdbSettingsSectionProps> =
     }
   }, [token, resolveBridgeForTmdb]);
 
+  const loadedForTokenRef = useRef<string | null>(null);
   useEffect(() => {
+    if (isCollapsed) return;
+    const loadKey = token || '__anon__';
+    if (loadedForTokenRef.current === loadKey) return;
+    loadedForTokenRef.current = loadKey;
     void loadTmdbConfig();
-  }, [loadTmdbConfig]);
+  }, [isCollapsed, loadTmdbConfig, token]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

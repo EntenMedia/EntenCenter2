@@ -6294,9 +6294,23 @@ export function reconcileLocalBridgeCatalogWithRemote(
       return Boolean(remoteItem.inWatchlist || localMatch.inWatchlist);
     };
 
+    const localAddedTs = localMatch.addedAt ? Date.parse(localMatch.addedAt) : Number.NaN;
+    const remoteAddedTs = remoteItem.addedAt ? Date.parse(remoteItem.addedAt) : Number.NaN;
+    const mergedAddedAt =
+      Number.isFinite(localAddedTs) && Number.isFinite(remoteAddedTs)
+        ? localAddedTs > remoteAddedTs
+          ? localMatch.addedAt
+          : remoteItem.addedAt
+        : Number.isFinite(remoteAddedTs)
+          ? remoteItem.addedAt
+          : Number.isFinite(localAddedTs)
+            ? localMatch.addedAt
+            : remoteItem.addedAt || localMatch.addedAt;
+
     return {
       ...remoteItem,
       ...metadataFields,
+      ...(mergedAddedAt ? { addedAt: mergedAddedAt } : {}),
       inWatchlist: resolveReconciledWatchlist(),
       episodes: mergedEpisodes,
       ...(mergedEpisodeWatches ? { episodeWatches: mergedEpisodeWatches } : {}),

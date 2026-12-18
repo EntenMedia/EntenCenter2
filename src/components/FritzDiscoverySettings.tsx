@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -70,7 +70,7 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = Rea
   const [nasIps, setNasIps] = useState<string[]>([]);
   const [lastProbe, setLastProbe] = useState<FritzUpnpProbeResult | null>(null);
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -188,9 +188,14 @@ export const FritzDiscoverySettings: React.FC<FritzDiscoverySettingsProps> = Rea
     }
   }, [applyServerConfig, resolveBridgeForDiscovery, token]);
 
+  const loadedForTokenRef = useRef<string | null>(null);
   useEffect(() => {
+    if (isCollapsed) return;
+    const loadKey = token || '__anon__';
+    if (loadedForTokenRef.current === loadKey) return;
+    loadedForTokenRef.current = loadKey;
     void loadConfig();
-  }, [loadConfig]);
+  }, [isCollapsed, loadConfig, token]);
 
   const parsedProbeHosts = probeHostsInput
     .split(/[\s,;]+/)

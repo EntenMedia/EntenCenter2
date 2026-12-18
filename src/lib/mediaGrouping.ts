@@ -314,6 +314,19 @@ function isGenericScanSynopsis(synopsis?: string | null): boolean {
   );
 }
 
+function pickNewerIsoTimestamp(a?: string, b?: string): string | undefined {
+  const ta = a ? Date.parse(a) : Number.NaN;
+  const tb = b ? Date.parse(b) : Number.NaN;
+  const validA = Number.isFinite(ta);
+  const validB = Number.isFinite(tb);
+  if (validA && validB) {
+    return tb > ta ? b : a;
+  }
+  if (validB) return b;
+  if (validA) return a;
+  return b || a;
+}
+
 export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
   items: NasMediaItem[];
   changed: boolean;
@@ -384,9 +397,14 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
       }
     } else {
       const pathKey = (normalizedItem.nasPath || normalizedItem.id).toLowerCase();
-      if (!nonSeriesByPath.has(pathKey)) {
+      const prevNonSeries = nonSeriesByPath.get(pathKey);
+      if (!prevNonSeries) {
         nonSeriesByPath.set(pathKey, normalizedItem);
       } else {
+        const newerAddedAt = pickNewerIsoTimestamp(prevNonSeries.addedAt, normalizedItem.addedAt);
+        if (newerAddedAt && newerAddedAt !== prevNonSeries.addedAt) {
+          prevNonSeries.addedAt = newerAddedAt;
+        }
         changed = true;
       }
     }
@@ -430,9 +448,14 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
   for (const seriesItem of existingSeriesEntries) {
     const key = normalizeSeriesGroupKey(seriesItem.title) || seriesItem.id.toLowerCase();
     const bucket = ensureBucket(key, seriesItem.title, seriesItem);
+    const prevBucketAddedAt = bucket.baseItem.addedAt;
     // Bevorzuge bereits angereicherte Metadaten als Base
     if (isGenericScanSynopsis(bucket.baseItem.synopsis) && !isGenericScanSynopsis(seriesItem.synopsis)) {
       bucket.baseItem = { ...bucket.baseItem, ...seriesItem };
+    }
+    const mergedSeriesAddedAt = pickNewerIsoTimestamp(prevBucketAddedAt, seriesItem.addedAt);
+    if (mergedSeriesAddedAt) {
+      bucket.baseItem.addedAt = mergedSeriesAddedAt;
     }
     const baseWatchTs = Math.max(
       bucket.baseItem.watchUpdatedAt ? Date.parse(bucket.baseItem.watchUpdatedAt) || 0 : 0,
@@ -545,6 +568,11 @@ export function groupAndNormalizeNasCatalog(rawItems: NasMediaItem[]): {
     if (epItem.customCoverUrl) bucket.coverPool.add(epItem.customCoverUrl);
     if (isCustomOrRealCover(epItem.coverUrl)) bucket.coverPool.add(epItem.coverUrl);
     for (const c of epItem.coverCandidates ?? []) bucket.coverPool.add(c);
+
+    const mergedEpAddedAt = pickNewerIsoTimestamp(bucket.baseItem.addedAt, epItem.addedAt);
+    if (mergedEpAddedAt && mergedEpAddedAt !== bucket.baseItem.addedAt) {
+      bucket.baseItem.addedAt = mergedEpAddedAt;
+    }
 
     if (epItem.lastWatchedAt) {
       if (!bucket.baseItem.lastWatchedAt || epItem.lastWatchedAt > bucket.baseItem.lastWatchedAt) {

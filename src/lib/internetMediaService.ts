@@ -80,6 +80,7 @@ const BRIDGE_SERIES_CACHE_KEY = 'entencenter_bridge_series_calendar_v1';
 const BRIDGE_NOTIFICATIONS_KEY = 'entencenter_bridge_notifications_v1';
 const BRIDGE_ADMIN_BROADCASTS_KEY = 'entencenter_bridge_admin_broadcasts_v1';
 const BRIDGE_DISMISSED_BROADCASTS_KEY = 'entencenter_bridge_dismissed_broadcasts_v1';
+const BRIDGE_DISMISSED_ALERTS_KEY = 'entencenter_bridge_dismissed_alerts_v1';
 const BRIDGE_ADMIN_ERROR_REPORTS_KEY = 'entencenter_bridge_admin_error_reports_v1';
 
 interface FavoritePrefsStore {
@@ -1060,6 +1061,140 @@ export function markBridgeNotificationsRead(notificationId?: string): NasNotific
   return saveBridgeNotifications(next);
 }
 
+function getScopedDismissedAlertsKey(username?: string | null): string {
+  const resolved = resolveCanonicalUsername(username, readActiveSyncUsername());
+  return getScopedFavoriteStorageKey(BRIDGE_DISMISSED_ALERTS_KEY, resolved);
+}
+
+function readDismissedBridgeAlertKeys(username?: string | null): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  const out = new Set<string>();
+  const scopedKey = getScopedDismissedAlertsKey(username);
+  for (const storageKey of [scopedKey, BRIDGE_DISMISSED_ALERTS_KEY]) {
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        for (const v of parsed) {
+          if (typeof v === 'string' && v) out.add(v);
+        }
+      }
+    } catch {
+      // ignore storage parse errors
+    }
+  }
+  return out;
+}
+
+function writeDismissedBridgeAlertKeys(keys: Set<string>, username?: string | null): void {
+  if (typeof window === 'undefined') return;
+  const serialized = JSON.stringify(Array.from(keys).slice(-1500));
+  const scopedKey = getScopedDismissedAlertsKey(username);
+  try {
+    window.localStorage.setItem(scopedKey, serialized);
+    window.localStorage.setItem(BRIDGE_DISMISSED_ALERTS_KEY, serialized);
+  } catch {
+    // ignore storage limits
+  }
+}
+
+function recordDismissedBridgeAlertKeys(keys: string[], username?: string | null): void {
+  if (typeof window === 'undefined' || keys.length === 0) return;
+  const merged = readDismissedBridgeAlertKeys(username);
+  for (const key of keys) {
+    if (key) merged.add(key);
+  }
+  writeDismissedBridgeAlertKeys(merged, username);
+}
+
+function clearDismissedBridgeAlertKeys(keys: string[], username?: string | null): void {
+  if (typeof window === 'undefined' || keys.length === 0) return;
+  const removeSet = new Set(keys.filter(Boolean));
+  if (removeSet.size === 0) return;
+  const scopedKey = getScopedDismissedAlertsKey(username);
+  for (const storageKey of [scopedKey, BRIDGE_DISMISSED_ALERTS_KEY]) {
+    try {
+      const raw = window.localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) continue;
+      const next = parsed.filter((v): v is string => typeof v === 'string' && !removeSet.has(v));
+      window.localStorage.setItem(storageKey, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function extractBridgeDismissKeysFromNotification(n: NasNotification): string[] {
+  const keys: string[] = [];
+  if (n.id) keys.push(`ID::${n.id}`);
+  if (n.triggerType === 'duck_nas_added') {
+    // Neue-NAS-Inhalte dürfen künftige Scans nicht dauerhaft blockieren.
+    return keys;
+  }
+  const titleKey = normalizeTitleKey(n.seriesTitle || '');
+  const datePart = (n.releaseDate || '').slice(0, 10);
+  if (n.triggerType === 'film_favorite_start') {
+    if (n.releaseId) keys.push(`FILM_REL::${n.releaseId}`);
+    if (titleKey) {
+      keys.push(`FILM::${titleKey}`);
+      if (datePart) keys.push(`FILM_DATE::${titleKey}::${datePart}`);
+    }
+    return keys;
+  }
+  if (n.triggerType === 'auto_favorite' || n.triggerType === 'manual_favorite') {
+    if (n.releaseId) keys.push(`CAL_REL::${n.releaseId}`);
+    if (titleKey) {
+      const seMatch =
+        /\bS(\d+)E(\d+)\b/i.exec(n.info || '') ||
+        /Staffel\s+(\d+)\s*,\s*Folge\s+(\d+)/i.exec(n.info || '');
+      if (seMatch) {
+        const season = Number(seMatch[1]);
+        const episode = Number(seMatch[2]);
+        keys.push(`CAL::${titleKey}::S${season}E${episode}`);
+      }
+      if (datePart) {
+        keys.push(`CAL_DATE::${titleKey}::${datePart}`);
+      }
+    }
+    return keys;
+  }
+  if (n.releaseId) {
+    keys.push(`REL::${n.releaseId}`);
+  }
+  return keys;
+}
+
+function buildBridgeCalendarReleaseDismissKeys(rel: CalendarRelease): string[] {
+  const keys: string[] = [`ID::series-alert-${rel.id}`];
+  if (rel.id) keys.push(`CAL_REL::${rel.id}`);
+  const titleKey = normalizeTitleKey(rel.seriesTitle || '');
+  if (titleKey) {
+    keys.push(`CAL::${titleKey}::S${Number(rel.seasonNumber)}E${Number(rel.episodeNumber)}`);
+    const datePart = (rel.releaseDate || '').slice(0, 10);
+    if (datePart) keys.push(`CAL_DATE::${titleKey}::${datePart}`);
+  }
+  return keys;
+}
+
+function buildBridgeFilmReleaseDismissKeys(rel: FilmStartRelease): string[] {
+  const keys: string[] = [`ID::film-alert-${rel.id}`];
+  if (rel.id) keys.push(`FILM_REL::${rel.id}`);
+  const titleKey = normalizeTitleKey(rel.title || '');
+  if (titleKey) {
+    keys.push(`FILM::${titleKey}`);
+    const datePart = (rel.releaseDate || '').slice(0, 10);
+    if (datePart) keys.push(`FILM_DATE::${titleKey}::${datePart}`);
+  }
+  return keys;
+}
+
+function isBridgeAlertDismissed(keys: string[], dismissedSet: Set<string>): boolean {
+  return keys.some((k) => dismissedSet.has(k));
+}
+
 function readDismissedBridgeBroadcastIds(): Set<string> {
   if (typeof window === 'undefined') return new Set();
   try {
@@ -1091,11 +1226,17 @@ export function deleteBridgeNotification(notificationId: string): NasNotificatio
   ) {
     recordDismissedBridgeBroadcastIds([target.releaseId]);
   }
+  if (target) {
+    recordDismissedBridgeAlertKeys(extractBridgeDismissKeysFromNotification(target));
+  } else if (notificationId) {
+    recordDismissedBridgeAlertKeys([`ID::${notificationId}`]);
+  }
   return saveBridgeNotifications(current.filter((n) => n.id !== notificationId));
 }
 
 export function deleteAllBridgeNotifications(): NasNotification[] {
-  const dismissedBroadcastIds = readBridgeNotifications()
+  const current = readBridgeNotifications();
+  const dismissedBroadcastIds = current
     .filter(
       (n) =>
         (n.triggerType === 'admin_broadcast' || n.triggerType === 'media_error_report') &&
@@ -1103,28 +1244,52 @@ export function deleteAllBridgeNotifications(): NasNotification[] {
     )
     .map((n) => n.releaseId as string);
   recordDismissedBridgeBroadcastIds(dismissedBroadcastIds);
+  const dismissedAlertKeys = current.flatMap((n) => extractBridgeDismissKeysFromNotification(n));
+  recordDismissedBridgeAlertKeys(dismissedAlertKeys);
   return saveBridgeNotifications([]);
 }
 
 export function deleteBridgeNotificationsBatch(notificationIds: string[]): NasNotification[] {
   const del = new Set(notificationIds);
   const current = readBridgeNotifications();
-  const dismissedBroadcastIds = current
+  const targets = current.filter((n) => del.has(n.id));
+  const dismissedBroadcastIds = targets
     .filter(
       (n) =>
-        del.has(n.id) &&
         (n.triggerType === 'admin_broadcast' || n.triggerType === 'media_error_report') &&
         n.releaseId
     )
     .map((n) => n.releaseId as string);
   recordDismissedBridgeBroadcastIds(dismissedBroadcastIds);
+  const dismissedAlertKeys = targets.flatMap((n) => extractBridgeDismissKeysFromNotification(n));
+  recordDismissedBridgeAlertKeys(dismissedAlertKeys);
   return saveBridgeNotifications(current.filter((n) => !del.has(n.id)));
 }
 
 function appendUniqueNotifications(incoming: NasNotification[]): NasNotification[] {
   const existing = readBridgeNotifications();
-  const existingIds = new Set(existing.map((e) => e.id));
-  const fresh = incoming.filter((a) => !existingIds.has(a.id));
+  const dismissedKeys = readDismissedBridgeAlertKeys();
+  const existingKeys = new Set<string>();
+  for (const e of existing) {
+    if (e?.id) existingKeys.add(`ID::${e.id}`);
+    for (const k of extractBridgeDismissKeysFromNotification(e)) {
+      if (!k.startsWith('CAL_DATE::') && !k.startsWith('FILM_DATE::')) {
+        existingKeys.add(k);
+      }
+    }
+  }
+  const fresh: NasNotification[] = [];
+  for (const a of incoming) {
+    if (!a?.id) continue;
+    const keys = extractBridgeDismissKeysFromNotification(a);
+    if (isBridgeAlertDismissed(keys, dismissedKeys)) continue;
+    const dedupeKeys = keys.filter(
+      (k) => !k.startsWith('CAL_DATE::') && !k.startsWith('FILM_DATE::')
+    );
+    if (dedupeKeys.some((k) => existingKeys.has(k))) continue;
+    for (const k of dedupeKeys) existingKeys.add(k);
+    fresh.push(a);
+  }
   return saveBridgeNotifications([...fresh, ...existing]);
 }
 
@@ -1952,6 +2117,7 @@ export function applyFavoriteRulesToFilmStarts(
   const newAlerts: NasNotification[] = [];
   const todayIso = getTodayLocalIsoDate();
 
+  const dismissedSet = readDismissedBridgeAlertKeys();
   const updated = rawReleases
     .filter((rel) => isWithinFilmStartsDisplayWindow(rel.releaseDate))
     .map((rel) => {
@@ -1961,7 +2127,12 @@ export function applyFavoriteRulesToFilmStarts(
       const nasMatch = matchFilmOnNas(rel.title, libraryItems);
       const isReleasedNow = rel.releaseDate.slice(0, 10) <= todayIso;
 
-      if (isReleasedNow && !isMuted && (notificationMode === 'all' || isFav)) {
+      if (
+        isReleasedNow &&
+        !isMuted &&
+        (notificationMode === 'all' || isFav) &&
+        !isBridgeAlertDismissed(buildBridgeFilmReleaseDismissKeys(rel), dismissedSet)
+      ) {
         newAlerts.push({
           id: `film-alert-${rel.id}`,
           seriesTitle: rel.title,
@@ -2518,6 +2689,7 @@ export function simulateFilmReleaseBridge(
   const updatedReleases = cached.releases.map((r) =>
     r.id === filmId ? { ...r, isReleasedNow: true } : r
   );
+  clearDismissedBridgeAlertKeys(buildBridgeFilmReleaseDismissKeys(target));
   const alert: NasNotification = {
     id: `film-sim-${filmId}-${Date.now()}`,
     seriesTitle: target.title,
@@ -2715,6 +2887,7 @@ export function applyFavoriteRulesToCalendarReleases(
     }
   }
 
+  const dismissedSet = readDismissedBridgeAlertKeys();
   const updated = Array.from(combinedRaw.values())
     .filter((rel) => isWithinReleaseDisplayWindow(rel.releaseDate))
     .map((rel) => {
@@ -2731,7 +2904,12 @@ export function applyFavoriteRulesToCalendarReleases(
       const activeScope = isSeriesOrSeasonStart ? scopes.seriesStartsScope : scopes.newEpisodesScope;
       const modeMatchesScope = activeScope === 'all' ? true : isFav;
 
-      if (isAvailableNow && !isMuted && modeMatchesScope) {
+      if (
+        isAvailableNow &&
+        !isMuted &&
+        modeMatchesScope &&
+        !isBridgeAlertDismissed(buildBridgeCalendarReleaseDismissKeys(rel), dismissedSet)
+      ) {
         newAlerts.push({
           id: `series-alert-${rel.id}`,
           seriesTitle: rel.seriesTitle,
@@ -3435,6 +3613,9 @@ export function simulateSeriesReleaseBridge(
   const shouldEmit =
     target.favorite.source !== 'none' ||
     (activeScope === 'all' && target.favorite.reason !== 'Benachrichtigungen deaktiviert');
+  if (shouldEmit) {
+    clearDismissedBridgeAlertKeys(buildBridgeCalendarReleaseDismissKeys(target));
+  }
   const alerts = shouldEmit
     ? appendUniqueNotifications([
         {

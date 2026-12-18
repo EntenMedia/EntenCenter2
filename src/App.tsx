@@ -544,7 +544,7 @@ function computeLibraryStateSignature(items: NasMediaItem[]): string {
         .join(',');
     }
     parts.push(
-      `${it.id}|${it.title}|${it.watchedMinutes}|${it.episodesWatchedCount}|${it.lastWatchedAt ?? ''}|${it.watchUpdatedAt ?? ''}|${it.watchedWithoutDate ? 1 : 0}|${it.inWatchlist ? 1 : 0}|${it.userRating ?? 0}|${it.currentEpisode?.season ?? 0}x${it.currentEpisode?.episode ?? 0}|${epCount}/${watchedEpCount}|${ewHash}|${it.coverUrl ?? ''}`
+      `${it.id}|${it.title}|${it.addedAt ?? ''}|${it.watchedMinutes}|${it.episodesWatchedCount}|${it.lastWatchedAt ?? ''}|${it.watchUpdatedAt ?? ''}|${it.watchedWithoutDate ? 1 : 0}|${it.inWatchlist ? 1 : 0}|${it.userRating ?? 0}|${it.currentEpisode?.season ?? 0}x${it.currentEpisode?.episode ?? 0}|${epCount}/${watchedEpCount}|${ewHash}|${it.coverUrl ?? ''}`
     );
   }
   return parts.join(';');
@@ -656,7 +656,18 @@ function preloadSectionChunkOnFocus(sectionId: SectionId, isTv: boolean): void {
   tvSidebarFocusPreloadTimer = window.setTimeout(() => {
     tvSidebarFocusPreloadTimer = null;
     preloadSectionChunk(sectionId);
-  }, 420);
+  }, 120);
+}
+
+function preloadNavGroupChunks(groupId: string): void {
+  if (groupId === 'about-group') {
+    preloadSectionChunk('about-update');
+  } else if (groupId === 'admin-group') {
+    preloadSectionChunk('admin');
+  } else {
+    preloadSectionChunk('calendar');
+    preloadSectionChunk('filmstarts');
+  }
 }
 
 const ViewLoadingFallback: React.FC = () => (
@@ -12764,7 +12775,7 @@ export default function App() {
           saveLocalBridgeCatalog(cleanMerged);
           const existingIdsBeforeScan = new Set(existing.map((it) => it.id));
           const addedPathSet = new Set(reconciledScan.addedFilePaths);
-          const newlyAddedGrouped =
+          let newlyAddedGrouped =
             addedPathSet.size > 0
               ? cleanMerged.filter((it) => {
                   if (!existingIdsBeforeScan.has(it.id)) return true;
@@ -12777,6 +12788,19 @@ export default function App() {
                   );
                 })
               : [];
+          if (addedPathSet.size > 0 && newlyAddedGrouped.length === 0 && discoveredItems.length > 0) {
+            const fallbackGrouped = groupAndNormalizeNasCatalog(discoveredItems).items;
+            newlyAddedGrouped = fallbackGrouped.filter((it) => {
+              const mainPath = it.nasPath ? normalizeNasScanComparisonPath(it.nasPath) : '';
+              if (mainPath && addedPathSet.has(mainPath)) return true;
+              return (it.episodes ?? []).some(
+                (ep) => ep.nasPath && addedPathSet.has(normalizeNasScanComparisonPath(ep.nasPath))
+              );
+            });
+            if (newlyAddedGrouped.length === 0) {
+              newlyAddedGrouped = fallbackGrouped;
+            }
+          }
           if (newlyAddedGrouped.length > 0) {
             const nextAlerts = notifyBridgeNewNasItems(
               newlyAddedGrouped,
@@ -14079,39 +14103,39 @@ export default function App() {
     }
   }, [section]);
 
-  // Idle preload of high-traffic view bundles after login settles so switching to Profile/Calendar/etc. never stalls.
+  // Idle preload of menu view bundles after login settles so switching to any menu never stalls.
   useEffect(() => {
     if (!token || !user?.username) return;
     let cancelled = false;
     const isTv = document.documentElement.dataset.isTv === 'true';
     const isAdminUser = user.role === 'admin';
-    const queue: Array<() => Promise<unknown>> = isTv
-      ? [loadProfileView, loadMediaPlayerModal]
-      : [
-          loadProfileView,
-          loadMediaPlayerModal,
-          loadSeriesCalendarView,
-          loadFilmStartsView,
-          loadStatisticsView,
-          loadDownloadsView,
-          loadNotificationsView,
-          ...(isAdminUser ? [loadAdminView] : []),
-        ];
+    const queue: Array<() => Promise<unknown>> = [
+      loadProfileView,
+      loadMediaPlayerModal,
+      loadSeriesCalendarView,
+      loadFilmStartsView,
+      loadStatisticsView,
+      loadNotificationsView,
+      loadDownloadsView,
+      loadGeminiAssistantView,
+      loadSystemUpdateView,
+      ...(isAdminUser ? [loadAdminView] : []),
+    ];
     let idx = 0;
     let timerId: number | null = null;
     const pump = () => {
       if (cancelled || idx >= queue.length) return;
-      if (document.visibilityState === 'hidden' || isTvRemoteBusy(isTv ? 7000 : 2500)) {
-        timerId = window.setTimeout(pump, isTv ? 3200 : 1400);
+      if (document.visibilityState === 'hidden' || isTvRemoteBusy(isTv ? 3500 : 1800)) {
+        timerId = window.setTimeout(pump, isTv ? 1800 : 900);
         return;
       }
       const loadFn = queue[idx++];
       void loadFn().catch(() => null);
       if (idx < queue.length) {
-        timerId = window.setTimeout(pump, isTv ? 1500 : 450);
+        timerId = window.setTimeout(pump, isTv ? 650 : 250);
       }
     };
-    timerId = window.setTimeout(pump, isTv ? 4500 : 1100);
+    timerId = window.setTimeout(pump, isTv ? 1800 : 700);
     return () => {
       cancelled = true;
       if (timerId !== null) window.clearTimeout(timerId);
@@ -14991,6 +15015,7 @@ export default function App() {
               ? adminMenuOpen
               : calendarMenuOpen;
         const toggleOpen = () => {
+          preloadNavGroupChunks(item.id);
           if (item.id === 'about-group') {
             setAboutMenuOpen((prev) => !prev);
           } else if (item.id === 'admin-group') {
@@ -15006,6 +15031,10 @@ export default function App() {
               aria-expanded={isOpen}
               aria-label={item.label}
               title={item.label}
+              onPointerEnter={() => preloadNavGroupChunks(item.id)}
+              onPointerDown={() => preloadNavGroupChunks(item.id)}
+              onTouchStart={() => preloadNavGroupChunks(item.id)}
+              onFocus={() => preloadNavGroupChunks(item.id)}
               onClick={toggleOpen}
               className={`relative w-full ${
                 iconOnly
@@ -15074,6 +15103,8 @@ export default function App() {
                       aria-label={child.label}
                       title={child.label}
                       onPointerEnter={() => preloadSectionChunk(child.id)}
+                      onPointerDown={() => preloadSectionChunk(child.id)}
+                      onTouchStart={() => preloadSectionChunk(child.id)}
                       onFocus={() => preloadSectionChunkOnFocus(child.id, displayInfo.isTv)}
                       onClick={() => {
                         if (child.adminTab !== undefined) {
@@ -15131,6 +15162,8 @@ export default function App() {
           }
           title={item.label}
           onPointerEnter={() => preloadSectionChunk(item.id)}
+          onPointerDown={() => preloadSectionChunk(item.id)}
+          onTouchStart={() => preloadSectionChunk(item.id)}
           onFocus={() => preloadSectionChunkOnFocus(item.id, displayInfo.isTv)}
           onClick={() => navigateToSection(item.id, isMobile)}
           className={`relative w-full ${
@@ -15403,6 +15436,10 @@ export default function App() {
           >
             <button
               type="button"
+              onPointerEnter={() => preloadSectionChunk('profile')}
+              onPointerDown={() => preloadSectionChunk('profile')}
+              onTouchStart={() => preloadSectionChunk('profile')}
+              onFocus={() => preloadSectionChunkOnFocus('profile', displayInfo.isTv)}
               onClick={() => navigateToSection('profile')}
               title={`${user.displayName} (@${user.username}) · Profil`}
               aria-label={`Profil von ${user.displayName} bearbeiten`}
@@ -15511,10 +15548,10 @@ export default function App() {
             <div className="p-4 border-t border-slate-800 space-y-3">
               <button
                 type="button"
-                onClick={() => {
-                  setSection('profile');
-                  setMobileMenuOpen(false);
-                }}
+                onPointerEnter={() => preloadSectionChunk('profile')}
+                onPointerDown={() => preloadSectionChunk('profile')}
+                onTouchStart={() => preloadSectionChunk('profile')}
+                onClick={() => navigateToSection('profile', true)}
                 className="w-full flex items-center gap-2.5 text-left rounded-lg p-1.5 hover:bg-slate-800/60 transition-colors"
               >
                 {user.avatarUrl ? (
@@ -15809,6 +15846,9 @@ export default function App() {
             {isDesign3 && (
               <button
                 type="button"
+                onPointerEnter={() => preloadSectionChunk('profile')}
+                onPointerDown={() => preloadSectionChunk('profile')}
+                onTouchStart={() => preloadSectionChunk('profile')}
                 onClick={() => navigateToSection('profile')}
                 aria-label="Profil & Design-Einstellungen öffnen"
                 title="Profil & Design-Einstellungen"
@@ -17065,6 +17105,9 @@ export default function App() {
                 key={tab.id}
                 type="button"
                 aria-current={isTabActive ? 'page' : undefined}
+                onPointerEnter={() => preloadSectionChunk(tab.id)}
+                onPointerDown={() => preloadSectionChunk(tab.id)}
+                onTouchStart={() => preloadSectionChunk(tab.id)}
                 onClick={() => navigateToSection(tab.id)}
                 className={`flex-1 max-w-[5.5rem] py-1.5 px-2 rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
                   isTabActive

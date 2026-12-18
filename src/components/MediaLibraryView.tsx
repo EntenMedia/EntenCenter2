@@ -5642,14 +5642,16 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
             return tsB - tsA || compareTitleRank(a, b);
           }
           case 'added_desc': {
-            const aTime = a.addedAt ?? '';
-            const bTime = b.addedAt ?? '';
-            if (!aTime && !bTime) {
+            const aParsed = a.addedAt ? Date.parse(a.addedAt) : Number.NaN;
+            const bParsed = b.addedAt ? Date.parse(b.addedAt) : Number.NaN;
+            const aMs = Number.isFinite(aParsed) ? aParsed : 0;
+            const bMs = Number.isFinite(bParsed) ? bParsed : 0;
+            if (aMs === 0 && bMs === 0) {
               return b.year - a.year || compareTitleRank(a, b);
             }
-            if (!aTime) return 1;
-            if (!bTime) return -1;
-            if (bTime !== aTime) return bTime > aTime ? 1 : -1;
+            if (aMs === 0) return 1;
+            if (bMs === 0) return -1;
+            if (bMs !== aMs) return bMs - aMs;
             return compareTitleRank(a, b);
           }
         }
@@ -5805,17 +5807,22 @@ const MediaLibraryViewComponent: React.FC<MediaLibraryViewProps> = ({
   );
 
   const recentlyAdded = useMemo(() => {
+    const parseAddedMs = (iso?: string): number => {
+      if (!iso) return 0;
+      const ms = Date.parse(iso);
+      return Number.isFinite(ms) ? ms : 0;
+    };
     const compareNewest = (a: NasMediaItem, b: NasMediaItem): number => {
-      const aTime = a.addedAt ?? '';
-      const bTime = b.addedAt ?? '';
-      if (bTime !== aTime) return bTime > aTime ? 1 : -1;
+      const aMs = parseAddedMs(a.addedAt);
+      const bMs = parseAddedMs(b.addedAt);
+      if (bMs !== aMs) return bMs - aMs;
       if (b.year !== a.year) return b.year - a.year;
       return compareTitleRank(a, b);
     };
     const newest: NasMediaItem[] = [];
     for (let idx = 0; idx < searchedItems.length; idx++) {
       const candidate = searchedItems[idx];
-      if (newest.length < 10) {
+      if (newest.length < 60) {
         newest.push(candidate);
         newest.sort(compareNewest);
       } else if (compareNewest(candidate, newest[newest.length - 1]) < 0) {

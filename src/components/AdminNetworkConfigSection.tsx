@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -192,7 +192,7 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
       setInternalCollapsed((prev) => !prev);
     }
   };
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingMode, setTestingMode] = useState<NetworkProfileMode | null>(null);
   const [applyingDevice, setApplyingDevice] = useState(false);
@@ -448,9 +448,14 @@ export const AdminNetworkConfigSection: React.FC<AdminNetworkConfigSectionProps>
     }
   }, [applyResponseToState, loadFritzAndProfiles, token]);
 
+  const loadedForTokenRef = useRef<string | null>(null);
   useEffect(() => {
+    if (isCollapsed) return;
+    const loadKey = token || '__anon__';
+    if (loadedForTokenRef.current === loadKey) return;
+    loadedForTokenRef.current = loadKey;
     void loadNetworkConfig();
-  }, [loadNetworkConfig]);
+  }, [isCollapsed, loadNetworkConfig, token]);
 
   const isDirty = Boolean(
     savedConfig &&

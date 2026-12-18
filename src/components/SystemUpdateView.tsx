@@ -105,7 +105,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
   }, [downloadingProjectZip]);
 
   const loadLatestApkBuild = useCallback(
-    async (options?: { repository?: string; silent?: boolean }) => {
+    async (options?: { repository?: string; silent?: boolean; forceRefresh?: boolean }) => {
       if (isLocalFallbackToken(token)) {
         setApkLoading(false);
         setApkRefreshing(false);
@@ -125,6 +125,9 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
         const params = new URLSearchParams();
         if (options?.repository?.trim()) {
           params.set('repository', options.repository.trim());
+        }
+        if (options?.forceRefresh) {
+          params.set('refresh', '1');
         }
         const qs = params.toString();
         const res = await fetch(
@@ -723,7 +726,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
 
           <button
             type="button"
-            onClick={() => void loadLatestApkBuild({ repository: repoInput.trim() || undefined, silent: true })}
+            onClick={() => void loadLatestApkBuild({ repository: repoInput.trim() || undefined, silent: true, forceRefresh: true })}
             disabled={apkLoading || apkRefreshing}
             className="px-4 py-2 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 disabled:opacity-60 text-slate-200 text-xs font-medium flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0"
           >
@@ -766,7 +769,7 @@ export const SystemUpdateView: React.FC<SystemUpdateViewProps> = ({ token }) => 
               )}
               <button
                 type="button"
-                onClick={() => void loadLatestApkBuild({ repository: repoInput.trim() || undefined, silent: true })}
+                onClick={() => void loadLatestApkBuild({ repository: repoInput.trim() || undefined, silent: true, forceRefresh: true })}
                 className="px-3 py-1.5 rounded-lg bg-[#0B0E14] hover:bg-slate-800 border border-slate-700 text-xs text-slate-200 whitespace-nowrap"
               >
                 Erneut prüfen
