@@ -5224,12 +5224,19 @@ export default function App() {
                 );
                 if (rawLocalCatalog.length > 0) {
                   const newlySyncedItems = reconciled.filter((it) => {
-                    if (prevIds.has(it.id)) return false;
-                    const ownPath = it.nasPath
-                      ? normalizeNasScanComparisonPath(it.nasPath)
-                      : '';
-                    if (ownPath && prevPaths.has(ownPath)) return false;
-                    return true;
+                    if (!prevIds.has(it.id)) {
+                      const ownPath = it.nasPath
+                        ? normalizeNasScanComparisonPath(it.nasPath)
+                        : '';
+                      if (ownPath && prevPaths.has(ownPath)) return false;
+                      return true;
+                    }
+                    return (it.episodes ?? []).some((ep) => {
+                      const epPath = ep.nasPath
+                        ? normalizeNasScanComparisonPath(ep.nasPath)
+                        : '';
+                      return Boolean(epPath && !prevPaths.has(epPath));
+                    });
                   });
                   if (newlySyncedItems.length > 0) {
                     const updatedAlerts = notifyBridgeNewNasItems(
@@ -12419,15 +12426,25 @@ export default function App() {
       setNotifications(deleteBridgeNotification(notificationId));
       return;
     }
-    const res = await fetch(
+    const res = await fetch('/api/nas/notifications/delete-batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ notificationIds: [notificationId] }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { alerts: NasNotification[] };
+      setNotifications(data.alerts);
+      return;
+    }
+    const fallbackRes = await fetch(
       `/api/nas/notifications/${encodeURIComponent(notificationId)}`,
       {
         method: 'DELETE',
         headers: authHeaders,
       }
     );
-    if (res.ok) {
-      const data = (await res.json()) as { alerts: NasNotification[] };
+    if (fallbackRes.ok) {
+      const data = (await fallbackRes.json()) as { alerts: NasNotification[] };
       setNotifications(data.alerts);
     }
   };
@@ -12642,15 +12659,46 @@ export default function App() {
             remotePreDbRes.db?.watchlist ??
             readLocalUserCanonicalDb(bridgeUsername)?.watchlist ??
             null;
+          const localBeforeRemotePre = readLocalBridgeCatalog();
+          const preLocalIds = new Set(localBeforeRemotePre.map((it) => it.id));
+          const preLocalPaths = new Set(
+            localBeforeRemotePre
+              .flatMap((it) => [
+                it.nasPath ? normalizeNasScanComparisonPath(it.nasPath) : '',
+                ...(it.episodes ?? []).map((ep) =>
+                  ep.nasPath ? normalizeNasScanComparisonPath(ep.nasPath) : ''
+                ),
+              ])
+              .filter(Boolean)
+          );
+          const remoteAddedPaths = new Set<string>();
           if (remotePreCatalogRes?.ok && remotePreCatalogRes.content) {
             try {
               const parsedRemotePre = JSON.parse(remotePreCatalogRes.content) as NasMediaItem[];
               if (Array.isArray(parsedRemotePre) && parsedRemotePre.length > 0) {
-                reconcileLocalBridgeCatalogWithRemote(parsedRemotePre, bridgeUsername, {
-                  remoteHistory: preRemoteHistory,
-                  watchlistState: preWatchlistState,
-                  authoritativeRemoteCatalog: true,
-                });
+                const preMerged = reconcileLocalBridgeCatalogWithRemote(
+                  parsedRemotePre,
+                  bridgeUsername,
+                  {
+                    remoteHistory: preRemoteHistory,
+                    watchlistState: preWatchlistState,
+                    authoritativeRemoteCatalog: true,
+                  }
+                );
+                if (localBeforeRemotePre.length > 0) {
+                  for (const it of preMerged) {
+                    const mainP = it.nasPath ? normalizeNasScanComparisonPath(it.nasPath) : '';
+                    if (!preLocalIds.has(it.id) && mainP && !preLocalPaths.has(mainP)) {
+                      remoteAddedPaths.add(mainP);
+                    }
+                    for (const ep of it.episodes ?? []) {
+                      const epP = ep.nasPath ? normalizeNasScanComparisonPath(ep.nasPath) : '';
+                      if (epP && !preLocalPaths.has(epP)) {
+                        remoteAddedPaths.add(epP);
+                      }
+                    }
+                  }
+                }
               }
             } catch {
               // Lokaler Stand bleibt Fallback
@@ -12817,7 +12865,10 @@ export default function App() {
           );
           saveLocalBridgeCatalog(cleanMerged);
           const existingIdsBeforeScan = new Set(existing.map((it) => it.id));
-          const addedPathSet = new Set(reconciledScan.addedFilePaths);
+          const addedPathSet = new Set([
+            ...reconciledScan.addedFilePaths,
+            ...remoteAddedPaths,
+          ]);
           let newlyAddedGrouped =
             addedPathSet.size > 0
               ? cleanMerged.filter((it) => {

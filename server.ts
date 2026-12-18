@@ -1761,7 +1761,7 @@ function extractDismissKeysFromServerAlert(alert: NotificationRecord): string[] 
     if (alert.releaseId) keys.push(`CAL_REL::${alert.releaseId}`);
     if (titleKey) {
       const seMatch =
-        /Staffel\s+(\d+)\s*,\s*Folge\s+(\d+)/i.exec(alert.info || '') ||
+        /Staffel\s+(\d+)\s*[·,:\-–]\s*Folge\s+(\d+)/i.exec(alert.info || '') ||
         /\bS(\d+)E(\d+)\b/i.exec(alert.info || '');
       if (seMatch) {
         keys.push(`CAL::${titleKey}::S${Number(seMatch[1])}E${Number(seMatch[2])}`);
@@ -4525,7 +4525,10 @@ function syncCalendarAndAlerts(username: string, fetchWarning: string | null = n
   if (notificationsChanged) {
     writeJsonAtomic('notifications.json', notificationsStore);
   }
-  const userAlerts = notificationsStore.alerts.filter((a) => a.username === username);
+  const calendarUserLower = username.trim().toLowerCase();
+  const userAlerts = notificationsStore.alerts.filter(
+    (a) => a.username.trim().toLowerCase() === calendarUserLower
+  );
 
   return {
     releases: enrichedReleases,
@@ -4645,8 +4648,9 @@ function consolidateUnreadDuckNasAlertsForUser(
   store: NotificationsStore,
   username: string
 ): boolean {
+  const userLower = username.trim().toLowerCase();
   const unreadDuckAlerts = store.alerts.filter(
-    (a) => a.username === username && !a.read && a.triggerType === 'duck_nas_added'
+    (a) => a.username.trim().toLowerCase() === userLower && !a.read && a.triggerType === 'duck_nas_added'
   );
   if (unreadDuckAlerts.length <= 1) return false;
 
@@ -4667,7 +4671,9 @@ function consolidateUnreadDuckNasAlertsForUser(
       : `Der Enten-Assistent hat ${totalCount} neue Inhalte auf dem NAS gefunden und nach Kategorien aufgelistet.`;
 
   const removeIds = new Set(sortedByNewest.slice(1).map((a) => a.id));
-  store.alerts = store.alerts.filter((a) => !(a.username === username && removeIds.has(a.id)));
+  store.alerts = store.alerts.filter(
+    (a) => !(a.username.trim().toLowerCase() === userLower && removeIds.has(a.id))
+  );
   return true;
 }
 
@@ -4695,6 +4701,7 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
   let notifiedCount = 0;
 
   for (const u of Object.values(users)) {
+    const userLower = u.username.trim().toLowerCase();
     const userFskLimit = normalizeFskLimit(u.fskLimit, 18);
     const allowedItems = uniqueIncoming.filter(
       (item) => normalizeFskLimit(item.fsk, 0) <= userFskLimit
@@ -4702,7 +4709,7 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
     if (allowedItems.length === 0) continue;
 
     const existingUnreadDuckAlerts = store.alerts.filter(
-      (a) => a.username === u.username && !a.read && a.triggerType === 'duck_nas_added'
+      (a) => a.username.trim().toLowerCase() === userLower && !a.read && a.triggerType === 'duck_nas_added'
     );
     const existingGroups = existingUnreadDuckAlerts.flatMap((a) => a.categoryItems ?? []);
     const mergedCategoryItems = mergeAndSortCategoryGroups(existingGroups, allowedItems);
@@ -4715,7 +4722,7 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
     if (existingUnreadDuckAlerts.length > 0) {
       const existingIds = new Set(existingUnreadDuckAlerts.map((a) => a.id));
       store.alerts = store.alerts.filter(
-        (a) => !(a.username === u.username && existingIds.has(a.id))
+        (a) => !(a.username.trim().toLowerCase() === userLower && existingIds.has(a.id))
       );
       const primary = existingUnreadDuckAlerts[0];
       const updatedAlert: NotificationRecord = {
@@ -4768,6 +4775,24 @@ function notifyAllUsersNewNasItems(addedItems: NasLibraryRecord[]): number {
   return notifiedCount;
 }
 
+function buildCatalogEpisodeKey(itemId: string, ep: { nasPath?: string; season?: number; episode?: number }): string {
+  const pathPart = (ep.nasPath || '').trim().replace(/\\/g, '/').toLowerCase();
+  if (pathPart) return `${itemId}::path::${pathPart}`;
+  return `${itemId}::se::${Number(ep.season) || 1}x${Number(ep.episode) || 1}`;
+}
+
+function collectCatalogEpisodeKeys(catalog: NasLibraryRecord[]): string[] {
+  const out: string[] = [];
+  for (const item of catalog) {
+    if (Array.isArray(item.episodes) && item.episodes.length > 0) {
+      for (const ep of item.episodes) {
+        out.push(buildCatalogEpisodeKey(item.id, ep));
+      }
+    }
+  }
+  return Array.from(new Set(out));
+}
+
 function detectAndNotifyNewCatalogItems(): NasLibraryRecord[] {
   const catalog = readJsonFile<NasLibraryRecord[]>('catalog.json', []);
   const settings = readJsonFile<NasSyncSettings>('settings.json', {
@@ -4775,10 +4800,51 @@ function detectAndNotifyNewCatalogItems(): NasLibraryRecord[] {
     lastScanTimestamp: null,
   });
   const knownSet = new Set(settings.knownCatalogIds ?? []);
-  const newlyAdded = catalog.filter((item) => !knownSet.has(item.id));
-  if (newlyAdded.length === 0) return [];
+  const hasEpisodeBaseline = Array.isArray(settings.knownCatalogEpisodeKeys);
+  const knownEpisodeSet = new Set(settings.knownCatalogEpisodeKeys ?? []);
+  const currentEpisodeKeys = collectCatalogEpisodeKeys(catalog);
+
+  const newlyAddedIds = new Set<string>();
+  const seriesWithNewEpisodes = new Set<string>();
+  const newlyAdded: NasLibraryRecord[] = [];
+
+  for (const item of catalog) {
+    if (!knownSet.has(item.id)) {
+      newlyAddedIds.add(item.id);
+      newlyAdded.push(item);
+      continue;
+    }
+    if (hasEpisodeBaseline && Array.isArray(item.episodes) && item.episodes.length > 0) {
+      const hasNewEpisode = item.episodes.some(
+        (ep) => !knownEpisodeSet.has(buildCatalogEpisodeKey(item.id, ep))
+      );
+      if (hasNewEpisode) {
+        seriesWithNewEpisodes.add(item.id);
+        newlyAdded.push(item);
+      }
+    }
+  }
+
+  // Bei neuen Episoden für bestehende Serien das Hinzugefügt-Datum aktualisieren,
+  // damit sie sofort oben unter „Zuletzt hinzugefügt“ erscheinen.
+  if (seriesWithNewEpisodes.size > 0) {
+    const bumpIso = new Date().toISOString();
+    const bumpedCatalog = catalog.map((item) =>
+      seriesWithNewEpisodes.has(item.id) ? { ...item, addedAt: bumpIso } : item
+    );
+    writeJsonAtomic('catalog.json', bumpedCatalog);
+  }
+
+  if (newlyAdded.length === 0) {
+    if (!hasEpisodeBaseline && currentEpisodeKeys.length > 0) {
+      settings.knownCatalogEpisodeKeys = currentEpisodeKeys;
+      writeJsonAtomic('settings.json', settings);
+    }
+    return [];
+  }
 
   settings.knownCatalogIds = catalog.map((item) => item.id);
+  settings.knownCatalogEpisodeKeys = currentEpisodeKeys;
   writeJsonAtomic('settings.json', settings);
   notifyAllUsersNewNasItems(newlyAdded);
   return newlyAdded;
@@ -7525,6 +7591,7 @@ app.post('/api/nas/library/items', requireNasAuth, (req: AuthedRequest, res: Res
     lastScanTimestamp: null,
   });
   settings.knownCatalogIds = catalog.map((item) => item.id);
+  settings.knownCatalogEpisodeKeys = collectCatalogEpisodeKeys(catalog);
   settings.lastScanTimestamp = nowIso;
   writeJsonAtomic('settings.json', settings);
 
@@ -7723,6 +7790,7 @@ app.post(['/api/nas/upload', '/api/nas/library/upload'], requireNasAuth, (req: A
       lastScanTimestamp: null,
     });
     settings.knownCatalogIds = catalog.map((item) => item.id);
+    settings.knownCatalogEpisodeKeys = collectCatalogEpisodeKeys(catalog);
     settings.lastScanTimestamp = nowIso;
     writeJsonAtomic('settings.json', settings);
 
@@ -8374,6 +8442,7 @@ app.delete('/api/nas/admin/library/:id', requireNasAuth, (req: AuthedRequest, re
     lastScanTimestamp: null,
   });
   settings.knownCatalogIds = nextCatalog.map((item) => item.id);
+  settings.knownCatalogEpisodeKeys = collectCatalogEpisodeKeys(nextCatalog);
   writeJsonAtomic('settings.json', settings, { allowShrink: true });
 
   if (
@@ -15834,9 +15903,12 @@ function syncFilmStartAlerts(username: string, fetchWarning: string | null = nul
     broadcastNasStatus('nas:notifications_updated');
   }
 
+  const filmUserLower = username.trim().toLowerCase();
   return {
     releases: enrichedReleases,
-    alerts: notificationsStore.alerts.filter((a) => a.username === username),
+    alerts: notificationsStore.alerts.filter(
+      (a) => a.username.trim().toLowerCase() === filmUserLower
+    ),
     sources: store.sources,
     lastFetchedAt: store.lastFetchedAt,
     fetchMethod: store.fetchMethod,
@@ -18251,6 +18323,7 @@ interface NasSyncSettings {
   syncMode: 'manual' | 'every_start' | 'daily_first';
   lastScanTimestamp: string | null;
   knownCatalogIds?: string[];
+  knownCatalogEpisodeKeys?: string[];
   allowedNasProtocols?: NasProtocolId[];
   fritzUpnpMigrationApplied?: boolean;
   fritzDiscovery?: StoredFritzDiscoveryConfig;
@@ -22727,6 +22800,12 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
           survivingIdSet.has(id)
         );
       }
+      if (Array.isArray(settingsForKnown.knownCatalogEpisodeKeys)) {
+        const survivingEpKeySet = new Set(collectCatalogEpisodeKeys(nextCatalog));
+        settingsForKnown.knownCatalogEpisodeKeys = settingsForKnown.knownCatalogEpisodeKeys.filter(
+          (k) => survivingEpKeySet.has(k)
+        );
+      }
       if (canPruneAny && (isStrictSelectedScan || removedRecords.length > 0)) {
         settingsForKnown.seedCatalogPruned = true;
       }
@@ -22785,7 +22864,10 @@ app.post('/api/nas/sync/run', requireNasAuth, async (req: AuthedRequest, res: Re
   const notifStore = readJsonFile<NotificationsStore>('notifications.json', {
     alerts: [],
   });
-  const userAlerts = notifStore.alerts.filter((a) => a.username === username);
+  const scanUserLower = username.trim().toLowerCase();
+  const userAlerts = notifStore.alerts.filter(
+    (a) => a.username.trim().toLowerCase() === scanUserLower
+  );
   const removedParts: string[] = [];
   if (removedRecords.length > 0) {
     removedParts.push(`${removedRecords.length} gelöschte oder nicht mehr enthaltene Inhalte entfernt`);

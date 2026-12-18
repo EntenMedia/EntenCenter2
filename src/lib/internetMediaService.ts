@@ -1070,14 +1070,30 @@ function readDismissedBridgeAlertKeys(username?: string | null): Set<string> {
   if (typeof window === 'undefined') return new Set();
   const out = new Set<string>();
   const scopedKey = getScopedDismissedAlertsKey(username);
-  for (const storageKey of [scopedKey, BRIDGE_DISMISSED_ALERTS_KEY]) {
-    try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
+  let hasScopedStore = false;
+  try {
+    const scopedRaw = window.localStorage.getItem(scopedKey);
+    if (scopedRaw !== null) {
+      hasScopedStore = true;
+      const parsed = JSON.parse(scopedRaw);
       if (Array.isArray(parsed)) {
         for (const v of parsed) {
           if (typeof v === 'string' && v) out.add(v);
+        }
+      }
+    }
+  } catch {
+    // ignore storage parse errors
+  }
+  if (!hasScopedStore && scopedKey !== BRIDGE_DISMISSED_ALERTS_KEY) {
+    try {
+      const legacyRaw = window.localStorage.getItem(BRIDGE_DISMISSED_ALERTS_KEY);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw);
+        if (Array.isArray(parsed)) {
+          for (const v of parsed) {
+            if (typeof v === 'string' && v) out.add(v);
+          }
         }
       }
     } catch {
@@ -1093,7 +1109,6 @@ function writeDismissedBridgeAlertKeys(keys: Set<string>, username?: string | nu
   const scopedKey = getScopedDismissedAlertsKey(username);
   try {
     window.localStorage.setItem(scopedKey, serialized);
-    window.localStorage.setItem(BRIDGE_DISMISSED_ALERTS_KEY, serialized);
   } catch {
     // ignore storage limits
   }
@@ -1113,14 +1128,26 @@ function clearDismissedBridgeAlertKeys(keys: string[], username?: string | null)
   const removeSet = new Set(keys.filter(Boolean));
   if (removeSet.size === 0) return;
   const scopedKey = getScopedDismissedAlertsKey(username);
-  for (const storageKey of [scopedKey, BRIDGE_DISMISSED_ALERTS_KEY]) {
+  const current = readDismissedBridgeAlertKeys(username);
+  let changed = false;
+  for (const k of removeSet) {
+    if (current.delete(k)) changed = true;
+  }
+  if (changed) {
+    writeDismissedBridgeAlertKeys(current, username);
+  }
+  if (scopedKey !== BRIDGE_DISMISSED_ALERTS_KEY) {
     try {
-      const raw = window.localStorage.getItem(storageKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) continue;
-      const next = parsed.filter((v): v is string => typeof v === 'string' && !removeSet.has(v));
-      window.localStorage.setItem(storageKey, JSON.stringify(next));
+      const legacyRaw = window.localStorage.getItem(BRIDGE_DISMISSED_ALERTS_KEY);
+      if (legacyRaw) {
+        const parsed = JSON.parse(legacyRaw);
+        if (Array.isArray(parsed)) {
+          const next = parsed.filter((v): v is string => typeof v === 'string' && !removeSet.has(v));
+          if (next.length !== parsed.length) {
+            window.localStorage.setItem(BRIDGE_DISMISSED_ALERTS_KEY, JSON.stringify(next));
+          }
+        }
+      }
     } catch {
       // ignore
     }
@@ -1149,7 +1176,7 @@ function extractBridgeDismissKeysFromNotification(n: NasNotification): string[] 
     if (titleKey) {
       const seMatch =
         /\bS(\d+)E(\d+)\b/i.exec(n.info || '') ||
-        /Staffel\s+(\d+)\s*,\s*Folge\s+(\d+)/i.exec(n.info || '');
+        /Staffel\s+(\d+)\s*[·,:\-–]\s*Folge\s+(\d+)/i.exec(n.info || '');
       if (seMatch) {
         const season = Number(seMatch[1]);
         const episode = Number(seMatch[2]);
