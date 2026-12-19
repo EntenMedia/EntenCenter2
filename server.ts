@@ -31140,6 +31140,20 @@ app.get('/api/nas/system/android-icons/:variant', (req: Request, res: Response) 
   res.sendFile(targetPath);
 });
 
+app.get(
+  ['/entencenter-android-app-icons.zip', '/api/nas/system/android-icons.zip'],
+  (_req: Request, res: Response) => {
+    const zipPath = path.resolve(process.cwd(), 'public/entencenter-android-app-icons.zip');
+    if (!fs.existsSync(zipPath)) {
+      res.status(404).json({ error: 'Android-Icon-ZIP-Datei wurde nicht gefunden.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Cache-Control', 'no-store');
+    res.download(zipPath, 'entencenter-android-app-icons.zip');
+  }
+);
+
 app.get(['/EntenCenter-Projekt.zip', '/api/project-export.zip'], (_req: Request, res: Response) => {
   const zipPath = path.resolve(process.cwd(), 'EntenCenter-Projekt.zip');
   if (!fs.existsSync(zipPath)) {
